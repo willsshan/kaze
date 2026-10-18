@@ -1,0 +1,17 @@
+export { NoteIndex, chunkMarkdown, listMarkdown, type Chunk, type Hit } from './search/note-index.ts';
+export { cjkNgrams, indexText, matchQuery } from './search/cjk.ts';
+export { searchChats, snippet, plainText, type ChatSearchResult, type ChatSearchSession, type ChatHit, type Segment } from './search/chats.ts';
+export { startCore, type CoreInfo, type Notice } from './main.ts';
+export type { Schedule, Repeat } from './schedule/schedule.ts';
+export { Store, type Session } from './store.ts';
+export { ConfigStore, DEFAULT_CONFIG, type Config } from './config.ts';
+export type { ChatEvent, DisplayMessage } from './agent/runtime.ts';
+export type { JournalEntry } from './vault/journal.ts';
+export type { NotesStatus } from './vault/notes.ts';
+export type { Target as MemoryTarget } from './memory/memory.ts';
+export type { McpServerConfig } from './config.ts';
+export type { Skill } from './skills/skills.ts';
+export type { McpStatus } from './mcp/mcp.ts';
+export type { ProviderInfo } from './llm/gateway.ts';
+export type { CustomProvider } from './config.ts';
+export { NOTE_KINDS, type NoteDraft, type NoteKind } from './notes/session-note.ts';

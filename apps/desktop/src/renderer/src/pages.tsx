@@ -1,0 +1,324 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api, formatCost, formatTokens, resetConnection, type Config, type JournalDetail, type JournalEntry, type NotesInfo } from './api.ts';
+import { ProviderSetup } from './providers.tsx';
+
+const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
+
+// ---------- diff ----------
+
+export function Diff({ text }: { text: string }) {
+  const lines = text.split('\n').filter((l) => !l.startsWith('\\'));
+  if (!lines.some((l) => l.startsWith('+') || l.startsWith('-'))) return <div className="diff"><div className="hunk">（没有文字变化）</div></div>;
+  return (
+    <div className="diff">
+      {lines.map((l, i) => {
+        const cls = l.startsWith('@@') ? 'hunk' : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '';
+        const shown = cls === 'hunk' ? '⋯' : `${l[0] === ' ' ? ' ' : l[0] ?? ' '} ${l.slice(1)}`;
+        return <div key={i} className={cls}>{shown}</div>;
+      })}
+    </div>
+  );
+}
+
+// ---------- 设置 ----------
+
+export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved }: {
+  notes: NotesInfo | null;
+  onNotesChanged: () => Promise<void>;
+  onSettingsChanged: () => Promise<void>;
+  onKeySaved: () => Promise<void>;
+}) {
+  const [config, setConfig] = useState<Config | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [rate, setRate] = useState('');
+
+  useEffect(() => {
+    void api.settings().then((c) => {
+      setConfig(c);
+      setRate(String(c.currency.usdToCny));
+    });
+  }, []);
+
+  const connect = async (path: string | null, create = false) => {
+    if (!path) return;
+    setMsg('正在连接并建立索引…');
+    try {
+      const s = await api.setNotes(path, create);
+      await onNotesChanged();
+      setMsg(`已连接 ${home(s.path ?? path)}，索引了 ${s.notes} 篇笔记。`);
+    } catch (e) {
+      setMsg(`连接失败：${(e as Error).message}`);
+    }
+  };
+
+  const saveCurrency = async (patch: Partial<Config['currency']>) => {
+    if (!config) return;
+    const next = await api.updateSettings({ currency: { ...config.currency, ...patch } });
+    setConfig(next);
+    await onSettingsChanged();
+  };
+
+  return (
+    <div className="page">
+      <div className="drag page-drag" />
+      <h1>设置</h1>
+      {msg && <p className="muted">{msg}</p>}
+
+      <h2>笔记文件夹</h2>
+      <p className="muted small">Kaze 记住的事都写成普通的 Markdown 文件放在这里。Kaze 只在里面的 Kaze/ 目录自由写入，改你自己的笔记前会先问你。</p>
+      <section className="box">
+        <div className="row">
+          <div>
+            <div>{notes?.path ? home(notes.path) : '还没有连接'}</div>
+            <div className="muted small">{notes?.path ? `已索引 ${notes.notes} 篇笔记` : notes?.error ?? '新建一个，或者选你已有的笔记库（比如 Obsidian）'}</div>
+          </div>
+          <div className="choices">
+            {!notes?.path && notes?.suggested && (
+              <button className="btn-primary" onClick={() => void connect(notes.suggested, true)}>新建 {home(notes.suggested)}</button>
+            )}
+            <button className="btn-outline" onClick={() => void window.kaze.pickFolder('选择笔记文件夹').then((p) => connect(p, false))}>
+              {notes?.path ? '换一个文件夹…' : '选择已有文件夹…'}
+            </button>
+          </div>
+        </div>
+        {!!notes?.obsidian.filter((p) => p !== notes.path).length && (
+          <div className="row">
+            <div className="muted small">检测到 Obsidian 库</div>
+            <div className="choices">
+              {notes.obsidian.filter((p) => p !== notes.path).map((p) => (
+                <button key={p} className="btn-outline" onClick={() => void connect(p)}>{home(p)}</button>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      <h2>模型服务</h2>
+      <p className="muted small">
+        可以同时连几家，在输入框左下角随时切换。默认服务商：新对话用它的主模型（现在是 {config?.models['kaze-main'].model}），
+        后台整理记忆、起标题用它便宜的小模型（现在是 {config?.models['kaze-small'].model}）。
+      </p>
+      <section className="box prov-box">
+        <ProviderSetup mode="settings" onReady={() => { void onKeySaved(); void onSettingsChanged(); }} />
+      </section>
+
+      <h2>网页搜索</h2>
+      <p className="muted small">
+        填了 Key 之后 Kaze 才能联网搜索。目前支持 Tavily，每月有 1000 次免费额度，在 tavily.com 注册即可获得 Key。
+      </p>
+      <section className="box">
+        <KeyRow provider="tavily" label="Tavily API Key" placeholder="tvly-…" valid={(k) => k.length > 8} onSaved={onKeySaved} setMsg={setMsg} />
+      </section>
+
+      <h2>费用显示</h2>
+      <section className="box">
+        {config && (
+          <>
+            <div className="row">
+              <div>币种</div>
+              <select value={config.currency.code} onChange={(e) => void saveCurrency({ code: e.target.value as 'CNY' | 'USD' })}>
+                <option value="CNY">人民币 ¥</option>
+                <option value="USD">美元 $</option>
+              </select>
+            </div>
+            <div className="row">
+              <div>汇率<div className="muted small">模型价格按美元计，换成人民币时用这个汇率估算</div></div>
+              <div className="choices">
+                <span className="muted">1 美元 =</span>
+                <input type="number" step="0.01" min="1" value={rate} onChange={(e) => setRate(e.target.value)}
+                  onBlur={() => { const v = Number(rate); if (v > 0) void saveCurrency({ usdToCny: v }); else setRate(String(config.currency.usdToCny)); }} />
+                <span className="muted">元</span>
+              </div>
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function KeyRow({ provider, label, placeholder, valid, onSaved, setMsg }: {
+  provider: string; label: string; placeholder: string; valid: (k: string) => boolean;
+  onSaved: () => Promise<void>; setMsg: (m: string) => void;
+}) {
+  const [key, setKey] = useState('');
+  const [has, setHas] = useState(false);
+  useEffect(() => {
+    void window.kaze.hasApiKey(provider).then(setHas);
+  }, [provider]);
+  const save = async () => {
+    setMsg('正在保存并重启后台…');
+    const c = await window.kaze.setApiKey(provider, key);
+    resetConnection(c);
+    setKey('');
+    setHas(true);
+    await onSaved();
+    setMsg('已保存。Key 用系统钥匙串加密存在本机。');
+  };
+  return (
+    <div className="row">
+      <div>
+        <div>{label}</div>
+        <div className="muted small">{has ? '已设置' : '未设置'} · 只保存在这台电脑上</div>
+      </div>
+      <input type="password" value={key} placeholder={placeholder} onChange={(e) => setKey(e.target.value)} />
+      <button className="btn-primary" disabled={!valid(key.trim())} onClick={() => void save()}>保存</button>
+    </div>
+  );
+}
+
+// ---------- 用量 ----------
+
+export function Usage() {
+  const [rows, setRows] = useState<{ purpose: string; calls: number; input: number; cacheRead: number; output: number; costUsd: number }[]>([]);
+  useEffect(() => {
+    void api.usage(14).then(setRows);
+  }, []);
+  const total = rows.reduce((s, r) => s + r.costUsd, 0);
+  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记' };
+  return (
+    <div className="page">
+      <div className="drag page-drag" />
+      <h1>用量 · 近 14 天</h1>
+      <p className="muted">费用按模型目录价格估算，以服务商账单为准。合计 {formatCost(total)}</p>
+      <section className="box">
+        <div className="row head"><span>用途</span><span>调用</span><span>输入</span><span>缓存命中</span><span>输出</span><span>费用</span></div>
+        {rows.map((r) => (
+          <div className="row" key={r.purpose}>
+            <span>{names[r.purpose] ?? r.purpose}</span>
+            <span>{r.calls}</span>
+            <span>{formatTokens(r.input + r.cacheRead)}</span>
+            <span>{Math.round((r.cacheRead / Math.max(1, r.input + r.cacheRead)) * 100)}%</span>
+            <span>{formatTokens(r.output)}</span>
+            <span>{formatCost(r.costUsd)}</span>
+          </div>
+        ))}
+        {!rows.length && <div className="row muted">还没有用量</div>}
+      </section>
+    </div>
+  );
+}
+
+// ---------- 改动记录 ----------
+
+type Filter = 'all' | 'memory' | 'kaze' | 'user';
+const ACTOR: Record<string, string> = { kaze: 'Kaze 写入', approved: '你批准', revert: '撤销操作', user: '你修改' };
+const TOOL: Record<string, string> = { memory: '对话中记下', review: '后台复盘', rollover: '每日滚动', panel: '你在记忆面板修改', quick: '快速唤起里记的', 'session-note': '对话整理成笔记' };
+// 技能也是记忆的一部分（「事情怎么做」），筛选时归到「记忆」
+const MEMORY_TOOLS = new Set(['memory', 'review', 'rollover', 'panel', 'skill']);
+const inKazeArea = (p: string) => p === 'Kaze' || p.startsWith('Kaze/');
+
+/** 这条改动是谁、因为什么做的 */
+export function changeLabel(e: JournalEntry): string {
+  if (e.actor === 'revert') return ACTOR.revert;
+  if (e.tool === 'skill') return e.actor === 'kaze' ? 'Kaze 改技能' : '你改技能';
+  return (e.tool && TOOL[e.tool]) || ACTOR[e.actor] || e.actor;
+}
+
+export function Journal({ onOpenSession, onChanged }: { onOpenSession: (id: string) => void; onChanged: () => void }) {
+  const [entries, setEntries] = useState<JournalEntry[]>([]);
+  const [filter, setFilter] = useState<Filter>('all');
+  const [selected, setSelected] = useState<JournalDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const reload = useCallback(async () => setEntries(await api.journal()), []);
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const select = async (id: number) => {
+    setError(null);
+    setSelected(await api.journalEntry(id));
+  };
+
+  const revert = async (id: number) => {
+    setError(null);
+    try {
+      await api.revert(id);
+      await reload();
+      onChanged();
+      await select(id);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const shown = entries.filter((e) =>
+    filter === 'all' ? true
+      : filter === 'memory' ? MEMORY_TOOLS.has(e.tool ?? '')
+        : filter === 'kaze' ? inKazeArea(e.path) && !MEMORY_TOOLS.has(e.tool ?? '')
+          : !inKazeArea(e.path) && !MEMORY_TOOLS.has(e.tool ?? ''));
+  const groups = new Map<string, JournalEntry[]>();
+  for (const e of shown) {
+    const day = dayLabel(e.createdAt);
+    groups.set(day, [...(groups.get(day) ?? []), e]);
+  }
+
+  return (
+    <div className="journal">
+      <div className="journal-list">
+        <div className="drag page-drag" />
+        <h1>改动记录</h1>
+        <p className="muted">Kaze 对你笔记文件夹的每一次写入都在这里，都可以撤销。</p>
+        <div className="filters">
+          {(['all', 'memory', 'kaze', 'user'] as Filter[]).map((f) => (
+            <button key={f} className={`filter ${filter === f ? 'active' : ''}`} onClick={() => setFilter(f)}>
+              {{ all: '全部', memory: '记忆', kaze: 'Kaze 新建的笔记', user: '你的笔记' }[f]}
+            </button>
+          ))}
+        </div>
+        {error && <p className="error">{error}</p>}
+        {!shown.length && <p className="muted">还没有改动。</p>}
+        {[...groups].map(([day, list]) => (
+          <div key={day}>
+            <div className="day">{day}</div>
+            {list.map((e) => (
+              <div key={e.id} className={`entry ${selected?.id === e.id ? 'active' : ''} ${e.revertedBy ? 'reverted' : ''}`}>
+                <button className="entry-main" onClick={() => void select(e.id)}>
+                  <div className="entry-title">{e.summary}</div>
+                  <div className="entry-sub">{e.path} · {changeLabel(e)}{e.revertedBy ? ' · 已撤销' : ''}</div>
+                </button>
+                <span className="entry-time">{time(e.createdAt)}</span>
+                {!e.revertedBy && e.actor !== 'revert' && <button className="link" onClick={() => void revert(e.id)}>撤销</button>}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+      <aside className="journal-detail">
+        <div className="drag page-drag" />
+        {selected ? (
+          <>
+            <h2>{selected.summary}</h2>
+            <div className="muted small">{selected.path} · {dayLabel(selected.createdAt)} {time(selected.createdAt)} · {changeLabel(selected)}</div>
+            {selected.reason && <div className="small">原因：{selected.reason}</div>}
+            <Diff text={selected.diff} />
+            {selected.session && (
+              <button className="link small" onClick={() => onOpenSession(selected.session!.id)}>来自对话：{selected.session.title}</button>
+            )}
+            <div className="spacer" />
+            <div className="actions">
+              {selected.afterHash && <button className="btn-outline" onClick={() => void window.kaze.openNote(`${selected.root}/${selected.path}`)}>打开文件</button>}
+              {!selected.revertedBy && selected.actor !== 'revert' && (
+                <button className="btn-primary" onClick={() => void revert(selected.id)}>恢复到改动前</button>
+              )}
+            </div>
+          </>
+        ) : (
+          <p className="muted">选一条记录查看改了什么。</p>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+export function dayLabel(ms: number): string {
+  const d = new Date(ms);
+  const today = new Date();
+  const diff = Math.round((new Date(today.toDateString()).getTime() - new Date(d.toDateString()).getTime()) / 86_400_000);
+  return diff === 0 ? '今天' : diff === 1 ? '昨天' : d.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' });
+}
+
+export function time(ms: number): string {
+  return new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+}

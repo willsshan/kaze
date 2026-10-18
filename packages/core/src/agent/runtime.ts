@@ -1,0 +1,334 @@
+// 对话运行时：每个会话一个 Pi Agent，负责恢复历史、流式输出、落库和记账。
+import { Agent, type AgentEvent, type AgentMessage } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
+import type { ModelGateway } from '../llm/gateway.ts';
+import type { Store } from '../store.ts';
+import type { ConfigStore, ThinkingLevel } from '../config.ts';
+import type { Journal } from '../vault/journal.ts';
+import type { Notes } from '../vault/notes.ts';
+import type { Approvals, ApprovalRequest } from './approvals.ts';
+import { TASK_PREFIX, buildSystemPrompt, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
+import { dayKey, type MemoryService } from '../memory/memory.ts';
+import { buildTools, describeTool } from './tools.ts';
+import { COMPACT, SUMMARY_PROMPT, estimateMessages, injectSummary, planCut, renderForSummary } from './compact.ts';
+import { estimateTokens } from '../memory/memory.ts';
+import type { Skills } from '../skills/skills.ts';
+import type { McpManager } from '../mcp/mcp.ts';
+import type { Schedule, Scheduler } from '../schedule/schedule.ts';
+
+export type ChatEvent =
+  | { type: 'delta'; text: string }
+  | { type: 'thinking'; text: string }
+  | { type: 'tool'; id: string; name: string; label: string; state: 'start' | 'end'; isError?: boolean }
+  | ({ type: 'approval'; id: string } & ApprovalRequest)
+  | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
+  /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
+  | { type: 'compact'; state: 'start' | 'end'; ok?: boolean }
+  | { type: 'error'; message: string }
+  | { type: 'done' };
+
+export type DisplayMessage = {
+  /** notice：界面上的分隔提示，比如「以上内容已整理成摘要」 */
+  role: 'user' | 'assistant' | 'notice';
+  /** 这条在库里的消息序号（连续几条助手消息合成一条时取第一条），搜索结果据此定位 */
+  seq?: number;
+  text: string;
+  thinking?: string;
+  tools?: string[];
+  usage?: { input: number; cacheRead: number; output: number; costUsd: number };
+};
+
+/** persisted：Agent 消息里已落库的条数；dbSeq：库里下一条消息的序号。 */
+type Live = {
+  agent: Agent; persisted: number; dbSeq: number; day: string; emit: (e: ChatEvent) => void;
+  /** 定时任务在跑、用户不在场：需要确认的操作一律不做 */
+  unattended: boolean;
+};
+
+export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron' };
+
+export type RuntimeDeps = {
+  gateway: ModelGateway; store: Store; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals; memory: MemoryService;
+  skills?: Skills; mcp?: McpManager; schedules?: Scheduler;
+  /** 每轮对话结束后调用（后台复盘据此排队） */
+  onTurnEnd?: (sessionId: string) => void;
+};
+
+export class Runtime {
+  private readonly live = new Map<string, Live>();
+  private readonly gateway: ModelGateway;
+  private readonly store: Store;
+
+  constructor(private readonly deps: RuntimeDeps) {
+    this.gateway = deps.gateway;
+    this.store = deps.store;
+  }
+
+  /** 笔记文件夹、搜索 Key、技能或 MCP 变了：丢掉空闲会话的 Agent，下一轮按新的提示词和工具重建。 */
+  invalidate() {
+    for (const [id, l] of this.live) if (!l.agent.state.isStreaming) this.live.delete(id);
+  }
+
+  private get(sessionId: string): Live {
+    const existing = this.live.get(sessionId);
+    if (existing) return existing;
+    const session = this.store.getSession(sessionId);
+    const stored = this.store.loadMessages(sessionId);
+    // 库里第一条系统消息是旧版本的提示词和工具清单，每次加载都换成当前的，
+    // 这样能力变化后老对话也能用上；同一版本下内容不变，不影响缓存命中。
+    let history = stored[0]?.role === 'system' ? stored.slice(1) : stored;
+    // 压缩过的对话：摘要 + 切点之后的原文
+    const comp = this.store.getCompaction(sessionId);
+    const kept = comp ? stored.slice(comp.upto) : [];
+    if (comp && kept[0]?.role === 'user') history = [injectSummary(kept[0], comp.summary), ...kept.slice(1)];
+    const webSearchKey = () => this.gateway.apiKey('tavily');
+    const day = dayKey();
+    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false };
+    const confirm = (req: ApprovalRequest, signal?: AbortSignal) =>
+      live.unattended ? Promise.resolve(false) : this.deps.approvals.request(sessionId, req, (e) => live.emit(e), signal);
+    const skills = this.deps.skills?.active() ?? [];
+    const tools = buildTools({
+      sessionId,
+      vault: () => this.deps.notes.vault,
+      index: () => this.deps.notes.index,
+      journal: this.deps.journal,
+      confirm,
+      webSearchKey,
+      onWrite: () => this.deps.notes.reindexNow(),
+      memory: this.deps.memory,
+      searchChats: (q, n) => this.store.searchMessages(q, n, sessionId),
+      skills: this.deps.skills,
+      schedules: this.deps.schedules,
+      unattended: () => live.unattended,
+    }).concat(this.deps.mcp?.agentTools(confirm) ?? []);
+    const agent = new Agent({
+      initialState: {
+        messages: history,
+        systemPrompt: buildSystemPrompt({
+          vaultConnected: !!this.deps.notes.vault,
+          webSearch: !!webSearchKey(),
+          skills: skills.map((s) => ({ name: s.name, description: s.description })),
+          mcp: this.deps.mcp?.connectedNames(),
+        }, this.snapshot(sessionId, day)),
+        tools,
+        model: this.gateway.resolveRef(session?.model ?? null),
+        thinkingLevel: (session?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel,
+      },
+      streamFn: this.gateway.streamFn,
+      getApiKey: (provider) => this.gateway.apiKey(provider),
+      sessionId,
+      toolExecution: 'sequential',
+    });
+    live.agent = agent;
+    // 开头的系统消息每次加载都重新生成，不用落库；之后新增的消息从 dbSeq 接着往后写
+    live.persisted = agent.state.messages.length;
+    if (!stored.length) {
+      this.store.appendMessages(sessionId, agent.state.messages.slice(0, 1), 0);
+      live.dbSeq = 1;
+    }
+    this.live.set(sessionId, live);
+    return live;
+  }
+
+  /**
+   * 常驻记忆快照：同一个会话在同一天里只取一次并存进库，Core 重启也不变，
+   * 这样系统提示词前缀一直相同，能命中缓存。过了凌晨 4 点再聊，就换成新的一天的快照。
+   */
+  private snapshot(sessionId: string, day: string): Snapshot | null {
+    const saved = this.store.getSnapshot(sessionId);
+    if (saved.snapshot && saved.day === day) return JSON.parse(saved.snapshot) as Snapshot;
+    let snap: Snapshot | null = null;
+    try {
+      snap = this.deps.memory.snapshot();
+    } catch {
+      // 读不到记忆文件时先不带记忆，不影响对话
+    }
+    if (snap) this.store.setSnapshot(sessionId, JSON.stringify(snap), day);
+    return snap;
+  }
+
+  async chat(sessionId: string, text: string, emit: (e: ChatEvent) => void, opts: ChatOptions = {}): Promise<void> {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error('会话不存在');
+    const stale = this.live.get(sessionId);
+    if (stale && !stale.agent.state.isStreaming && stale.day !== dayKey()) this.live.delete(sessionId);
+    const live = this.get(sessionId);
+    const { agent } = live;
+    if (agent.state.isStreaming) throw new Error('上一条消息还在处理中');
+    const firstTurn = !agent.state.messages.some((m) => m.role === 'user');
+    live.emit = emit;
+    live.unattended = !!opts.unattended;
+    const purpose = opts.purpose ?? 'chat';
+
+    const unsubscribe = agent.subscribe((e: AgentEvent) => {
+      if (e.type === 'message_update' && e.assistantMessageEvent.type === 'text_delta') {
+        emit({ type: 'delta', text: e.assistantMessageEvent.delta });
+      } else if (e.type === 'message_update' && e.assistantMessageEvent.type === 'thinking_delta') {
+        emit({ type: 'thinking', text: e.assistantMessageEvent.delta });
+      } else if (e.type === 'tool_execution_start') {
+        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: this.describe(e.toolName, e.args), state: 'start' });
+      } else if (e.type === 'tool_execution_end') {
+        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: '', state: 'end', isError: e.isError });
+      } else if (e.type === 'message_end' && e.message.role === 'assistant') {
+        const m = e.message as AssistantMessage;
+        this.gateway.record(m, purpose, 'kaze-main', sessionId);
+        emit({ type: 'usage', input: m.usage.input, cacheRead: m.usage.cacheRead, output: m.usage.output, costUsd: m.usage.cost.total });
+      }
+    });
+    await this.maybeCompact(sessionId, live, emit);
+    try {
+      await agent.prompt(withTime(text));
+      if (agent.state.errorMessage) emit({ type: 'error', message: agent.state.errorMessage });
+    } finally {
+      unsubscribe();
+      live.emit = () => {};
+      live.unattended = false;
+      const fresh = agent.state.messages.slice(live.persisted);
+      this.store.appendMessages(sessionId, fresh, live.dbSeq);
+      live.persisted += fresh.length;
+      live.dbSeq += fresh.length;
+    }
+    emit({ type: 'done' });
+    if (opts.unattended) return;
+    if (firstTurn) void this.autoTitle(sessionId, text);
+    this.deps.onTurnEnd?.(sessionId);
+  }
+
+  /**
+   * 跑一次定时任务：每个任务有自己的对话，结果都记在里面，方便用户回头看。
+   * 任务对话不进后台复盘，免得把自动生成的内容当成用户说过的话记进记忆。
+   */
+  async runTask(s: Schedule): Promise<{ sessionId: string; text: string }> {
+    let sessionId = s.sessionId && this.store.getSession(s.sessionId) ? s.sessionId : null;
+    if (!sessionId) {
+      sessionId = this.store.createSession().id;
+      this.store.renameSession(sessionId, `定时：${s.title}`.slice(0, 24));
+    }
+    let out = '';
+    let afterTools = 0;
+    let error: string | null = null;
+    await this.chat(sessionId, TASK_PREFIX(s.title) + (s.prompt ?? s.title), (e) => {
+      if (e.type === 'delta') out += e.text;
+      else if (e.type === 'tool' && e.state === 'start') afterTools = out.length;
+      else if (e.type === 'error') error = e.message;
+    }, { unattended: true, purpose: 'cron' });
+    this.store.setReviewed(sessionId, this.store.loadMessages(sessionId).length);
+    if (error && !out.trim()) throw new Error(error);
+    // 工具调用前的过渡语（「我先查一下」）不要，只取最后一次工具调用之后的回答
+    return { sessionId, text: out.slice(afterTools).trim() || out.trim() };
+  }
+
+  /**
+   * 上下文太长时先压缩再发新消息。此时 Agent 里的消息都已落库，
+   * 新的切点换算成库里的序号：Agent 的第 1 条对应库里的 base（没压缩过是 1）。
+   */
+  private async maybeCompact(sessionId: string, live: Live, emit: (e: ChatEvent) => void) {
+    const { agent } = live;
+    const msgs = agent.state.messages;
+    const window = agent.state.model.contextWindow || 128_000;
+    const used = estimateTokens(agent.state.systemPrompt) + estimateMessages(msgs.slice(1)) + 2_000;
+    if (used < Math.min(COMPACT.triggerTokens, window * 0.6)) return;
+    const cut = planCut(msgs);
+    // 能压掉的内容太少（比如大部分是系统提示和最近一轮）就不压，免得每轮都压一次、白白打掉缓存
+    if (cut === null || estimateMessages(msgs.slice(1, cut)) < COMPACT.keepTokens) return;
+    emit({ type: 'compact', state: 'start' });
+    try {
+      const model = this.gateway.resolve('kaze-small');
+      const res = await this.gateway.models.completeSimple(
+        model,
+        { systemPrompt: SUMMARY_PROMPT, messages: [{ role: 'user', content: renderForSummary(msgs.slice(1, cut)), timestamp: Date.now() }] },
+        { apiKey: this.gateway.apiKey(model.provider) },
+      );
+      this.gateway.record(res, 'compact', 'kaze-small', sessionId);
+      const summary = res.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('').trim();
+      if (!summary || res.stopReason === 'error') throw new Error(res.errorMessage ?? '摘要为空');
+      const base = this.store.getCompaction(sessionId)?.upto ?? 1;
+      this.store.setCompaction(sessionId, base + cut - 1, summary);
+      agent.state.messages = [msgs[0], injectSummary(msgs[cut], summary), ...msgs.slice(cut + 1)];
+      live.persisted = agent.state.messages.length;
+      emit({ type: 'compact', state: 'end', ok: true });
+    } catch {
+      // 压缩失败就照常发送，上下文还没到模型的硬上限
+      emit({ type: 'compact', state: 'end', ok: false });
+    }
+  }
+
+  /** 换模型或思考强度：存进会话，并作为以后新对话的默认值；正在用的 Agent 下一轮生效 */
+  setModel(sessionId: string, ref: string, thinking: ThinkingLevel) {
+    const model = this.gateway.resolveRef(ref);
+    this.store.setSessionModel(sessionId, `${model.provider}/${model.id}`, thinking);
+    this.deps.config.update({ models: { ...this.deps.config.get().models, 'kaze-main': { provider: String(model.provider), model: model.id } }, thinking });
+    const live = this.live.get(sessionId);
+    if (live) {
+      live.agent.state.model = model;
+      live.agent.state.thinkingLevel = thinking;
+    }
+  }
+
+  private describe(name: string, args: Record<string, unknown>) {
+    return this.deps.mcp?.describe(name) ?? describeTool(name, args);
+  }
+
+  abort(sessionId: string) {
+    this.live.get(sessionId)?.agent.abort();
+  }
+
+  /** 用小模型给新对话起标题，失败就保留默认标题。 */
+  private async autoTitle(sessionId: string, firstText: string) {
+    try {
+      const model = this.gateway.resolve('kaze-small');
+      const res = await this.gateway.models.completeSimple(
+        model,
+        {
+          systemPrompt: '用不超过 12 个字概括用户这句话的主题。只输出标题，不要标点和引号。',
+          messages: [{ role: 'user', content: firstText.slice(0, 500), timestamp: Date.now() }],
+        },
+        { apiKey: this.gateway.apiKey(model.provider) },
+      );
+      this.gateway.record(res, 'title', 'kaze-small', sessionId);
+      const title = res.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('').trim().slice(0, 24);
+      if (title) this.store.renameSession(sessionId, title);
+    } catch {
+      // 起标题失败不影响对话
+    }
+  }
+
+  /** 给界面看的消息：去掉系统消息、工具结果和时间标记，按轮附上用量。 */
+  displayMessages(sessionId: string): DisplayMessage[] {
+    const out: DisplayMessage[] = [];
+    const comp = this.store.getCompaction(sessionId);
+    for (const { seq, message: m } of this.store.loadMessagesWithSeq(sessionId)) {
+      if (seq === comp?.upto) out.push({ role: 'notice', text: '以上较早的内容已整理成摘要，Kaze 仍然记得要点' });
+      if (m.role === 'user') {
+        out.push({ role: 'user', seq, text: stripTaskPrefix(stripTime(textOf(m.content))) });
+      } else if (m.role === 'assistant') {
+        const a = m as AssistantMessage;
+        const text = textOf(a.content);
+        const thinking = a.content.flatMap((c) => (c.type === 'thinking' && c.thinking ? [c.thinking] : [])).join('\n\n');
+        const tools = a.content.flatMap((c) => (c.type === 'toolCall' ? [this.describe(c.name, c.arguments as Record<string, unknown>)] : []));
+        const usage = { input: a.usage.input, cacheRead: a.usage.cacheRead, output: a.usage.output, costUsd: a.usage.cost.total };
+        const last = out.at(-1);
+        if (last?.role === 'assistant') {
+          if (text) last.text = last.text ? `${last.text}\n\n${text}` : text;
+          last.usage = sumUsage(last.usage!, usage);
+          if (tools.length) last.tools = [...(last.tools ?? []), ...tools];
+          if (thinking) last.thinking = last.thinking ? `${last.thinking}\n\n${thinking}` : thinking;
+        } else {
+          // 只调用了工具、没有文字的回合也要占位，后面的回答会并进来，用量才不会漏算
+          out.push({ role: 'assistant', seq, text: text || (a.errorMessage ? `（出错了：${a.errorMessage}）` : ''), usage, ...(tools.length ? { tools } : {}), ...(thinking ? { thinking } : {}) });
+        }
+      }
+    }
+    return out;
+  }
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.flatMap((c: { type: string; text?: string }) => (c.type === 'text' && c.text ? [c.text] : [])).join('');
+}
+
+function sumUsage(a: NonNullable<DisplayMessage['usage']>, b: NonNullable<DisplayMessage['usage']>) {
+  return { input: a.input + b.input, cacheRead: a.cacheRead + b.cacheRead, output: a.output + b.output, costUsd: a.costUsd + b.costUsd };
+}

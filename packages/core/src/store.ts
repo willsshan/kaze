@@ -1,0 +1,259 @@
+// 会话、消息、用量的持久化。所有数据都带 agent_id，为 v0.2 的多 Agent 预留。
+import { randomUUID } from 'node:crypto';
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import { openDb, tx, type DB } from './sqlite.ts';
+import { indexText } from './search/cjk.ts';
+import { searchChats, type ChatSearchOptions } from './search/chats.ts';
+import { stripTaskPrefix, stripTime } from './agent/prompt.ts';
+import { SCHEDULE_MIGRATION } from './schedule/schedule.ts';
+
+export type Session = {
+  id: string; agentId: string; title: string; createdAt: number; updatedAt: number;
+  /** 「服务商/模型」，null 表示用默认主模型 */
+  model: string | null;
+  thinking: string | null;
+};
+
+export type UsageRecord = {
+  sessionId: string | null;
+  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note';
+  logicalModel: string;
+  provider: string;
+  model: string;
+  input: number; // 未命中缓存的输入
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+  reasoning: number;
+  costUsd: number;
+};
+
+const MIGRATIONS = [
+  `CREATE TABLE sessions (
+     id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, title TEXT NOT NULL,
+     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+   CREATE TABLE messages (
+     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+     seq INTEGER NOT NULL, role TEXT NOT NULL, json TEXT NOT NULL, created_at INTEGER NOT NULL,
+     PRIMARY KEY (session_id, seq));
+   CREATE TABLE usage (
+     id INTEGER PRIMARY KEY, session_id TEXT, purpose TEXT NOT NULL, logical_model TEXT NOT NULL,
+     provider TEXT NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL,
+     cache_write INTEGER NOT NULL, output INTEGER NOT NULL, reasoning INTEGER NOT NULL,
+     cost_usd REAL NOT NULL, created_at INTEGER NOT NULL);
+   CREATE INDEX usage_created ON usage(created_at);`,
+  // M2：写入日志。改前改后的内容按哈希存在 blobs/ 目录，表里只记哈希
+  `CREATE TABLE write_journal (
+     id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL,
+     before_hash TEXT, after_hash TEXT, summary TEXT NOT NULL, reason TEXT NOT NULL,
+     actor TEXT NOT NULL, session_id TEXT, tool TEXT, reverted_by INTEGER);
+   CREATE INDEX write_journal_created ON write_journal(created_at);`,
+  // M3：会话开始时冻结的常驻记忆快照；复盘进度；历史对话全文索引；后台任务的小状态
+  `ALTER TABLE sessions ADD COLUMN snapshot TEXT;
+   ALTER TABLE sessions ADD COLUMN snapshot_day TEXT;
+   ALTER TABLE sessions ADD COLUMN reviewed_upto INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE message_index (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
+   CREATE INDEX message_index_session ON message_index(session_id);
+   CREATE VIRTUAL TABLE message_fts USING fts5(body, content='', contentless_delete=1);
+   CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+  // 每个会话可以单独选模型和思考强度（null 表示用默认）
+  `ALTER TABLE sessions ADD COLUMN model TEXT;
+   ALTER TABLE sessions ADD COLUMN thinking TEXT;`,
+  // 长对话压缩：compact_upto 是第一条保留原文的消息序号，之前的都由摘要代替
+  `ALTER TABLE sessions ADD COLUMN compact_upto INTEGER;
+   ALTER TABLE sessions ADD COLUMN compact_summary TEXT;`,
+  // 提醒和定时任务
+  SCHEDULE_MIGRATION,
+  // 全局搜索：清空历史对话索引，打开时重建（去掉定时任务的开场说明）
+  `DELETE FROM message_index;
+   INSERT INTO message_fts (message_fts) VALUES ('delete-all');`,
+];
+
+/** 第一个需要重建历史索引的版本：升级跨过它时把已有的对话重新索引一遍 */
+const REINDEX_AT = MIGRATIONS.length;
+
+export class Store {
+  readonly db: DB;
+
+  constructor(path: string) {
+    this.db = openDb(path);
+    const v = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+    for (let i = v; i < MIGRATIONS.length; i++) {
+      tx(this.db, () => {
+        this.db.exec(MIGRATIONS[i]);
+        this.db.exec(`PRAGMA user_version = ${i + 1}`);
+      });
+    }
+    // 升级到有历史检索（或索引规则变了）的版本时，把已有的对话重新补进索引
+    if (v > 0 && v < REINDEX_AT) this.backfillMessageIndex();
+  }
+
+  private backfillMessageIndex() {
+    const rows = this.db.prepare('SELECT session_id, seq, json, created_at FROM messages ORDER BY session_id, seq').all() as { session_id: string; seq: number; json: string; created_at: number }[];
+    tx(this.db, () => {
+      for (const r of rows) this.indexMessage(r.session_id, r.seq, JSON.parse(r.json) as AgentMessage, r.created_at);
+    });
+  }
+
+  private indexMessage(sessionId: string, seq: number, m: AgentMessage, at: number) {
+    if (m.role !== 'user' && m.role !== 'assistant') return;
+    const text = messageText(m);
+    if (!text.trim()) return;
+    const { lastInsertRowid } = this.db
+      .prepare('INSERT INTO message_index (session_id, seq, role, text, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(sessionId, seq, m.role, text, at);
+    this.db.prepare('INSERT INTO message_fts (rowid, body) VALUES (?, ?)').run(Number(lastInsertRowid), indexText(text));
+  }
+
+  /** 跨会话搜索，给界面用：按会话分组，带高亮片段和消息序号 */
+  searchChats(query: string, opts?: ChatSearchOptions) {
+    return searchChats(this.db, query, opts);
+  }
+
+  /** 给 Agent 翻历史用：不分组，取最相关的几条，片段长一些 */
+  searchMessages(query: string, limit = 5, excludeSession?: string) {
+    const r = searchChats(this.db, query, { excludeSession, perSession: limit, sessions: limit * 2, radius: 100 });
+    return r.sessions
+      .flatMap((s) => s.hits.map((h) => ({ sessionId: s.id, title: s.title, role: h.role, createdAt: h.createdAt, score: h.score, text: h.snippet.map((x) => x.text).join('') })))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map(({ score: _, ...h }) => h);
+  }
+
+  getSnapshot(sessionId: string): { snapshot: string | null; day: string | null } {
+    const r = this.db.prepare('SELECT snapshot, snapshot_day AS day FROM sessions WHERE id = ?').get(sessionId) as { snapshot: string | null; day: string | null } | undefined;
+    return r ?? { snapshot: null, day: null };
+  }
+
+  setSnapshot(sessionId: string, snapshot: string, day: string) {
+    this.db.prepare('UPDATE sessions SET snapshot = ?, snapshot_day = ? WHERE id = ?').run(snapshot, day, sessionId);
+  }
+
+  /** 有新消息没复盘过的会话 */
+  pendingReviews(): { id: string; updatedAt: number; reviewedUpto: number; lastSeq: number; userTurns: number }[] {
+    return this.db
+      .prepare(
+        `SELECT s.id, s.updated_at AS updatedAt, s.reviewed_upto AS reviewedUpto, max(m.seq) AS lastSeq,
+           sum(CASE WHEN m.role = 'user' AND m.seq >= s.reviewed_upto THEN 1 ELSE 0 END) AS userTurns
+         FROM sessions s JOIN messages m ON m.session_id = s.id
+         GROUP BY s.id HAVING max(m.seq) >= s.reviewed_upto AND userTurns > 0`,
+      )
+      .all() as never;
+  }
+
+  loadMessagesFrom(sessionId: string, fromSeq: number): AgentMessage[] {
+    return (this.db.prepare('SELECT json FROM messages WHERE session_id = ? AND seq >= ? ORDER BY seq').all(sessionId, fromSeq) as { json: string }[])
+      .map((r) => JSON.parse(r.json) as AgentMessage);
+  }
+
+  getCompaction(sessionId: string): { upto: number; summary: string } | null {
+    const r = this.db.prepare('SELECT compact_upto, compact_summary FROM sessions WHERE id = ?').get(sessionId) as { compact_upto: number | null; compact_summary: string | null } | undefined;
+    return r?.compact_upto != null && r.compact_summary ? { upto: r.compact_upto, summary: r.compact_summary } : null;
+  }
+
+  setCompaction(sessionId: string, upto: number, summary: string) {
+    this.db.prepare('UPDATE sessions SET compact_upto = ?, compact_summary = ? WHERE id = ?').run(upto, summary, sessionId);
+  }
+
+  setReviewed(sessionId: string, upto: number) {
+    this.db.prepare('UPDATE sessions SET reviewed_upto = ? WHERE id = ?').run(upto, sessionId);
+  }
+
+  kvGet(key: string): string | null {
+    return (this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null;
+  }
+
+  kvSet(key: string, value: string) {
+    this.db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
+  createSession(agentId = 'kaze', title = '新对话'): Session {
+    const now = Date.now();
+    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null };
+    this.db
+      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt);
+    return s;
+  }
+
+  getSession(id: string): Session | undefined {
+    const r = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Record<string, never> | undefined;
+    return r && toSession(r);
+  }
+
+  listSessions(agentId = 'kaze', limit = 50): Session[] {
+    return (this.db
+      .prepare('SELECT * FROM sessions WHERE agent_id = ? ORDER BY updated_at DESC LIMIT ?')
+      .all(agentId, limit) as Record<string, never>[]).map(toSession);
+  }
+
+  setSessionModel(id: string, model: string | null, thinking: string | null) {
+    this.db.prepare('UPDATE sessions SET model = ?, thinking = ? WHERE id = ?').run(model, thinking, id);
+  }
+
+  renameSession(id: string, title: string) {
+    this.db.prepare('UPDATE sessions SET title = ? WHERE id = ?').run(title, id);
+  }
+
+  loadMessages(sessionId: string): AgentMessage[] {
+    return (this.db
+      .prepare('SELECT json FROM messages WHERE session_id = ? ORDER BY seq')
+      .all(sessionId) as { json: string }[]).map((r) => JSON.parse(r.json) as AgentMessage);
+  }
+
+  /** 带库里序号的消息，界面显示和搜索定位用 */
+  loadMessagesWithSeq(sessionId: string): { seq: number; message: AgentMessage }[] {
+    return (this.db
+      .prepare('SELECT seq, json FROM messages WHERE session_id = ? ORDER BY seq')
+      .all(sessionId) as { seq: number; json: string }[]).map((r) => ({ seq: r.seq, message: JSON.parse(r.json) as AgentMessage }));
+  }
+
+  /** 追加从 fromSeq 开始的新消息（Agent 的消息记录只会在末尾增长）。 */
+  appendMessages(sessionId: string, messages: AgentMessage[], fromSeq: number) {
+    const now = Date.now();
+    tx(this.db, () => {
+      const ins = this.db.prepare('INSERT INTO messages (session_id, seq, role, json, created_at) VALUES (?, ?, ?, ?, ?)');
+      messages.forEach((m, i) => {
+        ins.run(sessionId, fromSeq + i, m.role, JSON.stringify(m), now);
+        this.indexMessage(sessionId, fromSeq + i, m, now);
+      });
+      this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(now, sessionId);
+    });
+  }
+
+  recordUsage(u: UsageRecord) {
+    this.db
+      .prepare(
+        `INSERT INTO usage (session_id, purpose, logical_model, provider, model, input, cache_read, cache_write,
+         output, reasoning, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(u.sessionId, u.purpose, u.logicalModel, u.provider, u.model, u.input, u.cacheRead, u.cacheWrite,
+        u.output, u.reasoning, u.costUsd, Date.now());
+  }
+
+  usageSince(sinceMs: number) {
+    return this.db
+      .prepare(
+        `SELECT purpose, count(*) AS calls, sum(input) AS input, sum(cache_read) AS cacheRead,
+         sum(output) AS output, sum(cost_usd) AS costUsd FROM usage WHERE created_at >= ? GROUP BY purpose`,
+      )
+      .all(sinceMs) as { purpose: string; calls: number; input: number; cacheRead: number; output: number; costUsd: number }[];
+  }
+
+  sessionUsage(sessionId: string) {
+    return this.db
+      .prepare(`SELECT sum(input + cache_read + output) AS tokens, sum(cost_usd) AS costUsd FROM usage WHERE session_id = ?`)
+      .get(sessionId) as { tokens: number | null; costUsd: number | null };
+  }
+}
+
+function toSession(r: Record<string, never>): Session {
+  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null };
+}
+
+/** 消息里给人看的文字：用户消息去掉时间标记，助手消息只取文字部分 */
+export function messageText(m: AgentMessage): string {
+  const c = (m as { content: unknown }).content;
+  const text = typeof c === 'string' ? c : Array.isArray(c) ? c.flatMap((p: { type: string; text?: string }) => (p.type === 'text' && p.text ? [p.text] : [])).join('') : '';
+  return m.role === 'user' ? stripTaskPrefix(stripTime(text)) : text;
+}

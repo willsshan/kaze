@@ -1,0 +1,173 @@
+// 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
+import type { NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
+export type { NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
+
+export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill };
+export type NoteInfo = { vault: boolean; existing: string | null; folder: string; folders: string[]; kinds: Record<NoteKind, string> };
+export type NoteEvent = { type: 'delta'; text: string } | { type: 'draft'; draft: NoteDraft } | { type: 'error'; message: string } | { type: 'done' };
+export type ScheduleView = Schedule & { repeatText: string; nextText: string | null };
+export type ParsedSchedule = { kind: 'remind' | 'task'; title: string; prompt: string | null; repeat: Repeat; preview: string; next: number };
+export type NotesInfo = NotesStatus & { suggested: string; obsidian: string[] };
+export type JournalDetail = JournalEntry & { diff: string; session: Session | null };
+export type ApprovalEvent = Extract<ChatEvent, { type: 'approval' }>;
+export type { MemoryTarget };
+export type MemoryFile = { path: string; content: string; chars: number; limit: number };
+export type DayEntry = { day: string; summary: string | null; items: string[] };
+export type MemoryOverview =
+  | { available: false }
+  | {
+      available: true;
+      dir: string;
+      dailyFolder: string;
+      files: Record<MemoryTarget, MemoryFile>;
+      recent: { today: DayEntry; days: DayEntry[]; todayPath: string; todayChars: number; todayLimit: number };
+      resident: { persona: number; about: number; memory: number; recent: number; budget: number };
+      recentChanges: JournalEntry[];
+    };
+export type SessionDetail = Session & { model: string; thinking: Thinking; usage: { tokens: number | null; costUsd: number | null } };
+export type Thinking = 'off' | 'low' | 'medium' | 'high';
+export type ModelInfo = {
+  ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; contextWindow: number; available: boolean;
+  cost: { input: number; output: number; cacheRead: number };
+};
+export type UsageRow = { purpose: string; calls: number; input: number; cacheRead: number; output: number; costUsd: number };
+
+let conn: Promise<{ port: number; token: string }> | null = null;
+const connection = () => (conn ??= window.kaze.core());
+export const resetConnection = (c?: { port: number; token: string }) => {
+  conn = c ? Promise.resolve(c) : null;
+};
+
+async function call<T>(path: string, init: RequestInit = {}, retried = false): Promise<Response> {
+  const { port, token } = await connection();
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${port}${path}`, {
+      ...init,
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...init.headers },
+    });
+  } catch (err) {
+    // Core 重启后端口会变：重新向主进程要一次连接信息再试
+    if (retried || (err as Error).name === 'AbortError') throw err;
+    resetConnection();
+    return call<T>(path, init, true);
+  }
+  if (!res.ok) {
+    const body = await res.text();
+    let message = body;
+    try {
+      message = (JSON.parse(body) as { error?: string }).error ?? body;
+    } catch {
+      // 不是 JSON 就原样显示
+    }
+    throw new Error(message);
+  }
+  return res as Response & { json(): Promise<T> };
+}
+
+const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path, init)).json() as Promise<T>;
+
+export const api = {
+  sessions: () => json<Session[]>('/sessions'),
+  createSession: () => json<Session>('/sessions', { method: 'POST' }),
+  session: (id: string) => json<SessionDetail>(`/sessions/${id}`),
+  messages: (id: string) => json<DisplayMessage[]>(`/sessions/${id}/messages`),
+  search: (q: string, opts: { role?: 'user' | 'assistant'; days?: number } = {}, signal?: AbortSignal) =>
+    json<ChatSearchResult>(`/search?${new URLSearchParams({ q, ...(opts.role ? { role: opts.role } : {}), ...(opts.days ? { days: String(opts.days) } : {}) })}`, { signal }),
+  settings: () => json<Config>('/settings'),
+  usage: (days = 14) => json<UsageRow[]>(`/usage?days=${days}`),
+  models: () => json<{ models: ModelInfo[]; defaultModel: string; defaultThinking: Thinking }>('/models'),
+  setSessionModel: (id: string, model: string, thinking: Thinking) =>
+    json<{ ok: boolean }>(`/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ model, thinking }) }),
+  updateSettings: (patch: Partial<Config>) => json<Config>('/settings', { method: 'PUT', body: JSON.stringify(patch) }),
+  notes: () => json<NotesInfo>('/notes'),
+  setNotes: (path: string | null, create = false) => json<NotesStatus>('/notes', { method: 'PUT', body: JSON.stringify({ path, create }) }),
+  journal: () => json<JournalEntry[]>('/journal'),
+  journalEntry: (id: number) => json<JournalDetail>(`/journal/${id}`),
+  revert: (id: number) => json<JournalEntry>(`/journal/${id}/revert`, { method: 'POST' }),
+  memory: () => json<MemoryOverview>('/memory'),
+  saveMemory: (target: MemoryTarget, content: string) => json<{ ok: boolean }>(`/memory/${target}`, { method: 'PUT', body: JSON.stringify({ content }) }),
+  reviewNow: () => json<{ ok: boolean }>('/memory/review', { method: 'POST', body: '{}' }),
+  schedules: () => json<ScheduleView[]>('/schedules'),
+  parseSchedule: (text: string) => json<{ parsed: ParsedSchedule | null }>('/schedules/parse', { method: 'POST', body: JSON.stringify({ text }) }),
+  addSchedule: (b: { kind: 'remind' | 'task'; title: string; prompt: string | null; repeat: Repeat }) =>
+    json<ScheduleView>('/schedules', { method: 'POST', body: JSON.stringify(b) }),
+  setScheduleEnabled: (id: string, enabled: boolean) => json<{ ok: boolean }>(`/schedules/${id}`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  deleteSchedule: (id: string) => json<{ ok: boolean }>(`/schedules/${id}`, { method: 'DELETE' }),
+  runSchedule: (id: string) => json<ScheduleView>(`/schedules/${id}/run`, { method: 'POST' }),
+  quickNote: (text: string) => json<{ path: string }>('/quick/note', { method: 'POST', body: JSON.stringify({ text }) }),
+  testModel: (provider?: string) => json<{ ok: true; model: string } | { ok: false; error: string }>('/onboarding/test', { method: 'POST', body: JSON.stringify({ provider }) }),
+  providers: () => json<{ providers: ProviderInfo[]; magpie: boolean }>('/providers'),
+  setDefaultProvider: (id: string) => json<{ ok: boolean }>(`/providers/${id}/default`, { method: 'POST' }),
+  fetchModels: (b: { baseUrl: string; api: 'openai' | 'anthropic'; key?: string; provider?: string }) =>
+    json<{ models: string[] }>('/providers/fetch-models', { method: 'POST', body: JSON.stringify(b) }),
+  saveCustomProvider: (b: Partial<CustomProvider>) => json<CustomProvider>('/providers/custom', { method: 'POST', body: JSON.stringify(b) }),
+  deleteCustomProvider: (id: string) => json<{ ok: boolean }>(`/providers/custom/${id}`, { method: 'DELETE' }),
+  intro: (kind: 'name' | 'doing' | 'style', text: string) =>
+    json<{ line: string; name?: string; about: string }>('/onboarding/intro', { method: 'POST', body: JSON.stringify({ kind, text }) }),
+  skills: () => json<{ dir: string; skills: Skill[]; resident: number }>('/skills'),
+  skill: (id: string) => json<{ content: string }>(`/skills/${encodeURIComponent(id)}`),
+  createSkill: (b: { name: string; description: string; body: string } | { importFrom: string }) =>
+    json<Skill[]>('/skills', { method: 'POST', body: JSON.stringify(b) }),
+  updateSkill: (id: string, b: { content?: string; enabled?: boolean; name?: string; description?: string; body?: string }) =>
+    json<{ ok: boolean }>(`/skills/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(b) }),
+  deleteSkill: (id: string) => json<{ ok: boolean }>(`/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  mcp: () => json<McpStatus[]>('/mcp'),
+  addMcp: (b: Partial<McpServerConfig> | { json: string }) => json<McpServerConfig[]>('/mcp', { method: 'POST', body: JSON.stringify(b) }),
+  updateMcp: (id: string, patch: Partial<McpServerConfig>) => json<{ ok: boolean }>(`/mcp/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
+  restartMcp: (id: string) => json<{ ok: boolean }>(`/mcp/${id}/restart`, { method: 'POST' }),
+  deleteMcp: (id: string) => json<{ ok: boolean }>(`/mcp/${id}`, { method: 'DELETE' }),
+  answerApproval: (id: string, approve: boolean, remember: boolean) =>
+    json<{ ok: boolean }>(`/approvals/${id}`, { method: 'POST', body: JSON.stringify({ approve, remember }) }),
+
+  /** 流式对话：逐条回调事件，直到 done。返回的 abort 用来中途停止。 */
+  chat(id: string, text: string, onEvent: (e: ChatEvent) => void): { done: Promise<void>; abort: () => void } {
+    return sse(`/sessions/${id}/chat`, { text }, onEvent);
+  },
+
+  // 对话整理成笔记
+  noteInfo: (id: string) => json<NoteInfo>(`/sessions/${id}/note`),
+  noteDraft(id: string, opts: { kind: NoteKind; focus?: string }, onEvent: (e: NoteEvent) => void) {
+    return sse(`/sessions/${id}/note/draft`, opts, onEvent);
+  },
+  saveNote: (id: string, path: string, content: string) =>
+    json<{ path: string; abs: string; updated: boolean }>(`/sessions/${id}/note`, { method: 'POST', body: JSON.stringify({ path, content }) }),
+};
+
+/** POST 一个请求，按 SSE 逐条解析返回的事件 */
+function sse<E>(path: string, body: unknown, onEvent: (e: E) => void): { done: Promise<void>; abort: () => void } {
+  const ctrl = new AbortController();
+  const done = (async () => {
+    const res = await call(path, { method: 'POST', body: JSON.stringify(body), signal: ctrl.signal });
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i: number;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const block = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
+        if (data) onEvent(JSON.parse(data) as E);
+      }
+    }
+  })();
+  return { done, abort: () => ctrl.abort() };
+}
+
+export function formatTokens(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+// 模型目录按美元计价；界面默认按设置里的汇率换成人民币显示
+let currency: Config['currency'] = { code: 'CNY', usdToCny: 7.2 };
+export const setCurrency = (c: Config['currency']) => {
+  currency = c;
+};
+
+export function formatCost(usd: number): string {
+  const [sign, value] = currency.code === 'CNY' ? ['¥', usd * currency.usdToCny] : ['$', usd];
+  return value > 0 && value < 0.01 ? `${sign}${value.toFixed(4)}` : `${sign}${value.toFixed(2)}`;
+}

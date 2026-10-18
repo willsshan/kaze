@@ -1,0 +1,309 @@
+// Electron 主进程：拉起 Kaze Core、托盘常驻、保存 API Key（系统钥匙串加密）、全局快捷键唤起小窗口。
+// 关掉窗口只是隐藏，Core 继续在后台运行；从托盘菜单「退出」才会真正结束。
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeTheme, Notification, safeStorage, screen, shell, Tray, utilityProcess, type UtilityProcess } from 'electron';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+
+type Connection = { port: number; token: string };
+
+app.setName('Kaze');
+// 开发时可以用 KAZE_HOME 指到别的目录，测试不碰真实数据
+const kazeDir = (!app.isPackaged && process.env.KAZE_HOME) || join(app.getPath('appData'), 'Kaze');
+mkdirSync(kazeDir, { recursive: true });
+app.setPath('userData', join(kazeDir, 'electron'));
+const secretsFile = join(kazeDir, 'secrets.json');
+
+const isMac = process.platform === 'darwin';
+const isWin = process.platform === 'win32';
+// Windows 上通知要有应用身份，否则不弹或者显示成 electron.app
+if (isWin) app.setAppUserModelId('app.kaze.desktop');
+
+let win: BrowserWindow | null = null;
+let quick: BrowserWindow | null = null;
+/**
+ * 快速唤起的快捷键，按顺序试，第一个没被占用的生效。
+ * macOS 用 ⌥ 空格；Windows 上 Alt+空格也是常见的启动器键（PowerToys Run 默认也用它），被占了就退到 Ctrl+Alt+空格。
+ */
+const QUICK_KEYS = isMac ? ['Alt+Space', 'Alt+Shift+Space'] : ['Alt+Space', 'Control+Alt+Space', 'Alt+Shift+Space'];
+let quickKey: string | null = null;
+/** Windows 开机自启时带上这个参数，只进托盘不弹窗口 */
+const HIDDEN_ARG = '--hidden';
+const QUICK_WIDTH = 680;
+let tray: Tray | null = null;
+let core: UtilityProcess | null = null;
+let connection: Promise<Connection> | null = null;
+let quitting = false;
+
+// ---------- API Key ----------
+
+function readSecrets(): Record<string, string> {
+  if (!existsSync(secretsFile)) return {};
+  const raw = JSON.parse(readFileSync(secretsFile, 'utf-8')) as Record<string, string>;
+  return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, safeStorage.decryptString(Buffer.from(v, 'base64'))]));
+}
+
+function writeSecret(provider: string, key: string) {
+  const raw = existsSync(secretsFile) ? (JSON.parse(readFileSync(secretsFile, 'utf-8')) as Record<string, string>) : {};
+  raw[provider] = safeStorage.encryptString(key).toString('base64');
+  writeFileSync(secretsFile, JSON.stringify(raw), { mode: 0o600 });
+}
+
+/** 开发时没有保存过 Key，就读仓库根目录的 .env。 */
+function devEnv(): Record<string, string> {
+  if (app.isPackaged) return {};
+  const file = join(app.getAppPath(), '..', '..', '.env');
+  if (!existsSync(file)) return {};
+  return Object.fromEntries(
+    readFileSync(file, 'utf-8')
+      .split('\n')
+      .map((l) => l.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/))
+      .filter((m): m is RegExpMatchArray => !!m && !!m[2])
+      .map((m) => [m[1], m[2]]),
+  );
+}
+
+/** 和 Core 里的 apiKeyFor 一致：moonshotai-cn → MOONSHOTAI_CN_API_KEY */
+const keyEnv = (provider: string) => `${provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
+
+function coreEnv(): Record<string, string> {
+  const env: Record<string, string> = { ...(process.env as Record<string, string>), ...devEnv(), KAZE_HOME: kazeDir };
+  for (const [provider, key] of Object.entries(readSecrets())) env[keyEnv(provider)] = key;
+  return env;
+}
+
+// ---------- Kaze Core ----------
+
+function startCore(): Promise<Connection> {
+  const child = utilityProcess.fork(join(import.meta.dirname, 'core.js'), [], { env: coreEnv(), serviceName: 'Kaze Core', stdio: 'inherit' });
+  core = child;
+  connection = new Promise((resolve, reject) => {
+    child.once('message', (m: { type: string } & Connection) => {
+      if (m.type === 'ready') resolve({ port: m.port, token: m.token });
+    });
+    child.once('exit', (code) => reject(new Error(`Kaze Core 启动失败（退出码 ${code}）`)));
+  });
+  child.on('message', (m: { type: string; title?: string; body?: string; sessionId?: string }) => {
+    if (m.type === 'notify') notify(m.title ?? 'Kaze', m.body ?? '', m.sessionId);
+  });
+  child.on('exit', () => {
+    if (core !== child || quitting) return;
+    // 意外退出时自动重启
+    setTimeout(() => void startCore(), 1000);
+  });
+  return connection;
+}
+
+// ---------- 系统通知 ----------
+
+/** 弹通知；点一下打开主窗口：定时任务跳到它的对话，提醒跳到「提醒」页 */
+function notify(title: string, body: string, sessionId?: string) {
+  if (!Notification.isSupported()) return;
+  const n = new Notification({ title, body, silent: false });
+  n.on('click', () => {
+    showWindow();
+    const send = () => (sessionId ? win?.webContents.send('open-session', sessionId) : win?.webContents.send('open-view', 'reminders'));
+    if (win?.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+    else send();
+  });
+  n.show();
+}
+
+async function restartCore(): Promise<Connection> {
+  const old = core;
+  core = null;
+  old?.kill();
+  return startCore();
+}
+
+// ---------- 窗口与托盘 ----------
+
+function createWindow(visible = true) {
+  win = new BrowserWindow({
+    width: 1200,
+    height: 780,
+    minWidth: 860,
+    minHeight: 560,
+    title: 'Kaze',
+    // macOS 留出红绿灯；Windows 11 隐藏系统标题栏，右上角用系统自带的最小化/最大化/关闭按钮，颜色跟着主题
+    titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
+    ...(isMac ? {} : { titleBarOverlay: overlayColors() }),
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1f1c19' : '#f7f2ea',
+    show: false,
+    webPreferences: { preload: join(import.meta.dirname, '../preload/index.cjs'), sandbox: true, contextIsolation: true },
+  });
+  if (visible) win.once('ready-to-show', () => win?.show());
+  win.on('close', (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      win?.hide();
+    }
+  });
+  // 页面里的外部链接一律交给系统浏览器打开，窗口本身不跳走
+  win.webContents.on('will-navigate', (e, url) => {
+    if (url.startsWith('http://localhost') || url.startsWith('file://')) return;
+    e.preventDefault();
+    if (/^https?:/.test(url)) void shell.openExternal(url);
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  loadRenderer(win);
+}
+
+/** Windows 标题栏按钮的底色，和页面背景一致 */
+function overlayColors() {
+  const dark = nativeTheme.shouldUseDarkColors;
+  return { color: dark ? '#1f1c19' : '#f7f2ea', symbolColor: dark ? '#ebe3d7' : '#3a3530', height: TITLE_BAR_HEIGHT };
+}
+const TITLE_BAR_HEIGHT = 38;
+
+function loadRenderer(w: BrowserWindow, hash = '') {
+  if (process.env.ELECTRON_RENDERER_URL) void w.loadURL(`${process.env.ELECTRON_RENDERER_URL}${hash ? `#${hash}` : ''}`);
+  else void w.loadFile(join(import.meta.dirname, '../renderer/index.html'), hash ? { hash } : {});
+}
+
+// ---------- 快速唤起 ----------
+
+function createQuick() {
+  quick = new BrowserWindow({
+    width: QUICK_WIDTH,
+    height: 120,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    // macOS 上做成浮动面板：能盖在全屏应用上，也不会把主窗口一起带到前面
+    ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
+    webPreferences: { preload: join(import.meta.dirname, '../preload/index.cjs'), sandbox: true, contextIsolation: true },
+  });
+  quick.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  quick.on('blur', () => quick?.hide());
+  quick.webContents.setWindowOpenHandler(({ url }) => {
+    void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  loadRenderer(quick, 'quick');
+}
+
+function toggleQuick() {
+  if (!quick || quick.isDestroyed()) createQuick();
+  const q = quick!;
+  if (q.isVisible()) return void q.hide();
+  // 出现在鼠标所在屏幕的上方三分之一处
+  const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  q.setPosition(Math.round(workArea.x + (workArea.width - QUICK_WIDTH) / 2), Math.round(workArea.y + workArea.height * 0.2));
+  const show = () => {
+    q.show();
+    q.focus();
+    q.webContents.send('quick:shown');
+  };
+  if (q.webContents.isLoading()) q.webContents.once('did-finish-load', show);
+  else show();
+}
+
+function showWindow() {
+  if (!win || win.isDestroyed()) createWindow();
+  else {
+    win.show();
+    win.focus();
+  }
+}
+
+function createTray() {
+  // macOS 用单色模板图标（跟着菜单栏变色）；Windows 托盘用彩色图标
+  tray = new Tray(join(import.meta.dirname, '../../resources', isMac ? 'trayTemplate.png' : 'tray.ico'));
+  if (!isMac) tray.on('click', showWindow);
+  tray.setToolTip('Kaze');
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: '打开 Kaze', click: showWindow },
+      { label: '快速唤起', ...(quickKey ? { accelerator: quickKey } : {}), click: toggleQuick },
+      { type: 'separator' },
+      { label: '退出 Kaze', click: () => { quitting = true; app.quit(); } },
+    ]),
+  );
+}
+
+// ---------- 启动 ----------
+
+// 同一时间只允许一个 Kaze：再次打开时唤出已有窗口，自己立即退出
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0);
+} else {
+  app.on('second-instance', showWindow);
+
+  ipcMain.handle('core:connection', () => connection);
+  ipcMain.handle('secrets:has', (_e, provider: string) => {
+    return provider in readSecrets() || !!devEnv()[keyEnv(provider)];
+  });
+  ipcMain.handle('dialog:pickFolder', async (_e, title: string) => {
+    const opts = { title, properties: ['openDirectory', 'createDirectory'] as ('openDirectory' | 'createDirectory')[] };
+    const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    return r.canceled ? null : r.filePaths[0];
+  });
+  // 只打开笔记文件（.md / .txt），交给系统默认应用（比如 Obsidian、Typora）
+  ipcMain.handle('shell:openNote', (_e, path: string) => (/\.(md|markdown|txt)$/i.test(path) ? shell.openPath(path) : '只能打开笔记文件'));
+  ipcMain.handle('shell:openFolder', (_e, path: string) => (existsSync(path) && statSync(path).isDirectory() ? shell.openPath(path) : '只能打开文件夹'));
+  // 开机自动启动：提醒要 Kaze 在后台开着才能按时弹出
+  ipcMain.handle('app:loginItem', (_e, on?: boolean) => {
+    // Windows 靠启动参数区分「开机自启」和「用户自己打开」
+    const args = isWin ? [HIDDEN_ARG] : undefined;
+    if (typeof on === 'boolean') app.setLoginItemSettings({ openAtLogin: on, ...(args ? { args } : {}) });
+    return app.getLoginItemSettings(args ? { args } : undefined).openAtLogin;
+  });
+  ipcMain.handle('app:info', () => ({ platform: process.platform, quickKey }));
+  ipcMain.handle('app:testNotify', () => notify('Kaze 提醒你', '这是一条测试通知。到点的提醒就会这样弹出来。'));
+  ipcMain.handle('quick:hide', () => quick?.hide());
+  ipcMain.handle('quick:resize', (_e, height: number) => {
+    if (!quick || quick.isDestroyed()) return;
+    const [x, y] = quick.getPosition();
+    quick.setBounds({ x, y, width: QUICK_WIDTH, height: Math.round(Math.min(Math.max(height, 80), 620)) });
+  });
+  // 从小窗口跳到主窗口继续这个对话
+  ipcMain.handle('quick:open', (_e, sessionId: string, text?: string) => {
+    quick?.hide();
+    showWindow();
+    const send = () => win?.webContents.send('open-session', sessionId, text);
+    if (win?.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+    else send();
+  });
+  ipcMain.handle('secrets:set', (_e, provider: string, key: string) => {
+    writeSecret(provider, key.trim());
+    return restartCore();
+  });
+
+  void app.whenReady().then(() => {
+    // 打包后图标来自 .icns；开发时手动给程序坞换上
+    if (!app.isPackaged && isMac) app.dock?.setIcon(join(app.getAppPath(), 'build', 'icon.png'));
+    // Windows 不需要默认的菜单栏（标题栏已经隐藏），复制粘贴等快捷键由输入框自己处理
+    if (isWin) Menu.setApplicationMenu(null);
+    void startCore();
+    quickKey = QUICK_KEYS.find((k) => globalShortcut.register(k, toggleQuick)) ?? null;
+    if (!quickKey) console.error(`[kaze] 快速唤起的快捷键都被其他应用占用了：${QUICK_KEYS.join('、')}`);
+    createTray();
+    // 开机自动启动时只待在托盘里，不弹主窗口
+    const atLogin = isMac ? app.getLoginItemSettings().wasOpenedAtLogin : process.argv.includes(HIDDEN_ARG);
+    createWindow(!atLogin);
+    createQuick();
+    // 系统切换深浅色时，Windows 标题栏按钮跟着变
+    nativeTheme.on('updated', () => { if (!isMac && win && !win.isDestroyed()) win.setTitleBarOverlay(overlayColors()); });
+    app.on('activate', showWindow);
+  });
+
+  app.on('will-quit', () => globalShortcut.unregisterAll());
+  app.on('before-quit', () => {
+    quitting = true;
+    core?.kill();
+  });
+  app.on('window-all-closed', () => {
+    // 不退出：Kaze 常驻后台
+  });
+}

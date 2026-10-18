@@ -1,0 +1,279 @@
+// 后台记忆任务，全部走小模型：
+// - 复盘：对话停下 10 分钟（或攒够 10 轮）后，把上次复盘之后的对话交给小模型，按规则分流写进记忆。
+// - 每日滚动：过了凌晨 4 点，把前几天的近况各压成一句话。
+// - 每周合并：超过 7 天的近况挑长期有效的并入「关于我」的长期情况。
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
+import type { ModelGateway } from '../llm/gateway.ts';
+import { messageText, type Store, type UsageRecord } from '../store.ts';
+import { describeTool } from '../agent/tools.ts';
+import { VaultError } from '../vault/vault.ts';
+import { LIMITS, TARGET_NAMES, dayKey, shiftDay, type MemoryService, type Op, type Target } from './memory.ts';
+
+export type BackgroundOptions = { idleMs: number; turnThreshold: number; tickMs: number };
+const DEFAULTS: BackgroundOptions = { idleMs: 10 * 60_000, turnThreshold: 10, tickMs: 60_000 };
+const TRANSCRIPT_LIMIT = 16_000;
+
+type ReviewOps = Partial<Record<'about' | 'memory' | 'today', Op[]>>;
+
+const REVIEW_PROMPT = `你是私人 Agent「Kaze」的记忆整理员。阅读一段用户和 Kaze 的对话，判断哪些信息值得写进长期记忆，只输出 JSON。
+
+分流规则：
+- about（关于用户）：用户是谁（身份、职业、长期项目）、偏好（沟通方式、格式、做事习惯）、长期关注。section 只能是「基本」「偏好」「长期情况」。
+- memory（工作约定和环境）：比如「周报只写三条」「读书笔记放在 读书/ 目录」、常用软件和设备。
+- today（这次对话那天的近况）：发生了什么、在做什么、还差什么，一条一句话，写清具体对象，涉及笔记就带上路径，例如「在写季度报告，用户增长部分还没写（工作/Q3 报告.md）」。
+
+不要记：一次性的操作过程、报错、「某工具不能用」之类的结论、闲聊、密码和密钥、现有记忆里已经有的内容。
+现有条目过时或和对话矛盾时，用 replace 或 remove 修正（old 写那条里的一段原文）。
+宁缺毋滥：没有值得记的就输出 {"about":[],"memory":[],"today":[]}。
+
+输出格式（只输出这一个 JSON，不要解释）：
+{"about":[{"op":"add","section":"偏好","text":"…"},{"op":"replace","old":"…","text":"…"},{"op":"remove","old":"…"}],"memory":[],"today":[]}`;
+
+export class Background {
+  private timer: NodeJS.Timeout | null = null;
+  private running: Promise<void> | null = null;
+  private readonly opts: BackgroundOptions;
+
+  constructor(
+    private readonly deps: { store: Store; gateway: ModelGateway; memory: MemoryService },
+    opts: Partial<BackgroundOptions> = {},
+  ) {
+    this.opts = { ...DEFAULTS, ...opts };
+  }
+
+  start() {
+    this.timer = setInterval(() => void this.tick(), this.opts.tickMs);
+    this.timer.unref();
+  }
+
+  stop() {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  /** 每轮对话结束时调用：攒够轮数就尽快复盘，否则等空闲 */
+  touch(_sessionId: string) {
+    setTimeout(() => void this.tick(), 1000).unref();
+  }
+
+  /** 跑一遍到期的任务。同一时间只跑一个。 */
+  tick(force = false): Promise<void> {
+    this.running ??= (async () => {
+      try {
+        if (!this.deps.memory.available) return;
+        await this.reviewDue(force);
+        await this.rolloverDue();
+        await this.weeklyMergeDue();
+      } catch (e) {
+        console.error('[kaze] 后台记忆任务失败：', (e as Error).message);
+      } finally {
+        this.running = null;
+      }
+    })();
+    return this.running;
+  }
+
+  private async reviewDue(force: boolean) {
+    const now = Date.now();
+    for (const s of this.deps.store.pendingReviews()) {
+      if (force || now - s.updatedAt >= this.opts.idleMs || s.userTurns >= this.opts.turnThreshold) await this.review(s.id);
+    }
+  }
+
+  /** 复盘一个会话里还没复盘过的部分 */
+  async review(sessionId: string) {
+    const { store, memory } = this.deps;
+    const session = store.getSession(sessionId);
+    if (!session) return;
+    const from = (store.pendingReviews().find((p) => p.id === sessionId)?.reviewedUpto) ?? 0;
+    const msgs = store.loadMessagesFrom(sessionId, from);
+    if (!msgs.length) return;
+    const day = dayKey(new Date(session.updatedAt));
+    const transcript = renderTranscript(msgs);
+    const { today } = memory.recent(new Date(session.updatedAt));
+    const current = [
+      `【现有 about】\n${memory.read('about')}`,
+      `【现有 memory】\n${memory.read('memory')}`,
+      `【现有 today（${day}）】\n${today.items.map((i) => `- ${i}`).join('\n') || '（空）'}`,
+    ].join('\n\n');
+    const out = await this.ask(REVIEW_PROMPT, `${current}\n\n【对话《${session.title}》】\n${transcript}`, 'review', sessionId);
+    const ops = parseJson<ReviewOps>(out) ?? {};
+    const meta = { reason: `后台复盘《${session.title}》`, tool: 'review' as const, sessionId };
+    for (const t of ['about', 'memory'] as const) {
+      if (ops[t]?.length) await this.applyWithConsolidate(t, sanitize(ops[t]!), meta);
+    }
+    if (ops.today?.length) await this.applyDayWithConsolidate(day, sanitize(ops.today), meta);
+    store.setReviewed(sessionId, from + msgs.length);
+  }
+
+  private async applyWithConsolidate(target: Target, ops: Op[], meta: { reason: string; tool: 'review' | 'rollover'; sessionId?: string | null }) {
+    const { memory } = this.deps;
+    try {
+      memory.apply(target, ops, meta);
+      return;
+    } catch (e) {
+      if (!(e instanceof VaultError) || !e.message.includes('写满')) {
+        // 批量里有一步对不上（比如 old 找不到）：逐条试，能写的写
+        for (const op of ops) {
+          try {
+            memory.apply(target, [op], meta);
+          } catch {
+            // 跳过这一条
+          }
+        }
+        return;
+      }
+    }
+    // 写满了：让小模型把旧内容和新内容整理成上限以内的一篇
+    const limit = LIMITS[target];
+    const merged = await this.ask(
+      `你在整理一篇记忆笔记。把「现有内容」和「要加入的内容」合并成一篇，总字数（不算标题行）控制在 ${Math.floor(limit * 0.85)} 字以内：` +
+        '去掉重复和过时的，同类合并成一句，保留长期有效的信息，保持原来的标题结构。只输出整篇 Markdown，不要解释。',
+      `【现有内容】\n${memory.read(target)}\n\n【要加入的内容】\n${ops.map(describeOp).join('\n')}`,
+      meta.tool === 'review' ? 'review' : 'rollover',
+      meta.sessionId ?? null,
+    );
+    try {
+      memory.replace(target, stripFence(merged), { ...meta, summary: `${TARGET_NAMES[target]}：整理压缩` });
+    } catch (e) {
+      console.error('[kaze] 记忆整理后仍超出上限，放弃这次写入：', (e as Error).message);
+    }
+  }
+
+  private async applyDayWithConsolidate(day: string, ops: Op[], meta: { reason: string; tool: 'review'; sessionId: string }) {
+    const { memory } = this.deps;
+    try {
+      memory.applyDay(ops, meta, day);
+      return;
+    } catch (e) {
+      if (!(e instanceof VaultError) || !e.message.includes('写满')) {
+        for (const op of ops) {
+          try {
+            memory.applyDay([op], meta, day);
+          } catch {
+            // 跳过这一条
+          }
+        }
+        return;
+      }
+    }
+    const out = await this.ask(
+      `把一天的近况条目合并成更少的几条，总字数控制在 ${Math.floor(LIMITS.today * 0.85)} 字以内，保留具体对象和笔记路径。只输出 JSON 字符串数组。`,
+      `【现有】\n${memory.day(day).items.map((i) => `- ${i}`).join('\n')}\n\n【要加入】\n${ops.map(describeOp).join('\n')}`,
+      'review',
+      meta.sessionId,
+    );
+    const items = parseJson<string[]>(out);
+    if (Array.isArray(items)) {
+      try {
+        memory.setDayItems(day, items.map(String), '近况：整理压缩', meta);
+      } catch (e) {
+        console.error('[kaze] 近况整理失败：', (e as Error).message);
+      }
+    }
+  }
+
+  /** 每日滚动：把前 7 天里还没压缩的近况各压成一句 */
+  private async rolloverDue() {
+    const today = dayKey();
+    if (this.deps.store.kvGet('rollover:last') === today) return;
+    for (let i = 1; i <= 7; i++) await this.rollover(shiftDay(today, -i));
+    this.deps.store.kvSet('rollover:last', today);
+  }
+
+  async rollover(day: string) {
+    const { memory } = this.deps;
+    const d = memory.day(day);
+    if (!d.items.length || d.summary) return;
+    const out = await this.ask(
+      `把这一天的近况压成一句话，不超过 ${LIMITS.dayLine - 10} 个字，保留最重要的事和还没完成的点。只输出这句话。`,
+      d.items.map((i) => `- ${i}`).join('\n'),
+      'rollover',
+      null,
+    );
+    const line = stripFence(out).replace(/^["「]|["」]$/g, '').trim();
+    if (line) memory.setDaySummary(day, line, { reason: '每日滚动', tool: 'rollover' });
+  }
+
+  /** 每周一次：8–14 天前的近况，长期有效的并入「关于我 · 长期情况」 */
+  private async weeklyMergeDue() {
+    const today = dayKey();
+    const last = this.deps.store.kvGet('merge:last');
+    if (last && last > shiftDay(today, -7)) return;
+    const days = Array.from({ length: 7 }, (_, i) => this.deps.memory.day(shiftDay(today, -(i + 8)))).filter((d) => d.summary || d.items.length);
+    if (days.length) {
+      const out = await this.ask(
+        '下面是用户一周多以前每天的近况。挑出到现在仍然有效、值得长期记住的情况（长期项目、持续的关注点、生活变化），' +
+          '写进「关于我」的「长期情况」一节；已经有的不要重复，过时的用 remove 删掉。没有就输出 {"about":[]}。' +
+          '只输出 JSON：{"about":[{"op":"add","section":"长期情况","text":"…"},{"op":"remove","old":"…"}]}',
+        `【现有 关于我】\n${this.deps.memory.read('about')}\n\n【近况】\n${days.map((d) => `${d.day}：${d.summary ?? d.items.join('；')}`).join('\n')}`,
+        'rollover',
+        null,
+      );
+      const ops = parseJson<{ about?: Op[] }>(out)?.about;
+      if (ops?.length) await this.applyWithConsolidate('about', sanitize(ops).map((o) => (o.op === 'add' ? { ...o, section: '长期情况' } : o)), { reason: '每周把较早的近况并入长期情况', tool: 'rollover' });
+    }
+    this.deps.store.kvSet('merge:last', today);
+  }
+
+  private async ask(system: string, user: string, purpose: UsageRecord['purpose'], sessionId: string | null): Promise<string> {
+    const { gateway } = this.deps;
+    const model = gateway.resolve('kaze-small');
+    const res: AssistantMessage = await gateway.models.completeSimple(
+      model,
+      { systemPrompt: system, messages: [{ role: 'user', content: user, timestamp: Date.now() }] },
+      { apiKey: gateway.apiKey(model.provider) },
+    );
+    gateway.record(res, purpose, 'kaze-small', sessionId);
+    if (res.stopReason === 'error') throw new Error(res.errorMessage ?? '小模型调用失败');
+    return res.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('');
+  }
+}
+
+/** 把对话整理成给小模型看的文字，太长只留后面 */
+export function renderTranscript(msgs: AgentMessage[]): string {
+  const lines: string[] = [];
+  for (const m of msgs) {
+    if (m.role === 'user') lines.push(`用户：${messageText(m)}`);
+    else if (m.role === 'assistant') {
+      const a = m as AssistantMessage;
+      for (const c of a.content) if (c.type === 'toolCall') lines.push(`（Kaze ${describeTool(c.name, c.arguments as Record<string, unknown>)}）`);
+      const t = messageText(m);
+      if (t.trim()) lines.push(`Kaze：${t}`);
+    }
+  }
+  const all = lines.join('\n');
+  return all.length > TRANSCRIPT_LIMIT ? `…（前面省略）\n${all.slice(-TRANSCRIPT_LIMIT)}` : all;
+}
+
+function stripFence(s: string): string {
+  return s.trim().replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/, '').trim();
+}
+
+export function parseJson<T>(s: string): T | null {
+  const body = stripFence(s);
+  for (const candidate of [body, body.slice(body.search(/[[{]/))]) {
+    try {
+      return JSON.parse(candidate) as T;
+    } catch {
+      // 试下一种
+    }
+  }
+  return null;
+}
+
+/** 小模型给的操作可能缺字段，过滤掉不完整的 */
+function sanitize(ops: unknown[]): Op[] {
+  return ops.flatMap((o): Op[] => {
+    const x = o as Record<string, unknown>;
+    const str = (k: string) => (typeof x[k] === 'string' && (x[k] as string).trim() ? (x[k] as string) : null);
+    if (x.op === 'add' && str('text')) return [{ op: 'add', text: str('text')!, section: str('section') ?? undefined }];
+    if (x.op === 'replace' && str('old') && str('text')) return [{ op: 'replace', old: str('old')!, text: str('text')! }];
+    if (x.op === 'remove' && str('old')) return [{ op: 'remove', old: str('old')! }];
+    return [];
+  });
+}
+
+function describeOp(o: Op): string {
+  return o.op === 'add' ? `新增：${o.text}` : o.op === 'replace' ? `把「${o.old}」改成：${o.text}` : `删除：${o.old}`;
+}

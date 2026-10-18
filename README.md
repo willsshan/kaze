@@ -1,0 +1,130 @@
+<p align="center">
+  <img src="apps/desktop/build/icon.png" width="96" alt="Kaze">
+</p>
+
+<h1 align="center">Kaze 風</h1>
+
+<p align="center">懂你的私人 Agent。它记住的一切，都是你笔记库里看得懂、改得了、带得走的 Markdown。</p>
+
+<p align="center">
+  <a href="https://github.com/willsshan/kaze/actions/workflows/ci.yml"><img src="https://github.com/willsshan/kaze/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%2011-c0673e" alt="macOS | Windows 11">
+</p>
+
+<p align="center"><b>中文</b> · <a href="#english">English</a></p>
+
+![Kaze 记得以前聊过的事](docs/screenshots/chat.jpg)
+
+## 为什么做 Kaze
+
+大多数 AI 助手的「记忆」锁在别人的服务器里，你看不到它记了什么，也带不走。Kaze 反过来：
+
+- **记忆就是普通的 Markdown 文件。** 放在你自己的文件夹里（可以是新建的，也可以是你已有的 Obsidian 库），用任何编辑器都能打开、修改。哪天不用 Kaze 了，笔记还在。
+- **每一次写入都有记录，都能撤销。** Kaze 在自己的 `Kaze/` 目录里自由写；要改你的笔记，会先给你看改动，你同意了才写。
+- **数据只在你的电脑上。** 对话、索引、用量都存在本地；只有对话时用到的片段会发给你选的模型服务。
+
+## 功能
+
+| | |
+|---|---|
+| **对话** | 流式回答、思考强度可调、按会话选模型；长对话自动整理成摘要，不会越聊越慢 |
+| **记忆** | 「关于我」「记忆」「每日近况」三层常驻记忆；聊完后台复盘，自动记下值得记的事 |
+| **笔记库** | 全文检索你的笔记（中文分词）；读、写、改笔记，改动前先确认，全部进「改动记录」可撤销 |
+| **全局搜索** | <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> 跨所有对话搜提问和回答，直接跳到那一条，上下翻看每一处命中 |
+| **整理成笔记** | 一键把一次对话（比如排查线上 bug 的全过程）写成结构化的笔记存进笔记库，自动隐去密钥、链接相关笔记 |
+| **技能** | 兼容 `SKILL.md` 格式；你纠正过的做法 Kaze 会写进技能，下次照着做 |
+| **工具（MCP）** | 接入任意 MCP 服务，粘贴 README 里的配置就能用，调用前可以要求确认 |
+| **提醒和定时任务** | 一句话设置：「每个工作日早上 9 点提醒我看日程」「每天 8 点帮我总结昨天的日记」 |
+| **快速唤起** | 在任何应用里按 <kbd>⌥ Space</kbd> / <kbd>Alt+Space</kbd>，直接提问、记一笔或设提醒 |
+| **多家模型** | DeepSeek、Kimi、通义千问、智谱 GLM、Claude、OpenAI、Gemini，也可以接任意 OpenAI / Anthropic 兼容的地址 |
+| **用量** | 每次回答的 token、缓存命中和花费，按人民币或美元显示 |
+
+![跨对话搜索](docs/screenshots/search.jpg)
+
+![把一次排错对话整理成复盘笔记](docs/screenshots/note.jpg)
+
+## 安装
+
+正式版还没有发布。现在可以：
+
+- 在 [Actions](https://github.com/willsshan/kaze/actions/workflows/ci.yml) 里打开最近一次成功的构建，下载 `kaze-macos-latest`（Apple 芯片的 `.dmg`）或 `kaze-windows-latest`（`.exe` 安装程序）；
+- 或者按下面的步骤从源码运行。
+
+安装包还没有签名：macOS 第一次打开时在「系统设置 → 隐私与安全性」里点「仍要打开」；Windows 出现「Windows 已保护你的电脑」时点「更多信息 → 仍要运行」。
+
+## 从源码运行
+
+需要 [Node.js](https://nodejs.org) 22 或更新的版本。
+
+```bash
+git clone https://github.com/willsshan/kaze.git
+cd kaze
+npm install
+npm run dev
+```
+
+第一次打开会引导你连接一家模型服务（填 API Key）、选择笔记文件夹。API Key 用系统钥匙串加密后只保存在本机。
+
+开发时也可以把 Key 写进项目根目录的 `.env`（参考 `.env.example`），这个文件不会被提交。
+
+## 开发
+
+```bash
+npm test                              # 全部测试
+npm run typecheck                     # 核心的类型检查
+npm run typecheck -w @kaze/desktop    # 桌面端的类型检查
+npm run dist -w @kaze/desktop         # 打 macOS 安装包（.dmg）
+npm run dist:win -w @kaze/desktop     # 打 Windows 安装包（.exe），在 Mac 上也能打
+```
+
+每次推送，CI 会在 macOS 和 Windows 上各跑一遍类型检查、测试和打包。
+
+### 项目结构
+
+```
+packages/core      Kaze Core：Agent 运行时、记忆、笔记库、检索、工具、MCP、提醒，对外提供本地 HTTP 接口
+  src/agent        对话运行时、工具、提示词、长对话压缩
+  src/memory       常驻记忆、后台复盘、每日近况
+  src/vault        笔记文件夹的读写、写入日志（可撤销）
+  src/search       笔记和历史对话的全文检索（中文 n-gram + SQLite FTS5）
+  src/llm          模型服务商和用量记账
+apps/desktop       Electron 桌面端
+  src/main         主进程：拉起 Core、托盘、全局快捷键、系统通知
+  src/renderer     界面（React）
+```
+
+Core 跑在 Electron 的 utilityProcess 里，只监听 `127.0.0.1` 并要求令牌；数据存在 SQLite（Node 自带的 `node:sqlite`，不需要编译原生模块）。
+
+### 数据放在哪里
+
+| | macOS | Windows |
+|---|---|---|
+| 对话、索引、设置 | `~/Library/Application Support/Kaze` | `%APPDATA%\Kaze` |
+| 记忆和笔记 | 你选的笔记文件夹（默认 `~/Kaze`） | 你选的笔记文件夹（默认 `%USERPROFILE%\Kaze`） |
+
+## 路线图
+
+- [x] 对话、记忆、笔记库、改动记录
+- [x] 技能、MCP、提醒和定时任务、快速唤起
+- [x] 全局搜索、整理成笔记
+- [x] macOS 和 Windows 11
+- [ ] 全局搜索里同时搜笔记
+- [ ] 让 Kaze 执行命令（每次先确认）
+- [ ] 安装包签名和自动更新
+- [ ] 在 IM 里和 Kaze 对话
+
+## 许可
+
+开源协议待定。
+
+---
+
+<a id="english"></a>
+
+## English
+
+**Kaze** (風, "wind") is a desktop personal agent whose memory is plain Markdown in a folder you own, a new one or your existing Obsidian vault. Every write is journaled and can be undone, edits to your own notes need your approval, and everything except the snippets sent to your chosen model stays on your machine.
+
+It includes chat with adjustable reasoning, layered long-term memory with background review, full-text search over your notes and past chats (⌘K / Ctrl+K), one-click "turn this chat into a note", `SKILL.md` skills, MCP tools, reminders and scheduled tasks, a global quick-summon window, and support for DeepSeek, Kimi, Qwen, GLM, Claude, OpenAI, Gemini and any OpenAI/Anthropic-compatible endpoint.
+
+Runs on macOS and Windows 11. To run from source: Node.js 22+, then `npm install && npm run dev`. The UI is currently in Chinese.

@@ -1,0 +1,55 @@
+// Kaze 的头像：暖色圆里几道风痕（風）。纯 SVG，跟着主题变色。
+export function KazeMark({ size = 28, className = '' }: { size?: number; className?: string }) {
+  return (
+    <svg className={`kaze-mark ${className}`} width={size} height={size} viewBox="0 0 64 64" aria-hidden>
+      <defs>
+        <linearGradient id="kz-bg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="var(--mark-a)" />
+          <stop offset="1" stopColor="var(--mark-b)" />
+        </linearGradient>
+      </defs>
+      <circle cx="32" cy="32" r="31" fill="url(#kz-bg)" />
+      <g fill="none" stroke="#fffaf2" strokeLinecap="round" strokeWidth="3.6">
+        <path d="M13 24h22a7 7 0 1 0-7-7" />
+        <path d="M11 33h34a8 8 0 1 1-8 8" opacity=".92" />
+        <path d="M17 42h11" opacity=".7" />
+      </g>
+    </svg>
+  );
+}
+
+/** 按时间打招呼，凌晨 4 点前也算昨晚 */
+export function greeting(d = new Date()) {
+  const h = d.getHours();
+  if (h < 4) return '夜深了';
+  if (h < 9) return '早上好';
+  if (h < 12) return '上午好';
+  if (h < 14) return '中午好';
+  if (h < 18) return '下午好';
+  return '晚上好';
+}
+
+export const SUGGESTIONS = [
+  '这周我都忙了些什么？',
+  '帮我在笔记里找找上次的会议记录',
+  '记住：我喝咖啡不加糖',
+  '帮我列个明天的待办',
+];
+
+/** 侧栏导航的线条小图标 */
+export function NavIcon({ name }: { name: 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings' }) {
+  const p = {
+    chat: <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.5 3v-3A2.5 2.5 0 0 1 4 10.5Z" />,
+    memory: <><path d="M5 3.5h8.5A1.5 1.5 0 0 1 15 5v11.5H6.5A1.5 1.5 0 0 1 5 15Z" /><path d="M5 15a1.5 1.5 0 0 1 1.5-1.5H15M8 7h4" /></>,
+    reminders: <path d="M10 3.5a4.5 4.5 0 0 0-4.5 4.5v2.7L4 13.5h12l-1.5-2.8V8A4.5 4.5 0 0 0 10 3.5ZM8.3 16a1.8 1.8 0 0 0 3.4 0" />,
+    extensions: <path d="M8 3.5a1.75 1.75 0 0 1 3.5 0V5H14a1 1 0 0 1 1 1v2.5h-1.25a1.75 1.75 0 0 0 0 3.5H15V15a1 1 0 0 1-1 1h-2.5v-1.25a1.75 1.75 0 0 0-3.5 0V16H5a1 1 0 0 1-1-1v-3h1.25a1.75 1.75 0 0 0 0-3.5H4V6a1 1 0 0 1 1-1h3Z" />,
+    journal: <><circle cx="10" cy="10" r="6.5" /><path d="M10 6.5V10l2.5 1.5" /></>,
+    usage: <path d="M4 16V9m4 7V5m4 11v-5m4 5V7" />,
+    settings: <><circle cx="10" cy="10" r="2.3" /><path d="M10 3v1.8m0 10.4V17m7-7h-1.8M4.8 10H3m11.95-4.95-1.27 1.27M6.32 13.68l-1.27 1.27m9.9 0-1.27-1.27M6.32 6.32 5.05 5.05" /></>,
+  }[name];
+  return (
+    <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      {p}
+    </svg>
+  );
+}

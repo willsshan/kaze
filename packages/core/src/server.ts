@@ -1,0 +1,423 @@
+// 本地 HTTP 服务：只监听 127.0.0.1，所有请求都要带启动时生成的令牌。
+// 对话用 SSE 流式返回；以后的工具审批、通知推送再加 WebSocket。
+import { Hono } from 'hono';
+import { streamSSE } from 'hono/streaming';
+import { NOTE_KINDS, draftNote, linkedNote, noteFolders, saveNote, type NoteKind } from './notes/session-note.ts';
+import { THINKING_LEVELS, type ConfigStore, type Config, type McpServerConfig, type ThinkingLevel } from './config.ts';
+import type { ModelGateway } from './llm/gateway.ts';
+import type { Runtime } from './agent/runtime.ts';
+import type { Store } from './store.ts';
+import type { Approvals } from './agent/approvals.ts';
+import type { Journal } from './vault/journal.ts';
+import type { Notes } from './vault/notes.ts';
+import { detectObsidianVaults, defaultVaultPath } from './vault/detect.ts';
+import { TARGET_NAMES, type MemoryService, type Target } from './memory/memory.ts';
+import type { Background } from './memory/background.ts';
+import type { Skills } from './skills/skills.ts';
+import type { McpManager } from './mcp/mcp.ts';
+import { renderSkill } from './skills/skills.ts';
+import { estimateTokens } from './memory/memory.ts';
+import { explainModelError, introAnswer, testModel, type IntroKind } from './onboarding.ts';
+import { VaultError } from './vault/vault.ts';
+import { repeatText, whenText, type Repeat, type Scheduler, type Schedule } from './schedule/schedule.ts';
+import { parseSchedule } from './schedule/parse.ts';
+import { fetchModelIds, MAGPIE } from './llm/providers.ts';
+import type { CustomProvider } from './config.ts';
+
+export type AppDeps = {
+  token: string; store: Store; runtime: Runtime; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals;
+  memory: MemoryService; background: Background; gateway: ModelGateway; skills: Skills; mcp: McpManager; scheduler: Scheduler;
+};
+
+export function createApp(deps: AppDeps) {
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler } = deps;
+  const app = new Hono();
+
+  app.use('*', async (c, next) => {
+    if (c.req.header('authorization') !== `Bearer ${token}`) return c.json({ error: 'unauthorized' }, 401);
+    await next();
+  });
+
+  app.get('/health', (c) => c.json({ ok: true }));
+
+  app.get('/sessions', (c) => c.json(store.listSessions()));
+  // 跨会话搜索：q 搜索词；role=user|assistant 只搜提问或回答；days 只搜最近几天
+  app.get('/search', (c) => {
+    const q = (c.req.query('q') ?? '').slice(0, 200);
+    const role = c.req.query('role');
+    const days = Number(c.req.query('days') ?? 0);
+    return c.json(store.searchChats(q, {
+      role: role === 'user' || role === 'assistant' ? role : undefined,
+      since: days > 0 ? Date.now() - days * 86_400_000 : undefined,
+    }));
+  });
+  app.post('/sessions', (c) => c.json(store.createSession()));
+  app.get('/sessions/:id', (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s) return c.json({ error: 'not found' }, 404);
+    const model = gateway.resolveRef(s.model);
+    return c.json({
+      ...s,
+      model: `${model.provider}/${model.id}`,
+      thinking: s.thinking ?? config.get().thinking,
+      usage: store.sessionUsage(s.id),
+    });
+  });
+  app.patch('/sessions/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);
+    const { model, thinking } = await c.req.json<{ model: string; thinking: ThinkingLevel }>();
+    if (!THINKING_LEVELS.includes(thinking)) return c.json({ error: 'bad thinking level' }, 400);
+    runtime.setModel(id, model, thinking);
+    return c.json({ ok: true });
+  });
+  app.get('/models', (c) => c.json({ models: gateway.listModels(), defaultModel: (() => { const m = gateway.resolve('kaze-main'); return `${m.provider}/${m.id}`; })(), defaultThinking: config.get().thinking }));
+  app.get('/sessions/:id/messages', (c) => c.json(runtime.displayMessages(c.req.param('id'))));
+
+  app.post('/sessions/:id/chat', async (c) => {
+    const id = c.req.param('id');
+    const { text } = await c.req.json<{ text: string }>();
+    if (!text?.trim()) return c.json({ error: 'empty' }, 400);
+    return streamSSE(c, async (stream) => {
+      // 按顺序写出，并在结束前等全部写完，避免最后的 done 丢失
+      let queue = Promise.resolve();
+      const send = (e: unknown) => {
+        queue = queue.then(() => stream.writeSSE({ data: JSON.stringify(e) }));
+      };
+      stream.onAbort(() => runtime.abort(id));
+      try {
+        await runtime.chat(id, text, send);
+      } catch (err) {
+        send({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+        send({ type: 'done' });
+      }
+      await queue;
+    });
+  });
+
+  // ---------- 对话整理成笔记 ----------
+  app.get('/sessions/:id/note', (c) => {
+    const id = c.req.param('id');
+    const vault = notes.vault;
+    return c.json({
+      vault: !!vault,
+      existing: linkedNote(store, vault, id),
+      folder: config.get().noteFolder,
+      folders: vault ? noteFolders(vault) : [],
+      kinds: NOTE_KINDS,
+    });
+  });
+  // 生成草稿：流式返回模型写出的文字，最后给出整理好的草稿。不写文件
+  app.post('/sessions/:id/note/draft', async (c) => {
+    const id = c.req.param('id');
+    const { kind, focus } = await c.req.json<{ kind?: NoteKind; focus?: string }>();
+    const ctrl = new AbortController();
+    return streamSSE(c, async (stream) => {
+      let queue = Promise.resolve();
+      const send = (e: unknown) => {
+        queue = queue.then(() => stream.writeSSE({ data: JSON.stringify(e) }));
+      };
+      stream.onAbort(() => ctrl.abort());
+      try {
+        const draft = await draftNote({ gateway, store, notes, config }, id, { kind: kind && kind in NOTE_KINDS ? kind : 'auto', focus, signal: ctrl.signal }, (text) => send({ type: 'delta', text }));
+        send({ type: 'draft', draft });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        send({ type: 'error', message: err instanceof VaultError ? msg : explainModelError(msg) });
+      }
+      send({ type: 'done' });
+      await queue;
+    });
+  });
+  app.post('/sessions/:id/note', async (c) => {
+    try {
+      return c.json(saveNote({ gateway, store, notes, config, journal }, c.req.param('id'), await c.req.json<{ path: string; content: string }>()));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
+  app.get('/settings', (c) => c.json(config.get()));
+  app.put('/settings', async (c) => c.json(config.update(await c.req.json<Partial<Config>>())));
+
+  // ---------- 笔记文件夹 ----------
+  app.get('/notes', (c) => c.json({ ...notes.status(), suggested: defaultVaultPath(), obsidian: detectObsidianVaults() }));
+  app.put('/notes', async (c) => {
+    const { path, create } = await c.req.json<{ path: string | null; create?: boolean }>();
+    try {
+      notes.open(path, !!create);
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+    const status = notes.status();
+    if (status.error) return c.json({ error: status.error }, 400);
+    config.update({ vault: status.path });
+    runtime.invalidate();
+    return c.json(status);
+  });
+
+  // ---------- 改动记录 ----------
+  app.get('/journal', (c) => c.json(journal.list(Number(c.req.query('limit') ?? 200))));
+  app.get('/journal/:id', (c) => {
+    const e = journal.get(Number(c.req.param('id')));
+    if (!e) return c.json({ error: 'not found' }, 404);
+    return c.json({ ...e, diff: journal.diff(e), session: e.sessionId ? store.getSession(e.sessionId) ?? null : null });
+  });
+  app.post('/journal/:id/revert', (c) => {
+    if (!notes.vault) return c.json({ error: '还没有连接笔记文件夹' }, 400);
+    try {
+      const undo = journal.revert(notes.vault, Number(c.req.param('id')));
+      notes.reindexNow();
+      return c.json(undo);
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 409);
+    }
+  });
+
+  // ---------- 记忆 ----------
+  app.get('/memory', (c) => {
+    if (!memory.available) return c.json({ available: false });
+    const recentChanges = journal.list(300).filter((e) => e.root === notes.vault!.root && memory.isMemoryPath(e.path)).slice(0, 8);
+    return c.json({ available: true, ...memory.overview(), recentChanges });
+  });
+  app.put('/memory/:target', async (c) => {
+    const target = c.req.param('target') as Target;
+    if (!['about', 'memory', 'persona'].includes(target)) return c.json({ error: 'unknown target' }, 400);
+    const { content } = await c.req.json<{ content: string }>();
+    try {
+      memory.replace(target, content, { reason: '在记忆面板里直接修改', tool: 'panel', actor: 'user', summary: `${TARGET_NAMES[target]}：手动修改` });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+    return c.json({ ok: true });
+  });
+  // 立即跑一次后台复盘 / 某天的滚动（调试和「现在整理」按钮用）
+  app.post('/memory/review', async (c) => {
+    const { sessionId } = await c.req.json<{ sessionId?: string }>().catch(() => ({ sessionId: undefined }));
+    if (sessionId) await background.review(sessionId);
+    else await background.tick(true);
+    return c.json({ ok: true });
+  });
+  app.post('/memory/rollover', async (c) => {
+    const { day } = await c.req.json<{ day: string }>();
+    await background.rollover(day);
+    return c.json(memory.day(day));
+  });
+
+  // ---------- 工具审批 ----------
+  app.post('/approvals/:id', async (c) => {
+    const { approve, remember } = await c.req.json<{ approve: boolean; remember?: boolean }>();
+    if (!approvals.answer(c.req.param('id'), approve, remember)) return c.json({ error: '这个请求已经失效' }, 404);
+    return c.json({ ok: true });
+  });
+
+  // ---------- 提醒和定时任务 ----------
+  const view = (s: Schedule) => ({ ...s, repeatText: repeatText(s.repeat), nextText: s.nextRun ? whenText(s.nextRun) : null });
+  app.get('/schedules', (c) => c.json(scheduler.list().map(view)));
+  app.post('/schedules/parse', async (c) => {
+    const { text } = await c.req.json<{ text: string }>();
+    try {
+      return c.json({ parsed: text?.trim() ? await parseSchedule(gateway, text) : null });
+    } catch (e) {
+      return c.json({ parsed: null, error: (e as Error).message });
+    }
+  });
+  app.post('/schedules', async (c) => {
+    const b = await c.req.json<{ kind: 'remind' | 'task'; title: string; prompt?: string | null; repeat: Repeat }>();
+    try {
+      return c.json(view(scheduler.add(b)));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.put('/schedules/:id', async (c) => {
+    const { enabled } = await c.req.json<{ enabled: boolean }>();
+    try {
+      scheduler.setEnabled(c.req.param('id'), enabled);
+      return c.json({ ok: true });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.delete('/schedules/:id', (c) => c.json({ ok: scheduler.remove(c.req.param('id')) }));
+  app.post('/schedules/:id/run', async (c) => {
+    try {
+      await scheduler.runNow(c.req.param('id'));
+      return c.json(view(scheduler.get(c.req.param('id'))!));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
+  // ---------- 快速唤起 ----------
+  app.post('/quick/note', async (c) => {
+    const { text } = await c.req.json<{ text: string }>();
+    if (!text?.trim()) return c.json({ error: 'empty' }, 400);
+    try {
+      return c.json({ path: memory.quickNote(text) });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
+  // ---------- 首次引导 ----------
+  app.post('/onboarding/test', async (c) => {
+    const { provider } = await c.req.json<{ provider?: string }>().catch(() => ({ provider: undefined }));
+    return c.json(await testModel(gateway, provider));
+  });
+
+  // ---------- 模型服务商 ----------
+  /** 本机有没有在跑 magpie */
+  const detectMagpie = async () => {
+    try {
+      return (await fetchModelIds(MAGPIE.baseUrl, 'openai', MAGPIE.key, AbortSignal.timeout(800))).length > 0;
+    } catch {
+      return false;
+    }
+  };
+  app.get('/providers', async (c) => c.json({ providers: gateway.providers(), magpie: await detectMagpie() }));
+  app.post('/providers/:id/default', (c) => {
+    try {
+      gateway.setDefault(c.req.param('id'));
+      runtime.invalidate();
+      return c.json({ ok: true });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/providers/fetch-models', async (c) => {
+    const b = await c.req.json<{ baseUrl: string; api: 'openai' | 'anthropic'; key?: string; provider?: string }>();
+    const key = b.key || (b.provider ? gateway.apiKey(b.provider) : undefined) || '';
+    try {
+      return c.json({ models: await fetchModelIds(b.baseUrl, b.api, key) });
+    } catch (e) {
+      return c.json({ error: e instanceof Error && /fetch failed|ECONNREFUSED|ENOTFOUND/.test(String(e.cause ?? e.message)) ? '连不上这个地址，请检查网址' : (e as Error).message }, 400);
+    }
+  });
+  /** 添加或修改自定义接口；magpie 一键接入时 id 传 magpie、不传别的，自动取它的模型列表 */
+  app.post('/providers/custom', async (c) => {
+    const b = await c.req.json<Partial<CustomProvider>>();
+    let p: CustomProvider;
+    try {
+      if (b.id === MAGPIE.id && !b.baseUrl) {
+        const models = await fetchModelIds(MAGPIE.baseUrl, 'openai', MAGPIE.key);
+        if (!models.length) throw new Error('magpie 里还没有可用的模型');
+        p = { id: MAGPIE.id, name: 'magpie', api: 'openai', baseUrl: MAGPIE.baseUrl, models: models.slice(0, 12), key: MAGPIE.key };
+      } else {
+        if (!b.name?.trim() || !b.baseUrl?.trim() || !b.models?.length) throw new Error('需要名字、地址和至少一个模型');
+        new URL(b.baseUrl);
+        const id = b.id || `custom-${b.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || Math.random().toString(36).slice(2, 7)}`;
+        p = { id, name: b.name.trim(), api: b.api === 'anthropic' ? 'anthropic' : 'openai', baseUrl: b.baseUrl.trim().replace(/\/+$/, ''), models: b.models.map((m) => m.trim()).filter(Boolean) };
+      }
+    } catch (e) {
+      return c.json({ error: e instanceof TypeError ? '地址格式不对，应该像 https://example.com/v1' : (e as Error).message }, 400);
+    }
+    const list = (config.get().providers ?? []).filter((x) => x.id !== p.id);
+    config.update({ providers: [...list, p] });
+    gateway.refreshCustom();
+    runtime.invalidate();
+    return c.json(p);
+  });
+  app.delete('/providers/custom/:id', (c) => {
+    const id = c.req.param('id');
+    if (config.get().models['kaze-main'].provider === id || config.get().models['kaze-small'].provider === id) {
+      return c.json({ error: '它正被设为默认，先把别的服务商设为默认再删除' }, 400);
+    }
+    config.update({ providers: (config.get().providers ?? []).filter((x) => x.id !== id) });
+    runtime.invalidate();
+    return c.json({ ok: true });
+  });
+  app.post('/onboarding/intro', async (c) => {
+    const { kind, text } = await c.req.json<{ kind: IntroKind; text: string }>();
+    if (!['name', 'doing', 'style'].includes(kind) || !text?.trim()) return c.json({ error: 'bad request' }, 400);
+    if (!memory.available) return c.json({ error: '还没有连接笔记文件夹' }, 400);
+    try {
+      return c.json(await introAnswer(gateway, memory, kind, text));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
+  // ---------- 技能 ----------
+  const fail = (c: { json: (b: unknown, s: 400) => Response }, e: unknown) => c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
+  app.get('/skills', (c) => {
+    const list = skills.list();
+    // 提示词里每个启用的技能占一行，外加一段固定说明
+    const active = list.filter((s) => s.enabled && !s.error);
+    const resident = active.length ? 40 + active.reduce((n, s) => n + estimateTokens(`- ${s.name}：${s.description}`), 0) : 0;
+    return c.json({ dir: skills.root, skills: list, resident });
+  });
+  app.get('/skills/:id', (c) => {
+    try {
+      return c.json({ content: skills.read(c.req.param('id')) });
+    } catch (e) {
+      return fail(c, e);
+    }
+  });
+  app.post('/skills', async (c) => {
+    const b = await c.req.json<{ name?: string; description?: string; body?: string; importFrom?: string }>();
+    try {
+      const out = b.importFrom ? skills.import(b.importFrom) : [skills.create(b.name ?? '', b.description ?? '', b.body ?? '')];
+      runtime.invalidate();
+      return c.json(out);
+    } catch (e) {
+      return fail(c, e);
+    }
+  });
+  app.put('/skills/:id', async (c) => {
+    const b = await c.req.json<{ content?: string; enabled?: boolean; name?: string; description?: string; body?: string }>();
+    try {
+      const id = c.req.param('id');
+      if (b.content !== undefined) skills.save(id, b.content);
+      else if (b.name !== undefined) skills.save(id, renderSkill(b.name, b.description ?? '', b.body ?? ''));
+      if (b.enabled !== undefined) skills.setEnabled(id, b.enabled);
+      runtime.invalidate();
+      return c.json({ ok: true });
+    } catch (e) {
+      return fail(c, e);
+    }
+  });
+  app.delete('/skills/:id', (c) => {
+    try {
+      skills.remove(c.req.param('id'));
+      runtime.invalidate();
+      return c.json({ ok: true });
+    } catch (e) {
+      return fail(c, e);
+    }
+  });
+
+  // ---------- MCP ----------
+  app.get('/mcp', (c) => c.json(mcp.status()));
+  app.post('/mcp', async (c) => {
+    const b = await c.req.json<{ json?: string } & Record<string, unknown>>();
+    try {
+      return c.json(b.json !== undefined ? mcp.importJson(b.json) : [mcp.add(b as Partial<McpServerConfig>)]);
+    } catch (e) {
+      return fail(c, e);
+    }
+  });
+  app.put('/mcp/:id', async (c) => {
+    try {
+      await mcp.update(c.req.param('id'), await c.req.json());
+      return c.json({ ok: true });
+    } catch (e) {
+      return fail(c, e);
+    }
+  });
+  app.post('/mcp/:id/restart', async (c) => {
+    await mcp.connect(c.req.param('id'));
+    return c.json({ ok: true });
+  });
+  app.delete('/mcp/:id', async (c) => {
+    await mcp.remove(c.req.param('id'));
+    return c.json({ ok: true });
+  });
+
+  app.get('/usage', (c) => {
+    const days = Number(c.req.query('days') ?? 14);
+    return c.json(store.usageSince(Date.now() - days * 86_400_000));
+  });
+
+  return app;
+}

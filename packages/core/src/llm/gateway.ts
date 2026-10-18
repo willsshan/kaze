@@ -1,0 +1,125 @@
+// Model Gateway：Kaze 只认 kaze-main / kaze-small 两个逻辑模型名，这里把它们解析成具体模型，
+// 并且是唯一和 Pi 的模型层打交道的地方。以后要换掉 Pi，只改这个文件和 agent/runtime.ts。
+import { createModels, type AssistantMessage, type Model } from '@earendil-works/pi-ai';
+import { apiKeyFor, type ConfigStore, type LogicalModel } from '../config.ts';
+import type { Store, UsageRecord } from '../store.ts';
+import { compatProvider, customProvider, PRESETS } from './providers.ts';
+
+export type ProviderInfo = {
+  id: string; name: string; hint: string; kind: 'builtin' | 'compat' | 'custom';
+  keyUrl?: string; keyPlaceholder?: string; region?: 'cn' | 'global';
+  hasKey: boolean; isDefault: boolean; baseUrl?: string; api?: 'openai' | 'anthropic'; models: string[];
+};
+
+export class ModelGateway {
+  readonly models = createModels();
+  private registered = new Set<string>();
+
+  constructor(private readonly config: ConfigStore, private readonly store: Store) {
+    for (const p of PRESETS) this.models.setProvider(p.kind === 'builtin' ? p.create() : compatProvider(p));
+    this.refreshCustom();
+  }
+
+  /** 自定义接口改了之后重新注册 */
+  refreshCustom() {
+    for (const c of this.config.get().providers ?? []) {
+      this.models.setProvider(customProvider(c));
+      this.registered.add(c.id);
+    }
+  }
+
+  resolve(logical: LogicalModel): Model<any> {
+    const ref = this.config.get().models[logical];
+    const model = this.models.getModel(ref.provider, ref.model);
+    if (!model) throw new Error(`找不到模型 ${ref.provider}/${ref.model}，请在「设置 → 模型服务」里重新选一个`);
+    return model;
+  }
+
+  /** 「服务商/模型」形式的引用解析成具体模型；找不到（比如服务商被删了）就用默认主模型 */
+  resolveRef(ref: string | null): Model<any> {
+    if (ref) {
+      const [provider, ...rest] = ref.split('/');
+      const model = this.models.getModel(provider, rest.join('/'));
+      if (model) return model;
+    }
+    return this.resolve('kaze-main');
+  }
+
+  /** 输入框里可选的模型：每家推荐的几个；没填 Key 的标成不可用 */
+  listModels() {
+    const out: { ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; contextWindow: number; cost: Model<any>['cost']; available: boolean }[] = [];
+    const push = (provider: string, providerName: string, ids: string[]) => {
+      const available = !!this.apiKey(provider);
+      for (const id of ids) {
+        const m = this.models.getModel(provider, id);
+        if (m) out.push({ ref: `${provider}/${m.id}`, provider, providerName, id: m.id, name: m.name, reasoning: !!m.reasoning, contextWindow: m.contextWindow, cost: m.cost, available });
+      }
+    };
+    for (const p of PRESETS) if (this.apiKey(p.id)) push(p.id, p.name, p.models);
+    for (const c of this.config.get().providers ?? []) push(c.id, c.name, c.models);
+    // 一个 Key 都没有时至少把默认的列出来，界面能提示去填 Key
+    if (!out.length) push('deepseek', 'DeepSeek', PRESETS[0].models);
+    return out;
+  }
+
+  /** 设置页和首次引导用的服务商列表 */
+  providers(): ProviderInfo[] {
+    const main = this.config.get().models['kaze-main'].provider;
+    return [
+      ...PRESETS.map((p) => ({
+        id: p.id, name: p.name, hint: p.hint, kind: p.kind, keyUrl: p.keyUrl, keyPlaceholder: p.keyPlaceholder, region: p.region,
+        hasKey: !!this.apiKey(p.id), isDefault: main === p.id, models: p.models,
+      })),
+      ...(this.config.get().providers ?? []).map((c) => ({
+        id: c.id, name: c.name, hint: c.api === 'anthropic' ? 'Anthropic 兼容接口' : 'OpenAI 兼容接口', kind: 'custom' as const,
+        hasKey: !!this.apiKey(c.id), isDefault: main === c.id, baseUrl: c.baseUrl, api: c.api, models: c.models,
+      })),
+    ];
+  }
+
+  /** 把某家设为默认：对话用它的主模型，后台杂活用它的小模型 */
+  setDefault(providerId: string) {
+    const preset = PRESETS.find((p) => p.id === providerId);
+    const custom = (this.config.get().providers ?? []).find((c) => c.id === providerId);
+    const main = preset?.main ?? custom?.models[0];
+    const small = preset?.small ?? custom?.models.at(-1);
+    if (!main || !small) throw new Error('这个服务商还没有可用的模型');
+    this.config.update({ models: { 'kaze-main': { provider: providerId, model: main }, 'kaze-small': { provider: providerId, model: small } } });
+  }
+
+  /** 某家用来做后台杂活的小模型（测试连接也用它，便宜） */
+  smallOf(providerId: string): Model<any> {
+    const preset = PRESETS.find((p) => p.id === providerId);
+    const custom = (this.config.get().providers ?? []).find((c) => c.id === providerId);
+    const id = preset?.small ?? custom?.models.at(-1);
+    const m = id ? this.models.getModel(providerId, id) : undefined;
+    if (!m) throw new Error('这个服务商还没有可用的模型');
+    return m;
+  }
+
+  apiKey(provider: string): string | undefined {
+    return apiKeyFor(provider) ?? (this.config.get().providers ?? []).find((c) => c.id === provider)?.key;
+  }
+
+  /** 给 Pi Agent 用的流式调用函数。 */
+  get streamFn() {
+    return this.models.streamSimple.bind(this.models);
+  }
+
+  record(msg: AssistantMessage, purpose: UsageRecord['purpose'], logicalModel: LogicalModel, sessionId: string | null) {
+    const u = msg.usage;
+    this.store.recordUsage({
+      sessionId,
+      purpose,
+      logicalModel,
+      provider: String(msg.provider),
+      model: msg.responseModel ?? msg.model,
+      input: u.input,
+      cacheRead: u.cacheRead,
+      cacheWrite: u.cacheWrite,
+      output: u.output,
+      reasoning: u.reasoning ?? 0,
+      costUsd: u.cost.total,
+    });
+  }
+}

@@ -1,0 +1,184 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { ConfigStore } from '../src/config.ts';
+import { Skills, parseSkill, renderSkill } from '../src/skills/skills.ts';
+import { McpManager } from '../src/mcp/mcp.ts';
+import { buildSystemPrompt } from '../src/agent/prompt.ts';
+import type { ApprovalRequest } from '../src/agent/approvals.ts';
+
+const tmp = () => mkdtempSync(join(tmpdir(), 'kaze-ext-'));
+
+describe('技能', () => {
+  it('解析和生成 SKILL.md', () => {
+    const md = renderSkill('写周报', '用户要写周报时: 按模板整理', '1. 先 search 本周笔记');
+    expect(md).toContain('description: "用户要写周报时: 按模板整理"');
+    expect(parseSkill(md)).toEqual({ name: '写周报', description: '用户要写周报时: 按模板整理', body: '\n1. 先 search 本周笔记\n' });
+  });
+
+  it('新建、停用、导入、读附带文件、删除', () => {
+    const dir = tmp();
+    const skills = new Skills(dir, new ConfigStore(dir));
+    const s = skills.create('写周报', '要写周报时用', '按 templates/w.md 的格式写');
+    expect(skills.active().map((x) => x.name)).toEqual(['写周报']);
+    skills.setEnabled(s.id, false);
+    expect(skills.active()).toHaveLength(0);
+    expect(new ConfigStore(dir).get().skills.disabled).toEqual([s.id]);
+    skills.setEnabled(s.id, true);
+
+    // 导入一个包含两个技能的文件夹，其中一个带附带文件
+    const src = tmp();
+    mkdirSync(join(src, 'pdf', 'templates'), { recursive: true });
+    writeFileSync(join(src, 'pdf', 'SKILL.md'), '---\nname: pdf\ndescription: 处理 PDF\n---\n看 templates/a.md');
+    writeFileSync(join(src, 'pdf', 'templates', 'a.md'), '模板内容');
+    mkdirSync(join(src, 'nodesc'));
+    writeFileSync(join(src, 'nodesc', 'SKILL.md'), '没有 frontmatter');
+    const added = skills.import(src);
+    expect(added.map((x) => x.id).sort()).toEqual(['nodesc', 'pdf']);
+    expect(added.find((x) => x.id === 'nodesc')!.error).toContain('description');
+    expect(skills.active().map((x) => x.name).sort()).toEqual(['pdf', '写周报']);
+    expect(skills.find('pdf')!.files).toEqual(['templates/a.md']);
+    expect(skills.readFile('pdf', 'templates/a.md')).toBe('模板内容');
+    expect(() => skills.readFile('pdf', '../写周报/SKILL.md')).toThrow();
+    expect(() => skills.import(tmp())).toThrow('SKILL.md');
+
+    skills.remove('pdf');
+    expect(skills.list().map((x) => x.id).sort()).toEqual(['nodesc', s.id].sort());
+  });
+
+  it('提示词里每个技能只占一行', () => {
+    const p = buildSystemPrompt({ vaultConnected: true, webSearch: false, skills: [{ name: '写周报', description: '要写周报时用' }], mcp: ['GitHub'] });
+    expect(p).toContain('## 技能');
+    expect(p).toContain('- 写周报：要写周报时用');
+    expect(p).toContain('MCP）：GitHub');
+    expect(buildSystemPrompt({ vaultConnected: true, webSearch: false })).not.toContain('## 技能');
+  });
+});
+
+describe('MCP', () => {
+  it('粘贴 README 里的配置', () => {
+    const dir = tmp();
+    const mcp = new McpManager(new ConfigStore(dir));
+    const added = mcp.importJson(JSON.stringify({
+      mcpServers: {
+        filesystem: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'] },
+        'remote-api': { url: 'https://example.com/mcp', headers: { Authorization: 'Bearer x' } },
+      },
+    }));
+    // 立即断开，避免测试里真的去跑 npx
+    void mcp.close();
+    expect(added.map((s) => [s.id, s.transport])).toEqual([['filesystem', 'stdio'], ['remote_api', 'http']]);
+    expect(new ConfigStore(dir).get().mcp[1].headers).toEqual({ Authorization: 'Bearer x' });
+    expect(() => mcp.importJson('{"a":1}')).toThrow('没有在这段配置里找到服务');
+    expect(() => mcp.importJson('不是 json')).toThrow('JSON');
+  });
+
+  it('连接本地服务、列工具、调用、确认和报错', async () => {
+    const dir = tmp();
+    const mcp = new McpManager(new ConfigStore(dir));
+    const fixture = join(import.meta.dirname, 'fixtures', 'echo-mcp.mjs');
+    const cfg = mcp.add({ name: 'Echo', transport: 'stdio', command: process.execPath, args: [fixture], enabled: false });
+    await mcp.update(cfg.id, { enabled: true });
+    const st = mcp.status()[0];
+    expect(st.state, st.error).toBe('connected');
+    expect(st.tools.map((t) => t.name)).toEqual(['add', 'boom']);
+    expect(st.tokens).toBeGreaterThan(0);
+
+    const asked: ApprovalRequest[] = [];
+    let allow = false;
+    const tools = mcp.agentTools(async (r) => { asked.push(r); return allow; });
+    const add = tools.find((t) => t.name === 'mcp__echo__add')!;
+    await expect(add.execute('1', { a: 2, b: 3 })).rejects.toThrow('没有同意');
+    expect(asked[0]).toMatchObject({ kind: 'mcp_tool', server: 'Echo', tool: 'add' });
+    allow = true;
+    const r = await add.execute('2', { a: 2, b: 3 });
+    expect(r.content[0]).toEqual({ type: 'text', text: '和是 5' });
+    await expect(tools.find((t) => t.name === 'mcp__echo__boom')!.execute('3', {})).rejects.toThrow('坏了');
+
+    // 关掉单个工具、关掉确认
+    await mcp.update(cfg.id, { disabledTools: ['boom'], confirm: false });
+    const t2 = mcp.agentTools(async () => false);
+    expect(t2.map((t) => t.name)).toEqual(['mcp__echo__add']);
+    expect((await t2[0].execute('4', { a: 1, b: 1 })).content[0]).toEqual({ type: 'text', text: '和是 2' });
+    await mcp.close();
+  }, 30_000);
+
+  it('还在连接时断开，启动到一半的子进程也会被结束', async () => {
+    const dir = tmp();
+    const pidFile = join(dir, 'pid');
+    const mcp = new McpManager(new ConfigStore(dir));
+    // 一个永远不回应握手的「服务」：只记下自己的进程号然后挂着
+    const script = `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    const cfg = mcp.add({ name: 'hang', transport: 'stdio', command: process.execPath, args: ['-e', script], enabled: false });
+    void mcp.update(cfg.id, { enabled: true });
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const until = async (ok: () => boolean) => { for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setTimeout(r, 50)); return ok(); };
+    expect(await until(() => existsSync(pidFile))).toBe(true);
+    const pid = Number(readFileSync(pidFile, 'utf-8'));
+    expect(mcp.status()[0].state).toBe('connecting');
+    await mcp.close();
+    expect(await until(() => !alive(pid))).toBe(true);
+  }, 30_000);
+
+  it('命令不存在时给出人话', async () => {
+    const dir = tmp();
+    const mcp = new McpManager(new ConfigStore(dir));
+    const cfg = mcp.add({ name: 'x', transport: 'stdio', command: 'kaze-no-such-cmd', enabled: false });
+    await mcp.update(cfg.id, { enabled: true });
+    expect(mcp.status()[0]).toMatchObject({ state: 'error' });
+    expect(mcp.status()[0].error).toContain('找不到命令');
+    await mcp.close();
+  }, 30_000);
+});
+
+describe('技能放在笔记文件夹里', async () => {
+  const { Store } = await import('../src/store.ts');
+  const { Vault } = await import('../src/vault/vault.ts');
+  const { Journal } = await import('../src/vault/journal.ts');
+  const { buildTools } = await import('../src/agent/tools.ts');
+  const { existsSync, readFileSync } = await import('node:fs');
+
+  const setup = () => {
+    const dir = tmp();
+    const vault = Vault.init(join(dir, 'notes'));
+    const store = new Store(':memory:');
+    const journal = new Journal(store.db, join(dir, 'blobs'));
+    const notes = { vault: null as unknown, reindexSoon: () => {} };
+    const skills = new Skills(dir, new ConfigStore(dir), notes as never, journal);
+    return { dir, vault, journal, notes, skills };
+  };
+
+  it('连接前建的技能，连接后搬进 Kaze/Skills/；改动进写入日志，能撤销', () => {
+    const { dir, vault, journal, notes, skills } = setup();
+    skills.create('写周报', '要写周报时用', '写五条');
+    expect(existsSync(join(dir, 'skills', '写周报', 'SKILL.md'))).toBe(true);
+    notes.vault = vault;
+    expect(skills.list().map((s) => s.id)).toEqual(['写周报']);
+    expect(existsSync(join(vault.root, 'Kaze/Skills/写周报/SKILL.md'))).toBe(true);
+    expect(existsSync(join(dir, 'skills', '写周报'))).toBe(false);
+
+    skills.save('写周报', renderSkill('写周报', '要写周报时用', '只写三条'), { reason: '用户说三条就够', actor: 'kaze' });
+    const [entry] = journal.list();
+    expect(entry).toMatchObject({ path: 'Kaze/Skills/写周报/SKILL.md', actor: 'kaze', tool: 'skill', reason: '用户说三条就够' });
+    journal.revert(vault, entry.id);
+    expect(readFileSync(join(vault.root, 'Kaze/Skills/写周报/SKILL.md'), 'utf-8')).toContain('写五条');
+  });
+
+  it('Kaze 用 skill 工具新建、小改、重写；含密钥的内容拒绝写入', async () => {
+    const { vault, notes, skills } = setup();
+    notes.vault = vault;
+    const tools = buildTools({ sessionId: 's', skills, vault: () => vault, index: () => null, webSearchKey: () => undefined, onWrite: () => {} } as never);
+    const run = async (args: object) => ((await tools.find((t) => t.name === 'skill')!.execute('1', args as never)).content[0] as { text: string }).text;
+    expect(await run({ action: 'create', name: '写周报', description: '用户让我写周报时', body: '1. 列出本周完成\n2. 每段不超过 5 条', reason: '用户的固定格式' })).toContain('已新建技能「写周报」');
+    expect(await run({ action: 'create', name: '写周报', description: 'x', body: 'y', reason: 'r' })).toContain('已经有');
+    expect(await run({ action: 'edit', name: '写周报', old: '每段不超过 5 条', new: '一共只写三条', reason: '用户说三条就够' })).toContain('已修改技能「写周报」');
+    expect(skills.read('写周报')).toContain('一共只写三条');
+    expect(skills.read('写周报')).toContain('description: 用户让我写周报时');
+    expect(await run({ action: 'edit', name: '写周报', old: '不存在的话', new: 'x', reason: 'r' })).toContain('找不到');
+    expect(await run({ action: 'rewrite', name: '写周报', body: '只写三条，先结论', reason: '重写' })).toContain('已修改');
+    const after = parseSkill(skills.read('写周报'));
+    expect([after.description, after.body.trim()]).toEqual(['用户让我写周报时', '只写三条，先结论']);
+    await expect(run({ action: 'create', name: '部署', description: '部署时用', body: '用 sk-abcdefghijklmnopqrstuvwx 登录', reason: 'r' })).rejects.toThrow('密钥');
+  });
+});

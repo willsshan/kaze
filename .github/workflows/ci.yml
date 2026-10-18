@@ -1,0 +1,44 @@
+# 每次推送都在 macOS 和 Windows 上各跑一遍：类型检查、全部测试、打安装包。
+# 安装包作为构建产物上传，在 Actions 页面里可以下载。
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            dist: dist
+            artifact: apps/desktop/release/*.dmg
+          - os: windows-latest
+            dist: dist:win
+            artifact: apps/desktop/release/*.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: 类型检查
+        run: |
+          npm run typecheck
+          npm run typecheck -w @kaze/desktop
+      - name: 测试
+        run: npm test
+      - name: 打安装包
+        run: npm run ${{ matrix.dist }} -w @kaze/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaze-${{ matrix.os }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error

@@ -1,0 +1,11 @@
+import { createRoot } from 'react-dom/client';
+import { App } from './App.tsx';
+import { Quick } from './quick.tsx';
+import './styles.css';
+
+// 同一份页面：#quick 是快速唤起的小窗口，其余是主窗口
+const isQuick = location.hash === '#quick';
+document.documentElement.classList.toggle('quick-root', isQuick);
+// 按平台调整样式：Windows 右上角要给系统的窗口按钮留位置
+document.documentElement.classList.add(window.kaze.platform === 'darwin' ? 'mac' : window.kaze.platform === 'win32' ? 'win' : 'linux');
+createRoot(document.getElementById('root')!).render(isQuick ? <Quick /> : <App />);

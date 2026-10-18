@@ -1,0 +1,188 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, type ParsedSchedule, type ScheduleView } from './api.ts';
+import { Toggle } from './extensions.tsx';
+import { dayLabel, time } from './pages.tsx';
+
+// 「提醒」页：一句话新建；下面是提醒和定时任务两组列表。
+const EXAMPLES = ['明天下午三点提醒我给王老师回邮件', '每个工作日早上 9 点提醒我看日程', '每天早上 8 点帮我总结昨天的日记'];
+
+export function Reminders({ onOpenSession }: { onOpenSession: (id: string) => void }) {
+  const [list, setList] = useState<ScheduleView[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [login, setLogin] = useState<boolean | null>(null);
+  const [running, setRunning] = useState<string | null>(null);
+  const [fresh, setFresh] = useState<string | null>(null);
+
+  const reload = useCallback(async () => {
+    try {
+      setList(await api.schedules());
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, []);
+  useEffect(() => {
+    void reload();
+    void window.kaze.loginItem().then(setLogin);
+    // 到点触发后列表里的「下次时间」会变，定时刷新一下
+    const t = setInterval(() => void reload(), 30_000);
+    return () => clearInterval(t);
+  }, [reload]);
+
+  const act = async (f: () => Promise<unknown>) => {
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+    await reload();
+  };
+
+  if (!list) return <div className="page"><div className="drag page-drag" />{error && <p className="error">{error}</p>}</div>;
+  const reminders = list.filter((s) => s.kind === 'remind');
+  const tasks = list.filter((s) => s.kind === 'task');
+
+  const card = (s: ScheduleView, i: number) => {
+    const done = !s.enabled && s.repeat.type === 'once' && !s.nextRun;
+    return (
+      <div key={s.id} className={`sched ${s.enabled ? '' : 'off'} ${fresh === s.id ? 'flash' : ''}`} style={{ animationDelay: `${i * 30}ms` }}>
+        <div className={`sched-icon ${s.kind}`}><SchedIcon kind={s.kind} /></div>
+        <div className="sched-main">
+          <div className="sched-title">{s.title}</div>
+          <div className="sched-when">
+            <span className="sched-repeat">{s.repeatText}</span>
+            {done ? <span className="muted">· {s.kind === 'task' ? '已完成' : '已提醒'}</span> : s.enabled && s.nextText && s.repeat.type !== 'once' && <span className="muted">· 下次 {s.nextText}</span>}
+            {!s.enabled && !done && <span className="muted">· 已暂停</span>}
+          </div>
+          {s.kind === 'task' && (
+            <>
+              <div className="sched-prompt">{s.prompt}</div>
+              {s.lastRun && (
+                <div className={`sched-last ${s.lastStatus === 'error' ? 'bad' : ''}`}>
+                  <span className="muted small">上次 {dayLabel(s.lastRun)} {time(s.lastRun)}{s.lastStatus === 'error' ? ' · 没有完成' : ''}</span>
+                  {s.lastResult && <p>{s.lastResult}</p>}
+                </div>
+              )}
+              <div className="sched-actions">
+                <button className="link small" disabled={running === s.id} onClick={() => { setRunning(s.id); void act(() => api.runSchedule(s.id)).finally(() => setRunning(null)); }}>
+                  {running === s.id ? 'Kaze 正在做…' : '现在试一下'}
+                </button>
+                {s.sessionId && <button className="link small" onClick={() => onOpenSession(s.sessionId!)}>查看每次的记录</button>}
+              </div>
+            </>
+          )}
+        </div>
+        {!done && <Toggle on={s.enabled} label={s.enabled ? '暂停' : '恢复'} onChange={(v) => void act(() => api.setScheduleEnabled(s.id, v))} />}
+        <button className="sched-del" title="删除" onClick={() => { if (confirm(`删除「${s.title}」？`)) void act(() => api.deleteSchedule(s.id)); }}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" /></svg>
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <div className="page reminders">
+      <div className="drag page-drag" />
+      <h1>提醒</h1>
+      <p className="muted">到点提醒你，或者让 Kaze 按时帮你做事。在对话里直接说「明天下午三点提醒我……」也可以。</p>
+
+      <Composer onCreated={(id) => { setFresh(id); void reload(); }} />
+
+      <div className="login-row">
+        <div>
+          <strong>开机时自动启动 Kaze</strong>
+          <span className="muted small">Kaze 没开着的时候提醒弹不出来。打开后开机会悄悄在后台启动，不弹窗口。</span>
+        </div>
+        <button className="link small" onClick={() => void window.kaze.testNotify()}>发一条测试通知</button>
+        {login !== null && <Toggle on={login} label="开机时自动启动" onChange={(v) => void window.kaze.loginItem(v).then(setLogin)} />}
+      </div>
+      {error && <p className="error">{error}</p>}
+
+      <h2>提醒<span className="tab-count">{reminders.length}</span></h2>
+      {reminders.length ? <div className="sched-list">{reminders.map(card)}</div> : <p className="muted small sched-empty">还没有提醒。到点只发一条系统通知，不花钱。</p>}
+
+      <h2>定时任务<span className="tab-count">{tasks.length}</span></h2>
+      {tasks.length ? <div className="sched-list">{tasks.map(card)}</div> : <p className="muted small sched-empty">还没有定时任务。比如「每天早上 8 点帮我总结昨天的日记」，Kaze 会按时去做，把结论发通知给你；每次运行按正常对话计费。</p>}
+    </div>
+  );
+}
+
+/** 一句话新建：停顿一下就让小模型识别时间，识别出来再确认 */
+function Composer({ onCreated }: { onCreated: (id: string) => void }) {
+  const [text, setText] = useState('');
+  const [parsed, setParsed] = useState<ParsedSchedule | null>(null);
+  const [state, setState] = useState<'idle' | 'parsing' | 'none' | 'saving'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const seq = useRef(0);
+
+  useEffect(() => {
+    setParsed(null);
+    setError(null);
+    if (!text.trim()) return setState('idle');
+    setState('parsing');
+    const my = ++seq.current;
+    const t = setTimeout(() => {
+      void api.parseSchedule(text).then((r) => {
+        if (my !== seq.current) return;
+        setParsed(r.parsed);
+        setState(r.parsed ? 'idle' : 'none');
+      }).catch(() => { if (my === seq.current) setState('none'); });
+    }, 650);
+    return () => clearTimeout(t);
+  }, [text]);
+
+  const save = async () => {
+    if (!parsed) return;
+    setState('saving');
+    try {
+      const s = await api.addSchedule({ kind: parsed.kind, title: parsed.title, prompt: parsed.prompt, repeat: parsed.repeat });
+      setText('');
+      setParsed(null);
+      setState('idle');
+      onCreated(s.id);
+    } catch (e) {
+      setError((e as Error).message);
+      setState('idle');
+    }
+  };
+
+  return (
+    <div className="sched-composer">
+      <div className="sched-input">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3.5a4.5 4.5 0 0 0-4.5 4.5v2.7L4 13.5h12l-1.5-2.8V8A4.5 4.5 0 0 0 10 3.5ZM8.3 16a1.8 1.8 0 0 0 3.4 0" /></svg>
+        <input
+          value={text}
+          placeholder={`用一句话说，比如：${EXAMPLES[0]}`}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && parsed) void save(); }}
+        />
+        {state === 'parsing' && <span className="typing"><i /><i /><i /></span>}
+      </div>
+      {parsed && (
+        <div className="sched-preview">
+          <span className={`sched-tag ${parsed.kind}`}>{parsed.kind === 'task' ? '定时任务' : '提醒'}</span>
+          <strong>{parsed.preview}</strong>
+          <span className="sched-preview-title">{parsed.title}</span>
+          <span className="spacer" />
+          <button className="btn-primary" disabled={state === 'saving'} onClick={() => void save()}>设好 ↩</button>
+        </div>
+      )}
+      {parsed?.kind === 'task' && <div className="muted small sched-hint">到点时 Kaze 会去做：{parsed.prompt}</div>}
+      {state === 'none' && <div className="muted small sched-hint">没认出时间。可以说得具体一点，比如「明天 9 点」「每周五下午 5 点」。</div>}
+      {state === 'idle' && !text && (
+        <div className="sched-examples">
+          {EXAMPLES.map((e) => <button key={e} className="suggestion" onClick={() => setText(e)}>{e}</button>)}
+        </div>
+      )}
+      {error && <p className="error">{error}</p>}
+    </div>
+  );
+}
+
+function SchedIcon({ kind }: { kind: 'remind' | 'task' }) {
+  return kind === 'remind' ? (
+    <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3.5a4.5 4.5 0 0 0-4.5 4.5v2.7L4 13.5h12l-1.5-2.8V8A4.5 4.5 0 0 0 10 3.5ZM8.3 16a1.8 1.8 0 0 0 3.4 0" /></svg>
+  ) : (
+    <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><circle cx="10" cy="10.5" r="6" /><path d="M10 7.5v3l2 1.5M7 2.5h6" /></svg>
+  );
+}
