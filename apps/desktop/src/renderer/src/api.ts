@@ -71,6 +71,7 @@ export const api = {
   sessions: () => json<Session[]>('/sessions'),
   createSession: (workspace?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify(workspace ? { workspace } : {}) }),
   deleteSession: (id: string) => json<{ ok: boolean }>(`/sessions/${id}`, { method: 'DELETE' }),
+  renameSession: (id: string, title: string) => json<{ ok: boolean; title: string }>(`/sessions/${id}/title`, { method: 'PUT', body: JSON.stringify({ title }) }),
   setApproval: (id: string, mode: ApprovalMode) => json<{ ok: boolean }>(`/sessions/${id}/approval`, { method: 'PUT', body: JSON.stringify({ mode }) }),
   changes: (id: string) => json<ChangeSummary[]>(`/sessions/${id}/changes`),
   changeDiff: (id: number) => json<{ path: string; diff: string; isNew: boolean }>(`/changes/${id}`),

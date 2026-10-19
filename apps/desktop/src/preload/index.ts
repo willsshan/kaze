@@ -8,6 +8,7 @@ const api = {
   hasApiKey: (provider: string): Promise<boolean> => ipcRenderer.invoke('secrets:has', provider),
   setApiKey: (provider: string, key: string): Promise<CoreConnection> => ipcRenderer.invoke('secrets:set', provider, key),
   pickFolder: (title: string): Promise<string | null> => ipcRenderer.invoke('dialog:pickFolder', title),
+  pickFiles: (defaultPath?: string): Promise<string[]> => ipcRenderer.invoke('dialog:pickFiles', defaultPath),
   openNote: (path: string): Promise<string> => ipcRenderer.invoke('shell:openNote', path),
   openFolder: (path: string): Promise<string> => ipcRenderer.invoke('shell:openFolder', path),
   loginItem: (on?: boolean): Promise<boolean> => ipcRenderer.invoke('app:loginItem', on),

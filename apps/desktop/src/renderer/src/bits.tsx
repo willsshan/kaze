@@ -1,0 +1,110 @@
+import { useState } from 'react';
+
+// 几处都用得到的小部件：复制按钮、改名输入框、引用文件的标签。
+
+/** 写进剪贴板；navigator.clipboard 不可用时退回老办法 */
+async function writeClipboard(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+}
+
+/** 一键复制，点完显示「已复制」一会儿 */
+export function CopyButton({ text, label = '复制', className = '' }: { text: string; label?: string; className?: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      className={`copy-btn ${done ? 'done' : ''} ${className}`}
+      title={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        void writeClipboard(text).then(() => {
+          setDone(true);
+          setTimeout(() => setDone(false), 1500);
+        });
+      }}
+    >
+      {done ? (
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m3.5 8.5 3 3 6-7" /></svg>
+      ) : (
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><rect x="5.25" y="5.25" width="8" height="8.5" rx="1.6" /><path d="M10.75 5.25V3.6a1.35 1.35 0 0 0-1.35-1.35H4.1A1.35 1.35 0 0 0 2.75 3.6v6.3a1.35 1.35 0 0 0 1.35 1.35h1.15" /></svg>
+      )}
+      <span>{done ? '已复制' : label}</span>
+    </button>
+  );
+}
+
+/** 原地改名：回车或点别处保存，Esc 取消。onDone(null) 表示取消 */
+export function RenameInput({ value, className = '', onDone }: { value: string; className?: string; onDone: (title: string | null) => void }) {
+  const [text, setText] = useState(value);
+  const [finished, setFinished] = useState(false);
+  const finish = (title: string | null) => {
+    if (finished) return;
+    setFinished(true);
+    const t = title?.trim();
+    onDone(t && t !== value ? t : null);
+  };
+  return (
+    <input
+      className={`rename-input ${className}`}
+      value={text}
+      autoFocus
+      maxLength={60}
+      aria-label="对话名字"
+      onFocus={(e) => e.currentTarget.select()}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => finish(text)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); finish(text); }
+        else if (e.key === 'Escape') { e.preventDefault(); finish(null); }
+      }}
+      onClick={(e) => e.stopPropagation()}
+    />
+  );
+}
+
+/**
+ * 输入框「+」引用的文件跟在消息末尾，格式和 Core 的 splitRefs 一致：
+ *   用户的话\n\n引用的文件：\n- /路径/一\n- /路径/二
+ */
+export function splitRefs(text: string): { text: string; refs: string[] } {
+  const m = /(?:^|\n\n)引用的文件：\n((?:- [^\n]+(?:\n|$))+)\s*$/.exec(text);
+  if (!m) return { text, refs: [] };
+  return { text: text.slice(0, m.index).trimEnd(), refs: m[1].split('\n').filter(Boolean).map((l) => l.slice(2).trim()) };
+}
+
+export function withRefs(text: string, refs: string[]): string {
+  if (!refs.length) return text;
+  return `${text}${text ? '\n\n' : ''}引用的文件：\n${refs.map((p) => `- ${p}`).join('\n')}`;
+}
+
+const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+
+/** 引用的文件：显示文件名，鼠标停上去看完整路径；给了 onRemove 就能删掉 */
+export function RefChips({ refs, onRemove }: { refs: string[]; onRemove?: (path: string) => void }) {
+  if (!refs.length) return null;
+  return (
+    <div className="ref-chips">
+      {refs.map((p) => (
+        <span key={p} className="ref-chip" title={p}>
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
+          <span className="ref-name">{baseName(p)}</span>
+          {onRemove && (
+            <button className="ref-x" title="不引用这个文件" aria-label={`不引用 ${baseName(p)}`} onClick={() => onRemove(p)}>
+              <svg width="9" height="9" viewBox="0 0 12 12" aria-hidden><path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+            </button>
+          )}
+        </span>
+      ))}
+    </div>
+  );
+}

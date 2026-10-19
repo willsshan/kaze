@@ -78,6 +78,15 @@ export function createApp(deps: AppDeps) {
       usage: store.sessionUsage(s.id),
     });
   });
+  app.put('/sessions/:id/title', async (c) => {
+    const id = c.req.param('id');
+    if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);
+    const { title } = await c.req.json<{ title: string }>();
+    const t = (title ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (!t) return c.json({ error: '名字不能为空' }, 400);
+    store.renameSession(id, t);
+    return c.json({ ok: true, title: t });
+  });
   app.delete('/sessions/:id', (c) => {
     const id = c.req.param('id');
     if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);

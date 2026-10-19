@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { CopyButton } from './bits.tsx';
 import { api, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary } from './api.ts';
 import { Diff } from './pages.tsx';
 
@@ -70,34 +71,59 @@ const STATUS: Record<Extract<Activity, { kind: 'command' }>['status'], string> =
   running: '运行中…', done: '完成', failed: '失败', timeout: '超时，已停止', stopped: '已停止', denied: '你没有同意，没有执行',
 };
 
-/** 一条命令：命令本身、状态、输出（默认只看最后几行） */
+const seconds = (ms?: number) => (ms == null ? '' : ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} 秒`);
+
+/**
+ * 一条命令，像 Codex 那样：收起时一行（命令 + 状态），点开看完整的命令和全部输出，都能复制。
+ * 正在跑的命令自动展开、输出滚到底；跑完自动收起（用户自己点开过就不动）。
+ */
 function CommandBlock({ a }: { a: Extract<Activity, { kind: 'command' }> }) {
-  const [open, setOpen] = useState(false);
-  const bodyRef = useRef<HTMLPreElement>(null);
-  const lines = a.output.replace(/\s+$/, '').split('\n');
-  const tail = 12;
-  const shown = open ? a.output.replace(/\s+$/, '') : lines.slice(-tail).join('\n');
-  useEffect(() => {
-    if (a.status === 'running') bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight });
-  }, [a.output, a.status]);
+  const running = a.status === 'running';
+  const [open, setOpen] = useState(running);
+  const [touched, setTouched] = useState(false);
+  const outRef = useRef<HTMLPreElement>(null);
+  const output = a.output.replace(/\s+$/, '');
+  const lineCount = output ? output.split('\n').length : 0;
+  const firstLine = a.command.split('\n')[0];
   const failed = a.status === 'failed' || a.status === 'timeout';
+  useEffect(() => {
+    if (!running && !touched) setOpen(false);
+  }, [running, touched]);
+  useEffect(() => {
+    if (running) outRef.current?.scrollTo({ top: outRef.current.scrollHeight });
+  }, [a.output, running]);
+  const status = failed && a.exitCode != null ? `退出码 ${a.exitCode}` : STATUS[a.status];
   return (
-    <div className={`cmd ${a.status}`}>
-      <div className="cmd-head">
-        <span className="cmd-prompt">$</span>
-        <code className="cmd-text">{a.command}</code>
+    <div className={`cmd ${a.status} ${open ? 'open' : ''}`}>
+      <button className="cmd-head" aria-expanded={open} onClick={() => { setOpen(!open); setTouched(true); }}>
+        <svg className="cmd-caret" width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        <span className="cmd-verb">{running ? '正在执行' : a.status === 'denied' ? '没有执行' : '执行了'}</span>
+        <code className="cmd-text">{firstLine}{a.command.includes('\n') ? ' …' : ''}</code>
         <span className={`cmd-status ${a.status}`}>
-          {a.status === 'running' && <span className="cmd-spin" />}
-          {failed && a.exitCode != null ? `退出码 ${a.exitCode}` : STATUS[a.status]}
+          {running && <span className="cmd-spin" />}
+          {status}
+          {!running && a.durationMs != null && a.status !== 'denied' && <span className="cmd-time"> · {seconds(a.durationMs)}</span>}
         </span>
-      </div>
-      {a.output.trim() && (
-        <>
-          <pre className="cmd-out" ref={bodyRef}>{shown}</pre>
-          {lines.length > tail && a.status !== 'running' && (
-            <button className="cmd-more" onClick={() => setOpen(!open)}>{open ? '收起' : `展开全部 ${lines.length} 行`}</button>
+      </button>
+      {open && (
+        <div className="cmd-body">
+          <div className="cmd-section">
+            <div className="cmd-label">
+              <span>命令{a.cwd ? <span className="muted">　在 <code>{a.cwd}</code></span> : null}</span>
+              <CopyButton text={a.command} label="复制命令" />
+            </div>
+            <pre className="cmd-input"><span className="cmd-prompt">$ </span>{a.command}</pre>
+          </div>
+          {a.status !== 'denied' && (
+            <div className="cmd-section">
+              <div className="cmd-label">
+                <span>输出{lineCount ? `（${lineCount} 行${a.output.length >= 20_000 ? '，只保留了最后一部分' : ''}）` : ''}</span>
+                {!!output && <CopyButton text={output} label="复制输出" />}
+              </div>
+              <pre className="cmd-out" ref={outRef}>{output || (running ? '等待输出…' : '（没有输出）')}</pre>
+            </div>
           )}
-        </>
+        </div>
       )}
     </div>
   );

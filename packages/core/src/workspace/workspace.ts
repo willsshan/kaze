@@ -309,8 +309,8 @@ export class Workspace {
   }
 
   /** 读文本文件；不存在返回 null。crlf 记下原来的换行，写回时保持 */
-  read(path: string): { rel: string; abs: string; raw: string; text: string; crlf: boolean } | null {
-    const { abs, rel } = this.resolve(path);
+  read(path: string, target = this.resolve(path)): { rel: string; abs: string; raw: string; text: string; crlf: boolean } | null {
+    const { abs, rel } = target;
     if (!existsSync(abs)) return null;
     const st = statSync(abs);
     if (st.isDirectory()) throw new WorkspaceError(`${rel} 是文件夹，用 list_files 看里面有什么`);

@@ -379,6 +379,16 @@ if (!app.requestSingleInstanceLock()) {
     const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
     return r.canceled ? null : r.filePaths[0];
   });
+  // 输入框的「+」：选几个文件让 Kaze 看；从对话绑定的文件夹（或主目录）开始
+  handle('dialog:pickFiles', async (_e, defaultPath?: string) => {
+    const opts = {
+      title: '选择要让 Kaze 看的文件',
+      ...(defaultPath && existsSync(defaultPath) ? { defaultPath } : {}),
+      properties: ['openFile', 'multiSelections'] as ('openFile' | 'multiSelections')[],
+    };
+    const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    return r.canceled ? [] : r.filePaths;
+  });
   // 只打开笔记文件（.md / .txt），交给系统默认应用（比如 Obsidian、Typora）
   handle('shell:openNote', (_e, path: string) => (/\.(md|markdown|txt)$/i.test(path) ? shell.openPath(path) : '只能打开笔记文件'));
   handle('shell:openFolder', (_e, path: string) => (existsSync(path) && statSync(path).isDirectory() ? shell.openPath(path) : '只能打开文件夹'));

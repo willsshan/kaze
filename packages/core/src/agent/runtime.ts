@@ -1,7 +1,7 @@
 // 对话运行时：每个会话一个 Pi Agent，负责恢复历史、流式输出、落库和记账。
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Agent, type AgentEvent, type AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelGateway } from '../llm/gateway.ts';
@@ -10,7 +10,7 @@ import type { ConfigStore, ThinkingLevel } from '../config.ts';
 import type { Journal } from '../vault/journal.ts';
 import type { Notes } from '../vault/notes.ts';
 import { needsApproval, type Approvals, type ApprovalMode, type ApprovalRequest } from './approvals.ts';
-import { TASK_PREFIX, buildSystemPrompt, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
+import { TASK_PREFIX, buildSystemPrompt, splitRefs, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
 import { dayKey, type MemoryService } from '../memory/memory.ts';
 import { buildTools, describeTool, residentNote } from './tools.ts';
 import { COMPACT, SUMMARY_PROMPT, estimateMessages, injectSummary, planCut, renderForSummary } from './compact.ts';
@@ -54,6 +54,8 @@ type Live = {
   agent: Agent; persisted: number; dbSeq: number; day: string; emit: (e: ChatEvent) => void;
   /** 定时任务在跑、用户不在场：需要确认的操作一律不做 */
   unattended: boolean;
+  /** 用户在这个对话里用「+」引用过的文件：绑定了文件夹的对话也能读这些（文件夹外的） */
+  referenced: Set<string>;
 };
 
 export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron' };
@@ -96,7 +98,8 @@ export class Runtime {
     if (comp && kept[0]?.role === 'user') history = [injectSummary(kept[0], comp.summary), ...kept.slice(1)];
     const webSearchKey = () => this.gateway.apiKey('tavily');
     const day = dayKey();
-    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false };
+    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false, referenced: new Set() };
+    for (const m of stored) if (m.role === 'user') for (const p of splitRefs(stripTime(textOf(m.content))).refs) live.referenced.add(resolve(p));
     // 先按审批方式判断要不要问；定时任务没人在场，按「自动」判断，要问的一律不做
     const confirm = (req: ApprovalRequest, signal?: AbortSignal) => {
       if (!needsApproval(live.unattended ? 'auto' : this.approvalMode(sessionId), req)) return Promise.resolve(true);
@@ -134,7 +137,15 @@ export class Runtime {
       schedules: this.deps.schedules,
       unattended: () => live.unattended,
     })
-      .concat(workspace && this.deps.changes ? workspaceTools({ sessionId, workspace, changes: this.deps.changes, confirm, protect: (abs) => this.protectedInVault(abs) }) : [])
+      .concat(workspace && this.deps.changes ? workspaceTools({
+        sessionId, workspace, changes: this.deps.changes, confirm, protect: (abs) => this.protectedInVault(abs),
+        // 用户点名引用的文件：在文件夹以外也让读（存密钥的地方照样不行）
+        // 模型有时写成相对文件夹的路径（../资料/报告.pdf），也按文件夹换算后再比
+        readOutside: (p) => {
+          const abs = isAbsolute(p) ? resolve(p) : resolve(workspace.root, p);
+          return live.referenced.has(abs) ? new Workspace(homedir(), { computer: true, deny }).resolve(abs) : null;
+        },
+      }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
     const agent = new Agent({
       initialState: {
@@ -199,6 +210,7 @@ export class Runtime {
     const firstTurn = !agent.state.messages.some((m) => m.role === 'user');
     live.emit = emit;
     live.unattended = !!opts.unattended;
+    for (const p of splitRefs(text).refs) live.referenced.add(resolve(p));
     const purpose = opts.purpose ?? 'chat';
 
     const unsubscribe = agent.subscribe((e: AgentEvent) => {
@@ -239,7 +251,7 @@ export class Runtime {
     }
     emit({ type: 'done' });
     if (opts.unattended) return;
-    if (firstTurn) void this.autoTitle(sessionId, text);
+    if (firstTurn) void this.autoTitle(sessionId, splitRefs(text).text || text);
     this.deps.onTurnEnd?.(sessionId);
   }
 
@@ -371,7 +383,8 @@ export class Runtime {
       );
       this.gateway.record(res, 'title', 'kaze-small', sessionId);
       const title = res.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('').trim().slice(0, 24);
-      if (title) this.store.renameSession(sessionId, title);
+      // 用户在这期间自己改了名字就不覆盖
+      if (title && this.store.getSession(sessionId)?.title === '新对话') this.store.renameSession(sessionId, title);
     } catch {
       // 起标题失败不影响对话
     }

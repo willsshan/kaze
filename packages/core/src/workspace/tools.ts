@@ -13,7 +13,7 @@ import { commandPrefix, runCommand, shellFor } from './command.ts';
 
 /** 界面上显示的一步：执行的命令（带输出），或者改过的文件（能查看、撤销） */
 export type Activity =
-  | { kind: 'command'; id: string; command: string; output: string; exitCode: number | null; status: 'running' | 'done' | 'failed' | 'timeout' | 'stopped' | 'denied' }
+  | { kind: 'command'; id: string; command: string; output: string; exitCode: number | null; status: 'running' | 'done' | 'failed' | 'timeout' | 'stopped' | 'denied'; cwd?: string; durationMs?: number }
   | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean };
 
 export type WorkspaceToolContext = {
@@ -23,6 +23,8 @@ export type WorkspaceToolContext = {
   confirm: (req: ApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   /** 不许用改文件工具碰的文件（工作文件夹选的是笔记文件夹时，常驻记忆和技能说明）：返回拒绝的原因 */
   protect?: (abs: string) => string | null;
+  /** 工作文件夹以外、但用户点名引用过的文件：返回能读的位置，不让读返回 null */
+  readOutside?: (path: string) => { abs: string; rel: string } | null;
 };
 
 const READ_LINES = 2_000;
@@ -130,11 +132,17 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         limit: Type.Optional(Type.Number({ description: `读多少行，默认 ${READ_LINES}` })),
       }),
       execute: async ({ path, offset, limit }) => {
+        let target: { abs: string; rel: string };
+        try {
+          target = ws.resolve(path);
+        } catch (e) {
+          const outside = ctx.readOutside?.(path);
+          if (!outside) throw e;
+          target = outside;
+        }
         let f: { rel: string; text: string } | null;
-        if (DOCUMENT_EXT.test(path)) {
-          const { abs, rel } = ws.resolve(path);
-          f = existsSync(abs) ? { rel, text: await readDocument(abs) } : null;
-        } else f = ws.read(path);
+        if (DOCUMENT_EXT.test(path)) f = existsSync(target.abs) ? { rel: target.rel, text: await readDocument(target.abs) } : null;
+        else f = ws.read(path, target);
         if (!f) throw new WorkspaceError(`没有这个文件：${path}`);
         const lines = f.text.split('\n');
         const start = Math.max(1, Math.floor(offset ?? 1));
@@ -234,7 +242,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         });
         if (timer) clearTimeout(timer);
         flush();
-        const activity: Activity = { kind: 'command', id, command, output: shown, exitCode: r.exitCode, status: r.status };
+        const activity: Activity = { kind: 'command', id, command, output: shown, exitCode: r.exitCode, status: r.status, cwd: where, durationMs: r.durationMs };
         const head =
           r.status === 'timeout' ? `命令超过 ${timeoutMs / 1000} 秒没结束，已经停掉了。` :
           r.status === 'stopped' ? '用户停止了这条命令。' :

@@ -8,7 +8,7 @@ import { Changes } from '../src/workspace/changes.ts';
 import { workspaceTools, type Activity } from '../src/workspace/tools.ts';
 import { commandEnv, commandPrefix, isSafeCommand, runCommand } from '../src/workspace/command.ts';
 import { Approvals, needsApproval, type ApprovalRequest } from '../src/agent/approvals.ts';
-import { buildSystemPrompt } from '../src/agent/prompt.ts';
+import { buildSystemPrompt, splitRefs } from '../src/agent/prompt.ts';
 import { Store } from '../src/store.ts';
 
 const WIN = process.platform === 'win32';
@@ -230,6 +230,29 @@ describe('整台电脑模式（没有绑定文件夹的对话）', () => {
     const p = buildSystemPrompt({ vaultConnected: true, webSearch: false, computer: { home: '/Users/a', shell: 'zsh', os: 'macOS' } });
     expect(p).toContain('## 用户的电脑');
     expect(p).toContain('~/Downloads');
+  });
+});
+
+describe('输入框「+」引用文件', () => {
+  it('消息末尾的引用能拆出来，没有引用的消息原样返回', () => {
+    expect(splitRefs('帮我看看这两个\n\n引用的文件：\n- /a/报告.pdf\n- C:\\Users\\x\\表.xlsx')).toEqual({ text: '帮我看看这两个', refs: ['/a/报告.pdf', 'C:\\Users\\x\\表.xlsx'] });
+    expect(splitRefs('引用的文件：\n- /a/b.md')).toEqual({ text: '', refs: ['/a/b.md'] });
+    expect(splitRefs('引用的文件：随便说说')).toEqual({ text: '引用的文件：随便说说', refs: [] });
+  });
+
+  it('绑定了文件夹的对话：点名引用的文件在文件夹外也能读，没引用的照样不行', async () => {
+    const root = project();
+    const outside = tmp();
+    writeFileSync(join(outside, '需求.md'), '# 需求\n登录要支持验证码\n');
+    writeFileSync(join(outside, '别的.md'), 'secret\n');
+    const referenced = new Set([join(outside, '需求.md')]);
+    const tools = workspaceTools({
+      sessionId: 's', workspace: new Workspace(root), changes: new Changes(new Store(':memory:').db), confirm: async () => true,
+      readOutside: (p) => (referenced.has(p) ? new Workspace(outside, { computer: true }).resolve(p) : null),
+    });
+    const read = (path: string) => (tools.find((t) => t.name === 'read_file') as AgentTool<any>).execute('t', { path });
+    expect(((await read(join(outside, '需求.md'))).content[0] as { text: string }).text).toContain('验证码');
+    await expect(read(join(outside, '别的.md'))).rejects.toThrow(/以外/);
   });
 });
 

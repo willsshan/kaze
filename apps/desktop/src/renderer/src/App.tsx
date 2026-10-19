@@ -13,6 +13,7 @@ import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
+import { CopyButton, RefChips, RenameInput, splitRefs, withRefs } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 
 type View = 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings';
@@ -25,6 +26,8 @@ export function App() {
   const [view, setView] = useState<View>('chat');
   const [sessions, setSessions] = useState<Session[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
+  /** 正在改名的对话 */
+  const [renaming, setRenaming] = useState<string | null>(null);
   const [hasKey, setHasKey] = useState(true);
   const [notes, setNotes] = useState<NotesInfo | null>(null);
   const [, setCurrencyTick] = useState(0);
@@ -147,10 +150,28 @@ export function App() {
     await refreshSessions();
   };
 
+  const renameSession = async (id: string, title: string | null) => {
+    setRenaming(null);
+    if (!title) return;
+    try {
+      await api.renameSession(id, title);
+    } catch (e) {
+      alert((e as Error).message);
+    }
+    await refreshSessions();
+  };
+
   const sessionButton = (s: Session, nested = false) => (
-    <div key={s.id} className={`session ${nested ? 'nested' : ''} ${s.id === current && view === 'chat' ? 'active' : ''}`}>
-      <button className="session-title" onClick={() => { setCurrent(s.id); setView('chat'); }}>{s.title}</button>
-      <button className="session-del" title="删除对话" aria-label={`删除对话「${s.title}」`} onClick={() => void deleteSession(s)}>
+    <div key={s.id} className={`session ${nested ? 'nested' : ''} ${s.id === current && view === 'chat' ? 'active' : ''} ${renaming === s.id ? 'renaming' : ''}`}>
+      {renaming === s.id ? (
+        <RenameInput value={s.title} className="session-rename" onDone={(t) => void renameSession(s.id, t)} />
+      ) : (
+        <button className="session-title" title="双击改名" onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>{s.title}</button>
+      )}
+      <button className="session-act" title="改名" aria-label={`给对话「${s.title}」改名`} onClick={() => setRenaming(s.id)}>
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M10.5 2.75 13.25 5.5 5.5 13.25H2.75V10.5Z" /></svg>
+      </button>
+      <button className="session-act session-del" title="删除对话" aria-label={`删除对话「${s.title}」`} onClick={() => void deleteSession(s)}>
         <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden><path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
       </button>
     </div>
@@ -251,6 +272,7 @@ export function App() {
                 sessionId={current}
                 autoSend={autoSend?.id === current ? autoSend.text : undefined}
                 onAutoSent={() => setAutoSend(null)}
+                title={sessions.find((s) => s.id === current)?.title}
                 onTurnDone={() => { void refreshSessions(); void refreshNotes(); }}
                 focus={focus?.sessionId === current ? focus : null}
                 onFocusDone={() => setFocus(null)}
@@ -327,13 +349,17 @@ function Welcome({ onPick, folder }: { onPick?: (text: string) => void; folder?:
 
 type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean };
 
-function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone }: {
-  sessionId: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
+function Chat({ sessionId, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone }: {
+  /** 侧边栏里的名字（改名、自动起名后会变） */
+  sessionId: string; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
   focus?: SearchTarget | null; onFocusDone?: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [input, setInput] = useState('');
+  /** 输入框「+」引用的文件 */
+  const [refs, setRefs] = useState<string[]>([]);
+  const [editingTitle, setEditingTitle] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [approval, setApproval] = useState<ApprovalEvent | null>(null);
@@ -449,9 +475,13 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
   }, [autoSend, loaded]);
 
   const send = async (preset?: string) => {
-    const text = (preset ?? input).trim();
+    const typed = (preset ?? input).trim();
+    const text = preset ? typed : withRefs(typed, refs);
     if (!text || busy) return;
-    if (!preset) setInput('');
+    if (!preset) {
+      setInput('');
+      setRefs([]);
+    }
     setError(null);
     setBusy(true);
     setTurns((t) => [...t, { role: 'user', text }, { role: 'assistant', text: '', thinking: '', streaming: true, tools: [] }]);
@@ -507,7 +537,18 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
   return (
     <div className="chat">
       <header className="chat-header drag">
-        <div className="chat-title">{detail?.title ?? ''}</div>
+        {editingTitle ? (
+          <RenameInput
+            value={title ?? detail?.title ?? ''}
+            className="chat-title-input"
+            onDone={(t) => {
+              setEditingTitle(false);
+              if (t) void api.renameSession(sessionId, t).then(onTurnDone).catch((e: Error) => setError(e.message));
+            }}
+          />
+        ) : (
+          <button className="chat-title" title="点一下改名" onClick={() => setEditingTitle(true)}>{title ?? detail?.title ?? ''}</button>
+        )}
         <div className="chips">
           {detail?.workspace && (
             <button
@@ -552,7 +593,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
           t.role === 'notice' ? (
             <div key={i} className="notice-line"><span>{t.text}</span></div>
           ) : t.role === 'user' ? (
-            <div key={i} ref={(el) => { rowRefs.current[i] = el; }} className={`user-row ${flash?.row === i ? `flash f${flash.n % 2}` : ''}`}><div className="bubble find-scope">{t.text}</div></div>
+            <UserTurn key={i} text={t.text} rowRef={(el) => { rowRefs.current[i] = el; }} className={flash?.row === i ? `flash f${flash.n % 2}` : ''} />
           ) : (
             <div key={i} ref={(el) => { rowRefs.current[i] = el; }} className={`agent-row ${flash?.row === i ? `flash f${flash.n % 2}` : ''}`}>
             <KazeMark size={26} className={t.streaming ? 'live' : ''} />
@@ -568,8 +609,10 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
                   </Markdown>
                 ) : t.streaming ? <span className="typing"><i /><i /><i /></span> : ''}
               </div>
+              {!t.streaming && !!t.text && !t.usage && <div className="msg-actions"><CopyButton text={t.text} /></div>}
               {t.usage && !t.streaming && (
-                <div className="meta">
+                <div className="meta msg-actions">
+                  {!!t.text && <CopyButton text={t.text} />}
                   {formatTokens(t.usage.input + t.usage.cacheRead + t.usage.output)} token
                   {' · '}缓存命中 {Math.round((t.usage.cacheRead / Math.max(1, t.usage.input + t.usage.cacheRead)) * 100)}%
                   {' · '}{formatCost(t.usage.costUsd)}
@@ -584,6 +627,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
       </div>
       <div className="composer-wrap">
         <div className="composer">
+          <RefChips refs={refs} onRemove={(p) => setRefs((r) => r.filter((x) => x !== p))} />
           <textarea
             ref={inputRef}
             value={input}
@@ -598,6 +642,17 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
             }}
           />
           <div className="composer-bar">
+            <button
+              className="composer-plus"
+              title="引用文件：选几个文件让 Kaze 看"
+              aria-label="引用文件"
+              onClick={() => void window.kaze.pickFiles(detail?.workspace ?? undefined).then((paths) => {
+                if (paths.length) setRefs((r) => [...r, ...paths.filter((p) => !r.includes(p))]);
+                inputRef.current?.focus();
+              })}
+            >
+              <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+            </button>
             {detail && (
               <ModelPicker models={models} model={detail.model} thinking={detail.thinking} disabled={busy} onChange={(m, t) => void changeModel(m, t)} />
             )}
@@ -606,7 +661,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
             {busy ? (
               <button className="send stop" title="停止" onClick={() => abortRef.current()}><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden><rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" /></svg></button>
             ) : (
-              <button className="send" title="发送（Enter）" disabled={!input.trim()} onClick={() => void send()}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden><path d="M8 13V3.5M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
+              <button className="send" title="发送（Enter）" disabled={!input.trim() && !refs.length} onClick={() => void send()}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden><path d="M8 13V3.5M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
             )}
           </div>
         </div>
@@ -617,6 +672,22 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
       {showChanges && <ChangesDialog changes={changes} onClose={() => setShowChanges(false)} onView={setViewing} onRevert={(id) => void revertChange(id)} />}
       {viewing !== null && <DiffDialog changeId={viewing} change={changeMap.get(viewing)} onClose={() => setViewing(null)} onRevert={() => { void revertChange(viewing); setViewing(null); }} />}
       {noting && <NoteDialog sessionId={sessionId} onClose={() => setNoting(false)} onSaved={onTurnDone} />}
+    </div>
+  );
+}
+
+/** 用户说的一句话：引用的文件显示成标签，下面一个复制按钮（鼠标移上来才出现） */
+function UserTurn({ text, rowRef, className }: { text: string; rowRef: (el: HTMLDivElement | null) => void; className: string }) {
+  const { text: body, refs } = splitRefs(text);
+  return (
+    <div ref={rowRef} className={`user-row ${className}`}>
+      <div className="user-col">
+        <div className="bubble find-scope">
+          {body}
+          {refs.length > 0 && <RefChips refs={refs} />}
+        </div>
+        <div className="msg-actions user-actions"><CopyButton text={body || refs.join('\n')} /></div>
+      </div>
     </div>
   );
 }
