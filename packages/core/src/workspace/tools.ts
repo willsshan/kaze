@@ -1,0 +1,234 @@
+// 对话绑定了工作文件夹时多出来的工具：浏览、找文件、搜内容、读、改、执行命令。
+// 改文件和执行命令先过审批（由审批方式决定问不问），改过的文件记进 workspace_changes，可以撤销。
+import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
+import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
+import { unifiedDiff } from '../vault/journal.ts';
+import type { ApprovalRequest } from '../agent/approvals.ts';
+import { WorkspaceError, type Workspace } from './workspace.ts';
+import { countDiff, type Changes } from './changes.ts';
+import { commandPrefix, runCommand, shellFor } from './command.ts';
+
+/** 界面上显示的一步：执行的命令（带输出），或者改过的文件（能查看、撤销） */
+export type Activity =
+  | { kind: 'command'; id: string; command: string; output: string; exitCode: number | null; status: 'running' | 'done' | 'failed' | 'timeout' | 'stopped' | 'denied' }
+  | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean };
+
+export type WorkspaceToolContext = {
+  sessionId: string;
+  workspace: Workspace;
+  changes: Changes;
+  confirm: (req: ApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
+};
+
+const READ_LINES = 2_000;
+const READ_CHARS = 60_000;
+const LONG_LINE = 2_000;
+const DEFAULT_TIMEOUT = 120;
+const MAX_TIMEOUT = 600;
+/** 界面上的命令输出只留最后这么多 */
+const UI_OUTPUT = 20_000;
+
+const text = (t: string, details: unknown = null): AgentToolResult<unknown> => ({ content: [{ type: 'text', text: t }], details });
+
+function tool<P extends TSchema>(def: {
+  name: string; label: string; description: string; parameters: P;
+  execute: (params: Static<P>, signal: AbortSignal | undefined, id: string, onUpdate?: AgentToolUpdateCallback<unknown>) => Promise<AgentToolResult<unknown>>;
+}): AgentTool<P> {
+  return { ...def, executionMode: 'sequential', execute: (id, params, signal, onUpdate) => def.execute(params, signal, id, onUpdate) };
+}
+
+/** 换行跟原文件一致：原来是 CRLF 就写回 CRLF */
+const withEol = (text: string, crlf: boolean) => (crlf ? text.replace(/\r?\n/g, '\r\n') : text);
+
+export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
+  const ws = ctx.workspace;
+
+  /** 改文件的公共部分：审批 → 写入 → 记改动 */
+  const save = async (
+    id: string, rel: string, abs: string, before: string | null, after: string, summary: string, signal?: AbortSignal,
+  ): Promise<AgentToolResult<unknown>> => {
+    if (before === after) return text(`${rel} 的内容没有变化，没有写入。`);
+    const diff = unifiedDiff(rel, before, after);
+    const ok = await ctx.confirm({ kind: 'file_write', path: rel, summary, diff, isNew: before === null }, signal);
+    if (!ok) return text(`用户没有同意修改 ${rel}，这次没有改。停下来告诉用户你本来打算怎么改，不要换别的办法绕过去。`, { approved: false });
+    ws.writeRaw(abs, after);
+    const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: rel, before, after });
+    const { added, removed } = countDiff(diff);
+    const activity: Activity = { kind: 'file', id, path: rel, changeId, added, removed, isNew: before === null };
+    return text(`已${before === null ? '新建' : '修改'} ${rel}（+${added} −${removed}）。用户可以在界面上撤销这次改动。`, { activity });
+  };
+
+  return [
+    tool({
+      name: 'list_files',
+      label: '浏览文件夹',
+      description: '列出工作文件夹（或其中某个子目录）里的文件和子目录，子目录以 / 结尾。会跳过 node_modules、.git 和 .gitignore 里忽略的内容。',
+      parameters: Type.Object({
+        dir: Type.Optional(Type.String({ description: '相对工作文件夹的子目录，不填是根目录' })),
+        depth: Type.Optional(Type.Number({ description: '往下看几层，默认 2，最多 6' })),
+      }),
+      execute: async ({ dir, depth }) => text(ws.list(dir ?? '', depth ?? 2)),
+    }),
+    tool({
+      name: 'find_files',
+      label: '找文件',
+      description: '按通配符找文件，返回相对路径。不带 / 的模式只比文件名、匹配所有层级（比如 *.ts、*config*）；带 / 的比相对路径（比如 src/**/*.test.ts）。',
+      parameters: Type.Object({
+        pattern: Type.String({ description: '通配符，支持 * ? ** {a,b}' }),
+        dir: Type.Optional(Type.String({ description: '只在这个子目录里找' })),
+      }),
+      execute: async ({ pattern, dir }) => {
+        const { files, more } = ws.find(pattern, dir ?? '');
+        if (!files.length) return text(`没有找到匹配 ${pattern} 的文件。`);
+        return text(files.join('\n') + (more ? `\n…还有 ${more} 个，换个更具体的模式` : ''));
+      },
+    }),
+    tool({
+      name: 'grep',
+      label: '搜索内容',
+      description: '在工作文件夹的文本文件里搜索（正则表达式），返回「路径:行号: 这一行」。可以限定子目录或文件，或者用通配符筛文件。',
+      parameters: Type.Object({
+        pattern: Type.String({ description: '正则表达式，比如 function\\s+login 或 TODO' }),
+        path: Type.Optional(Type.String({ description: '只搜这个子目录或文件' })),
+        glob: Type.Optional(Type.String({ description: '只搜匹配的文件，比如 *.py' })),
+        ignore_case: Type.Optional(Type.Boolean({ description: '不区分大小写' })),
+      }),
+      execute: async ({ pattern, path, glob, ignore_case }) => {
+        const { hits, files, more } = ws.grep(pattern, { path, glob, ignoreCase: ignore_case });
+        if (!hits.length) return text(`没有搜到 ${pattern}。`);
+        return text(`${files} 个文件里搜到 ${hits.length}${more ? '+' : ''} 处：\n${hits.join('\n')}${more ? '\n…结果太多，只列了前面的，可以缩小范围' : ''}`);
+      },
+    }),
+    tool({
+      name: 'read_file',
+      label: '读文件',
+      description: `读工作文件夹里的文本文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读，一次最多 ${READ_LINES} 行。`,
+      parameters: Type.Object({
+        path: Type.String({ description: '相对工作文件夹的路径' }),
+        offset: Type.Optional(Type.Number({ description: '从第几行开始（从 1 数），默认 1' })),
+        limit: Type.Optional(Type.Number({ description: `读多少行，默认 ${READ_LINES}` })),
+      }),
+      execute: async ({ path, offset, limit }) => {
+        const f = ws.read(path);
+        if (!f) throw new WorkspaceError(`没有这个文件：${path}`);
+        const lines = f.text.split('\n');
+        const start = Math.max(1, Math.floor(offset ?? 1));
+        const count = Math.min(Math.max(1, Math.floor(limit ?? READ_LINES)), READ_LINES);
+        if (start > lines.length) return text(`${f.rel} 只有 ${lines.length} 行。`);
+        const out: string[] = [];
+        let chars = 0;
+        let end = start - 1;
+        for (let i = start - 1; i < Math.min(lines.length, start - 1 + count); i++) {
+          const line = lines[i].length > LONG_LINE ? `${lines[i].slice(0, LONG_LINE)}…（这一行太长，后面省略）` : lines[i];
+          if (chars + line.length > READ_CHARS && out.length) break;
+          out.push(`${String(i + 1).padStart(5)}\t${line}`);
+          chars += line.length;
+          end = i + 1;
+        }
+        const rest = end < lines.length ? `\n…（共 ${lines.length} 行，读到第 ${end} 行；接着读用 offset: ${end + 1}）` : '';
+        return text((out.join('\n') || '（空文件）') + rest);
+      },
+    }),
+    tool({
+      name: 'edit_file',
+      label: '改文件',
+      description:
+        '修改工作文件夹里的文件：把 old_text 换成 new_text。old_text 要从文件里原样复制（不带行号），而且在文件里只出现一次——不唯一就多带几行上下文；' +
+        '要全部替换就设 replace_all。改之前先用 read_file 读过。',
+      parameters: Type.Object({
+        path: Type.String({ description: '相对工作文件夹的路径' }),
+        old_text: Type.String({ description: '要被替换的原文' }),
+        new_text: Type.String({ description: '替换成的新内容' }),
+        replace_all: Type.Optional(Type.Boolean({ description: '替换所有出现的地方' })),
+      }),
+      execute: async ({ path, old_text, new_text, replace_all }, signal, id) => {
+        const f = ws.read(path);
+        if (!f) throw new WorkspaceError(`没有这个文件：${path}。新建文件用 write_file`);
+        const oldText = old_text.replace(/\r\n?/g, '\n');
+        if (!oldText) throw new WorkspaceError('old_text 不能为空');
+        if (oldText === new_text.replace(/\r\n?/g, '\n')) throw new WorkspaceError('old_text 和 new_text 一样，不用改');
+        const n = f.text.split(oldText).length - 1;
+        if (n === 0) throw new WorkspaceError(`${f.rel} 里没找到 old_text。先用 read_file 看看现在的内容，原样复制（不要带行号）`);
+        if (n > 1 && !replace_all) throw new WorkspaceError(`old_text 在 ${f.rel} 里出现了 ${n} 次，多带几行上下文让它唯一，或者设 replace_all`);
+        const next = replace_all ? f.text.split(oldText).join(new_text.replace(/\r\n?/g, '\n')) : f.text.replace(oldText, () => new_text.replace(/\r\n?/g, '\n'));
+        return save(id, f.rel, f.abs, f.raw, withEol(next, f.crlf), `修改 ${f.rel}`, signal);
+      },
+    }),
+    tool({
+      name: 'write_file',
+      label: '写文件',
+      description: '新建文件，或者用新内容整篇覆盖已有文件（需要的上层目录会自动建好）。只改一部分时用 edit_file。',
+      parameters: Type.Object({
+        path: Type.String({ description: '相对工作文件夹的路径' }),
+        content: Type.String({ description: '文件的完整内容' }),
+      }),
+      execute: async ({ path, content }, signal, id) => {
+        const { abs, rel } = ws.resolve(path);
+        const f = ws.read(path);
+        const after = withEol(content.replace(/\r\n?/g, '\n'), f?.crlf ?? false);
+        return save(id, rel, abs, f?.raw ?? null, after, `${f ? '重写' : '新建'} ${rel}`, signal);
+      },
+    }),
+    tool({
+      name: 'run_command',
+      label: '执行命令',
+      description:
+        `在工作文件夹里执行一条命令（${shellFor('').name}），返回输出和退出码。没有输入（不能交互），默认 ${DEFAULT_TIMEOUT} 秒超时，最长 ${MAX_TIMEOUT} 秒。` +
+        '适合跑测试、构建、git 查看、执行脚本；不要启动一直运行的服务（开发服务器、watch 模式）。',
+      parameters: Type.Object({
+        command: Type.String({ description: '要执行的命令' }),
+        reason: Type.String({ description: '一句话说明为什么要执行，用户确认时会看到' }),
+        cwd: Type.Optional(Type.String({ description: '在哪个子目录执行，不填是工作文件夹根目录' })),
+        timeout_seconds: Type.Optional(Type.Number({ description: `超时秒数，默认 ${DEFAULT_TIMEOUT}` })),
+      }),
+      execute: async ({ command, reason, cwd, timeout_seconds }, signal, id, onUpdate) => {
+        const dir = ws.resolve(cwd ?? '', true);
+        const where = dir.rel || '.';
+        const ok = await ctx.confirm({ kind: 'command', command, cwd: where, reason: reason ?? '', prefix: commandPrefix(command) }, signal);
+        if (!ok) {
+          const activity: Activity = { kind: 'command', id, command, output: '', exitCode: null, status: 'denied' };
+          return text('用户没有同意执行这条命令。停下来告诉用户你本来打算做什么，不要换别的命令绕过去。', { activity });
+        }
+        // 输出攒一小会儿再推给界面，免得每个字都发一条事件
+        let pending = '';
+        let shown = '';
+        let timer: NodeJS.Timeout | null = null;
+        const flush = () => {
+          timer = null;
+          if (!pending) return;
+          shown = (shown + pending).slice(-UI_OUTPUT);
+          onUpdate?.({ content: [], details: { output: pending } });
+          pending = '';
+        };
+        const timeoutMs = Math.min(Math.max(timeout_seconds ?? DEFAULT_TIMEOUT, 1), MAX_TIMEOUT) * 1000;
+        const r = await runCommand({
+          command, cwd: dir.abs, timeoutMs, signal,
+          onOutput: (t) => { pending += t; timer ??= setTimeout(flush, 120); },
+        });
+        if (timer) clearTimeout(timer);
+        flush();
+        const activity: Activity = { kind: 'command', id, command, output: shown, exitCode: r.exitCode, status: r.status };
+        const head =
+          r.status === 'timeout' ? `命令超过 ${timeoutMs / 1000} 秒没结束，已经停掉了。` :
+          r.status === 'stopped' ? '用户停止了这条命令。' :
+          `退出码 ${r.exitCode ?? '未知'}，用时 ${(r.durationMs / 1000).toFixed(1)} 秒。`;
+        return text(`${head}\n${r.output.trim() ? r.output : '（没有输出）'}`, { activity });
+      },
+    }),
+  ];
+}
+
+/** 给界面显示的一句话 */
+export function describeWorkspaceTool(name: string, args: Record<string, unknown>): string | undefined {
+  const a = (k: string) => String(args?.[k] ?? '');
+  switch (name) {
+    case 'list_files': return `浏览 ${a('dir') || '文件夹'}`;
+    case 'find_files': return `找文件 ${a('pattern')}`;
+    case 'grep': return `搜索「${a('pattern')}」`;
+    case 'read_file': return `读了 ${a('path')}`;
+    case 'edit_file': return `修改 ${a('path')}`;
+    case 'write_file': return `写入 ${a('path')}`;
+    case 'run_command': return `执行 ${a('command').split('\n')[0].slice(0, 80)}`;
+    default: return undefined;
+  }
+}

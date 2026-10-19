@@ -10,6 +10,7 @@ import { ModelGateway } from './llm/gateway.ts';
 import { Runtime } from './agent/runtime.ts';
 import { createApp } from './server.ts';
 import { Approvals } from './agent/approvals.ts';
+import { Changes } from './workspace/changes.ts';
 import { Journal } from './vault/journal.ts';
 import { Notes } from './vault/notes.ts';
 import { MemoryService } from './memory/memory.ts';
@@ -60,12 +61,13 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
       throw e;
     }
   });
-  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, skills, mcp, schedules: scheduler, onTurnEnd: (id) => background.touch(id) });
+  const changes = new Changes(store.db);
+  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, skills, mcp, schedules: scheduler, changes, onTurnEnd: (id) => background.touch(id) });
   mcp.start();
   scheduler.start();
   for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => void mcp.close().finally(() => process.exit(0)));
   const token = process.env.KAZE_CORE_TOKEN ?? randomBytes(24).toString('hex');
-  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler });
+  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes });
   return new Promise((resolve) => {
     serve({ fetch: app.fetch, hostname: '127.0.0.1', port: Number(process.env.KAZE_CORE_PORT ?? 0) }, (addr) => {
       const info = { port: addr.port, token, dataDir: dir, pid: process.pid };

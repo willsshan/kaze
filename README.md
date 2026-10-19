@@ -31,6 +31,8 @@
 | **记忆** | 「关于我」「记忆」「每日近况」三层常驻记忆；聊完后台复盘，自动记下值得记的事 |
 | **笔记库** | 全文检索你的笔记（中文分词）；读、写、改笔记，改动前先确认，全部进「改动记录」可撤销 |
 | **全局搜索** | <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> 跨所有对话搜提问和回答，直接跳到那一条，上下翻看每一处命中 |
+| **在文件夹里干活** | 选一个文件夹（比如代码项目），Kaze 能在里面看文件、改文件、执行命令；改过的文件逐个可撤销，项目里的 `AGENTS.md` 自动遵守 |
+| **审批方式** | 每次问我 / 自动 / 完全放行三档，每个对话单独选：哪些操作先问你、哪些直接做 |
 | **整理成笔记** | 一键把一次对话（比如排查线上 bug 的全过程）写成结构化的笔记存进笔记库，自动隐去密钥、链接相关笔记 |
 | **技能** | 兼容 `SKILL.md` 格式；你纠正过的做法 Kaze 会写进技能，下次照着做 |
 | **工具（MCP）** | 接入任意 MCP 服务，粘贴 README 里的配置就能用，调用前可以要求确认 |
@@ -45,10 +47,9 @@
 
 ## 安装
 
-正式版还没有发布。现在可以：
+到 [Releases](https://github.com/willsshan/kaze/releases) 下载最新版本：macOS（Apple 芯片）用 `.dmg`，Windows 用 `Kaze-Setup-….exe`。也可以按下面的步骤从源码运行。
 
-- 在 [Actions](https://github.com/willsshan/kaze/actions/workflows/ci.yml) 里打开最近一次成功的构建，下载 `kaze-macos-latest`（Apple 芯片的 `.dmg`）或 `kaze-windows-latest`（`.exe` 安装程序）；
-- 或者按下面的步骤从源码运行。
+想试还没发布的最新改动：在 [Actions](https://github.com/willsshan/kaze/actions/workflows/ci.yml) 里打开最近一次成功的构建，页面底部的 `kaze-macos-latest` / `kaze-windows-latest` 就是安装包。
 
 安装包还没有签名：macOS 第一次打开时在「系统设置 → 隐私与安全性」里点「仍要打开」；Windows 出现「Windows 已保护你的电脑」时点「更多信息 → 仍要运行」。
 
@@ -75,9 +76,12 @@ npm run typecheck                     # 核心的类型检查
 npm run typecheck -w @kaze/desktop    # 桌面端的类型检查
 npm run dist -w @kaze/desktop         # 打 macOS 安装包（.dmg）
 npm run dist:win -w @kaze/desktop     # 打 Windows 安装包（.exe），在 Mac 上也能打
+npm run smoke -w @kaze/desktop        # 真机测试：把打好的包装上、打开一次，确认 Core 和界面都能起来
 ```
 
-每次推送，CI 会在 macOS 和 Windows 上各跑一遍类型检查、测试和打包。
+每次推送，CI 会在 macOS 和 Windows 上各跑一遍类型检查、测试和打包，再把安装包真的装上打开一次（Windows 上还会装到带中文的目录里试一遍）。
+
+发版：改 `apps/desktop/package.json` 里的 `version`，提交后打一个同名标签推上去（比如 `git tag v0.1.0 && git push origin v0.1.0`），CI 测过之后会自动发布到 Releases。
 
 ### 项目结构
 
@@ -109,7 +113,8 @@ Core 跑在 Electron 的 utilityProcess 里，只监听 `127.0.0.1` 并要求令
 - [x] 全局搜索、整理成笔记
 - [x] macOS 和 Windows 11
 - [ ] 全局搜索里同时搜笔记
-- [ ] 让 Kaze 执行命令（每次先确认）
+- [x] 在文件夹里干活（读写文件、执行命令）和审批方式
+- [ ] 执行命令时的系统级沙箱
 - [ ] 安装包签名和自动更新
 - [ ] 在 IM 里和 Kaze 对话
 
@@ -125,6 +130,6 @@ Core 跑在 Electron 的 utilityProcess 里，只监听 `127.0.0.1` 并要求令
 
 **Kaze** (風, "wind") is a desktop personal agent whose memory is plain Markdown in a folder you own, a new one or your existing Obsidian vault. Every write is journaled and can be undone, edits to your own notes need your approval, and everything except the snippets sent to your chosen model stays on your machine.
 
-It includes chat with adjustable reasoning, layered long-term memory with background review, full-text search over your notes and past chats (⌘K / Ctrl+K), one-click "turn this chat into a note", `SKILL.md` skills, MCP tools, reminders and scheduled tasks, a global quick-summon window, and support for DeepSeek, Kimi, Qwen, GLM, Claude, OpenAI, Gemini and any OpenAI/Anthropic-compatible endpoint.
+It includes chat with adjustable reasoning, a Codex-style "work in a folder" mode (read/edit files, run commands, per-file undo) with three approval modes, layered long-term memory with background review, full-text search over your notes and past chats (⌘K / Ctrl+K), one-click "turn this chat into a note", `SKILL.md` skills, MCP tools, reminders and scheduled tasks, a global quick-summon window, and support for DeepSeek, Kimi, Qwen, GLM, Claude, OpenAI, Gemini and any OpenAI/Anthropic-compatible endpoint.
 
 Runs on macOS and Windows 11. To run from source: Node.js 22+, then `npm install && npm run dev`. The UI is currently in Chinese.

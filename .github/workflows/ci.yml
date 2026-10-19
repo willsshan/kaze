@@ -1,5 +1,5 @@
-# 每次推送都在 macOS 和 Windows 上各跑一遍：类型检查、全部测试、打安装包。
-# 安装包作为构建产物上传，在 Actions 页面里可以下载。
+# 每次推送都在 macOS 和 Windows 上各跑一遍：类型检查、全部测试、打安装包，再把安装包真的装上打开一次。
+# 安装包作为构建产物上传，在 Actions 页面里可以下载；推送 v 开头的标签时，再发布到 Releases。
 name: CI
 
 on:
@@ -42,3 +42,27 @@ jobs:
           name: kaze-${{ matrix.os }}
           path: ${{ matrix.artifact }}
           if-no-files-found: error
+      - name: 真机测试（装上、打开一次）
+        run: npm run smoke -w @kaze/desktop
+
+  release:
+    # 推送 v 开头的标签（比如 v0.1.0）时，等两个平台都打包、测过，把安装包发布到 Releases
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查版本号
+        run: |
+          v=$(node -p "require('./apps/desktop/package.json').version")
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then echo "标签 $GITHUB_REF_NAME 和 apps/desktop/package.json 里的版本 $v 对不上"; exit 1; fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 发布
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Kaze $GITHUB_REF_NAME" --notes-file .github/release-notes.md --prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, formatCost, formatTokens, resetConnection, type Config, type JournalDetail, type JournalEntry, type NotesInfo } from './api.ts';
 import { ProviderSetup } from './providers.tsx';
+import { APPROVAL } from './workspace.tsx';
 
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
 
@@ -100,6 +101,27 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved 
       </p>
       <section className="box prov-box">
         <ProviderSetup mode="settings" onReady={() => { void onKeySaved(); void onSettingsChanged(); }} />
+      </section>
+
+      <h2>审批方式</h2>
+      <p className="muted small">
+        新对话默认用哪一档：Kaze 改文件、执行命令、改你的笔记、用外部工具时，哪些要先问你。每个对话也能在输入框下面单独改。
+      </p>
+      <section className="box">
+        {config && (['ask', 'auto', 'full'] as const).map((m) => (
+          <label key={m} className="row radio-row">
+            <div>
+              {APPROVAL[m].label}{m === 'auto' && <span className="ap-tag" style={{ marginLeft: 6 }}>推荐</span>}
+              <div className="muted small">{APPROVAL[m].hint}</div>
+            </div>
+            <input
+              type="radio"
+              name="approval"
+              checked={config.approval === m}
+              onChange={() => void api.updateSettings({ approval: m }).then(setConfig)}
+            />
+          </label>
+        ))}
       </section>
 
       <h2>网页搜索</h2>

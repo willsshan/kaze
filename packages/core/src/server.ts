@@ -23,14 +23,18 @@ import { repeatText, whenText, type Repeat, type Scheduler, type Schedule } from
 import { parseSchedule } from './schedule/parse.ts';
 import { fetchModelIds, MAGPIE } from './llm/providers.ts';
 import type { CustomProvider } from './config.ts';
+import { APPROVAL_MODES, type ApprovalMode } from './agent/approvals.ts';
+import { Workspace, WorkspaceError } from './workspace/workspace.ts';
+import type { Changes } from './workspace/changes.ts';
 
 export type AppDeps = {
   token: string; store: Store; runtime: Runtime; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals;
   memory: MemoryService; background: Background; gateway: ModelGateway; skills: Skills; mcp: McpManager; scheduler: Scheduler;
+  changes: Changes;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes } = deps;
   const app = new Hono();
 
   app.use('*', async (c, next) => {
@@ -51,7 +55,16 @@ export function createApp(deps: AppDeps) {
       since: days > 0 ? Date.now() - days * 86_400_000 : undefined,
     }));
   });
-  app.post('/sessions', (c) => c.json(store.createSession()));
+  // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活）
+  app.post('/sessions', async (c) => {
+    const body = await c.req.json<{ workspace?: string }>().catch(() => ({}) as { workspace?: string });
+    if (!body.workspace) return c.json(store.createSession());
+    try {
+      return c.json(store.createSession('kaze', '新对话', new Workspace(body.workspace).root));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
   app.get('/sessions/:id', (c) => {
     const s = store.getSession(c.req.param('id'));
     if (!s) return c.json({ error: 'not found' }, 404);
@@ -60,8 +73,36 @@ export function createApp(deps: AppDeps) {
       ...s,
       model: `${model.provider}/${model.id}`,
       thinking: s.thinking ?? config.get().thinking,
+      approval: runtime.approvalMode(s.id),
+      workspaceMissing: !!s.workspace && !(() => { try { return new Workspace(s.workspace!); } catch { return null; } })(),
       usage: store.sessionUsage(s.id),
     });
+  });
+  // 这个对话的审批方式，立刻生效（包括正在等的下一次操作）
+  app.put('/sessions/:id/approval', async (c) => {
+    const id = c.req.param('id');
+    if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);
+    const { mode } = await c.req.json<{ mode: ApprovalMode }>();
+    if (!APPROVAL_MODES.includes(mode)) return c.json({ error: 'bad mode' }, 400);
+    store.setSessionApproval(id, mode);
+    return c.json({ ok: true });
+  });
+
+  // ---------- 工作文件夹里改过的文件 ----------
+  app.get('/sessions/:id/changes', (c) => c.json(changes.list(c.req.param('id'))));
+  app.get('/changes/:id', (c) => {
+    try {
+      return c.json(changes.diff(Number(c.req.param('id'))));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 404);
+    }
+  });
+  app.post('/changes/:id/revert', (c) => {
+    try {
+      return c.json(changes.revert(Number(c.req.param('id'))));
+    } catch (e) {
+      return c.json({ error: e instanceof WorkspaceError ? e.message : `撤销失败：${(e as Error).message}` }, 400);
+    }
   });
   app.patch('/sessions/:id', async (c) => {
     const id = c.req.param('id');
@@ -138,7 +179,11 @@ export function createApp(deps: AppDeps) {
   });
 
   app.get('/settings', (c) => c.json(config.get()));
-  app.put('/settings', async (c) => c.json(config.update(await c.req.json<Partial<Config>>())));
+  app.put('/settings', async (c) => {
+    const patch = await c.req.json<Partial<Config>>();
+    if (patch.approval !== undefined && !APPROVAL_MODES.includes(patch.approval)) return c.json({ error: 'bad approval mode' }, 400);
+    return c.json(config.update(patch));
+  });
 
   // ---------- 笔记文件夹 ----------
   app.get('/notes', (c) => c.json({ ...notes.status(), suggested: defaultVaultPath(), obsidian: detectObsidianVaults() }));

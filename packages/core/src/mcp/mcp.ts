@@ -1,7 +1,6 @@
 // MCP：连接用户配置的外部工具服务，把它们的工具交给 Kaze 用。
 // 支持本地命令（stdio，比如 npx/uvx 启动的服务）和远程地址（Streamable HTTP，旧的 SSE 兜底）。
 // 每个工具的说明和参数都会进提示词，所以界面上显示每个服务占多少 token，用不上的工具可以单独关掉。
-import { execFileSync } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -10,6 +9,7 @@ import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ConfigStore, McpServerConfig } from '../config.ts';
 import { estimateTokens } from '../memory/memory.ts';
 import type { ApprovalRequest } from '../agent/approvals.ts';
+import { shellPath } from '../shell-env.ts';
 
 export type McpTool = { name: string; description: string; inputSchema: Record<string, unknown>; tokens: number };
 export type McpStatus = McpServerConfig & {
@@ -33,7 +33,6 @@ const RESULT_LIMIT = 20_000;
 
 export class McpManager {
   private readonly conns = new Map<string, Conn>();
-  private shellPath: string | undefined;
 
   /** onChange：连接状态或工具清单变了（运行时据此重建 Agent） */
   constructor(private readonly config: ConfigStore, private readonly onChange: () => void = () => {}) {}
@@ -111,7 +110,7 @@ export class McpManager {
       const transport = new StdioClientTransport({
         command: cfg.command.trim(),
         args: cfg.args ?? [],
-        env: { ...getDefaultEnvironment(), PATH: this.path(), ...cfg.env },
+        env: { ...getDefaultEnvironment(), PATH: shellPath(), ...cfg.env },
         ...(cfg.cwd ? { cwd: cfg.cwd } : {}),
         stderr: 'pipe',
       });
@@ -128,24 +127,6 @@ export class McpManager {
       // 老的服务只支持 SSE
       await client.connect(new SSEClientTransport(url, { requestInit })).catch(() => { throw e; });
     }
-  }
-
-  /** 从桌面图标启动的应用拿不到终端里的 PATH，npx / uvx 会找不到，这里用登录 shell 取一次 */
-  private path(): string {
-    if (this.shellPath !== undefined) return this.shellPath;
-    let p = process.env.PATH ?? '';
-    if (process.platform !== 'win32') {
-      try {
-        const out = execFileSync(process.env.SHELL || '/bin/zsh', ['-ilc', 'printf "__KZ__%s__KZ__" "$PATH"'], { timeout: 5000, encoding: 'utf-8' });
-        const m = /__KZ__(.*)__KZ__/.exec(out);
-        if (m) p = m[1];
-      } catch {
-        // 取不到就用自带的 PATH
-      }
-      const extra = ['/opt/homebrew/bin', '/usr/local/bin', `${process.env.HOME}/.local/bin`, `${process.env.HOME}/.cargo/bin`];
-      p = [...new Set([...p.split(':'), ...extra])].filter(Boolean).join(':');
-    }
-    return (this.shellPath = p);
   }
 
   async disconnect(id: string) {
@@ -248,10 +229,9 @@ export class McpManager {
           executionMode: 'sequential',
           execute: async (_id, params, signal) => {
             const args = (params ?? {}) as Record<string, unknown>;
-            if (s.confirm) {
-              const ok = await confirm({ kind: 'mcp_tool', path: `mcp:${s.id}/${t.name}`, server: s.name, tool: t.name, description: t.description, args: JSON.stringify(args, null, 2) }, signal);
-              if (!ok) throw new Error('用户没有同意这次调用。不要再试，告诉用户你本来打算做什么。');
-            }
+            // 要不要问由审批方式决定：「自动」只问设了「调用前确认」的服务，「每次问我」都问，「完全放行」都不问
+            const ok = await confirm({ kind: 'mcp_tool', path: `mcp:${s.id}/${t.name}`, server: s.name, tool: t.name, description: t.description, args: JSON.stringify(args, null, 2), required: s.confirm }, signal);
+            if (!ok) throw new Error('用户没有同意这次调用。不要再试，告诉用户你本来打算做什么。');
             const live = this.conns.get(s.id);
             if (!live?.client) throw new Error(`「${s.name}」现在没有连上，请用户在「技能与工具」里重新连接。`);
             const res = await live.client.callTool({ name: t.name, arguments: args }, undefined, { signal, timeout: CALL_TIMEOUT });

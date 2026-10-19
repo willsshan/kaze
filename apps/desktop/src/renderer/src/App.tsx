@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api, formatCost, formatTokens, setCurrency, type ApprovalEvent, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
@@ -11,7 +11,8 @@ import { Reminders } from './reminders.tsx';
 import { greeting, KazeMark, NavIcon, SUGGESTIONS } from './brand.tsx';
 import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
-import { mod, modDown } from './platform.ts';
+import { isMac, mod, modDown } from './platform.ts';
+import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 
 type View = 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings';
 const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', reminders: '提醒', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
@@ -108,12 +109,33 @@ export function App() {
     setView('chat');
   };
 
-  const newChat = async () => {
-    const s = await api.createSession();
+  const newChat = async (workspace?: string) => {
+    const s = await api.createSession(workspace);
     await refreshSessions();
     setCurrent(s.id);
     setView('chat');
   };
+  // 在文件夹里干活：选一个文件夹，新对话绑定它
+  const newFolderChat = async () => {
+    const path = await window.kaze.pickFolder('选一个文件夹，Kaze 会在里面干活');
+    if (path) await newChat(path);
+  };
+  // 侧边栏：绑定了文件夹的对话按项目分组，其余的放在「最近对话」
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const projects = [...sessions.reduce((m, s) => {
+    if (s.workspace) m.set(s.workspace, [...(m.get(s.workspace) ?? []), s]);
+    return m;
+  }, new Map<string, Session[]>())];
+  const plain = sessions.filter((s) => !s.workspace);
+  const sessionButton = (s: Session, nested = false) => (
+    <button
+      key={s.id}
+      className={`session ${nested ? 'nested' : ''} ${s.id === current && view === 'chat' ? 'active' : ''}`}
+      onClick={() => { setCurrent(s.id); setView('chat'); }}
+    >
+      {s.title}
+    </button>
+  );
 
   if (onboarding === null) return <div className="app" />;
   if (onboarding) {
@@ -140,10 +162,15 @@ export function App() {
             <div className="muted small">懂你的私人助理</div>
           </div>
         </div>
-        <button className="new-chat" onClick={() => void newChat()}>
-          <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
-          新对话
-        </button>
+        <div className="new-row">
+          <button className="new-chat" onClick={() => void newChat()}>
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+            新对话
+          </button>
+          <button className="new-folder" title="在文件夹里干活：选一个文件夹，Kaze 可以在里面看文件、改文件、执行命令" onClick={() => void newFolderChat()}>
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /><path d="M8 7.4v3.6M6.2 9.2h3.6" strokeLinecap="round" /></svg>
+          </button>
+        </div>
         <button className="side-search" onClick={() => setSearching(true)}>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden><circle cx="7" cy="7" r="4.6" /><path d="m10.4 10.4 3.4 3.4" /></svg>
           <span>搜索对话</span>
@@ -157,17 +184,32 @@ export function App() {
             </button>
           ))}
         </nav>
-        <div className="section-label">最近对话</div>
+        <div className="section-label">{projects.length ? '项目' : '最近对话'}</div>
         <div className="sessions">
-          {sessions.map((s) => (
-            <button
-              key={s.id}
-              className={`session ${s.id === current && view === 'chat' ? 'active' : ''}`}
-              onClick={() => { setCurrent(s.id); setView('chat'); }}
-            >
-              {s.title}
-            </button>
-          ))}
+          {projects.map(([path, list]) => {
+            const shut = collapsed.has(path);
+            return (
+              <div key={path} className="project">
+                <div className="project-head">
+                  <button
+                    className="project-name"
+                    title={path}
+                    onClick={() => setCollapsed((c) => { const n = new Set(c); if (shut) n.delete(path); else n.add(path); return n; })}
+                  >
+                    <svg className={`project-caret ${shut ? '' : 'open'}`} width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
+                    <span>{folderName(path)}</span>
+                  </button>
+                  <button className="project-add" title="在这个文件夹里开一个新对话" onClick={() => void newChat(path)}>
+                    <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden><path d="M7 2.5v9M2.5 7h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+                  </button>
+                </div>
+                {!shut && list.map((s) => sessionButton(s, true))}
+              </div>
+            );
+          })}
+          {projects.length > 0 && plain.length > 0 && <div className="section-label inline">最近对话</div>}
+          {plain.map((s) => sessionButton(s))}
         </div>
         <div className="status">
           <span className={`dot ${coreError ? 'bad' : ''}`} />
@@ -194,7 +236,7 @@ export function App() {
                 onFocusDone={() => setFocus(null)}
               />
             ) : (
-              <Empty onNew={() => void newChat()} />
+              <Empty onNew={() => void newChat()} onFolder={() => void newFolderChat()} />
             )}
         </div>
         {view === 'memory' && <Memory onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />}
@@ -220,25 +262,39 @@ export function App() {
   );
 }
 
-function Empty({ onNew }: { onNew: () => void }) {
+function Empty({ onNew, onFolder }: { onNew: () => void; onFolder: () => void }) {
   return (
     <div className="empty">
       <Welcome />
-      <button className="btn-primary" onClick={onNew}>开始新对话</button>
+      <div className="empty-actions">
+        <button className="btn-primary" onClick={onNew}>开始新对话</button>
+        <button className="btn-outline" onClick={onFolder}>在文件夹里干活</button>
+      </div>
     </div>
   );
 }
 
-/** 新对话的欢迎页：头像、按时间打招呼、几个可以直接点的开场白 */
-function Welcome({ onPick }: { onPick?: (text: string) => void }) {
+const FOLDER_SUGGESTIONS = ['看看这个文件夹里都有什么，是做什么的', '跑一下测试，看看有没有失败的', '找找代码里的 TODO，列个清单'];
+
+/** 新对话的欢迎页：头像、按时间打招呼、几个可以直接点的开场白；绑定了文件夹就说明能在里面做什么 */
+function Welcome({ onPick, folder }: { onPick?: (text: string) => void; folder?: string | null }) {
   return (
     <div className="welcome">
       <div className="welcome-mark"><KazeMark size={76} /></div>
-      <h2 className="welcome-title">{greeting()}，今天想聊点什么？</h2>
-      <p className="welcome-sub">我记得你告诉过我的事，也能翻你的笔记。说「记住……」我就会记下来。</p>
+      {folder ? (
+        <>
+          <h2 className="welcome-title">在「{folderName(folder)}」里干活</h2>
+          <p className="welcome-sub">我可以看这个文件夹里的文件、改文件、执行命令。改过的文件都能撤销；哪些事要先问你，在输入框下面选。</p>
+        </>
+      ) : (
+        <>
+          <h2 className="welcome-title">{greeting()}，今天想聊点什么？</h2>
+          <p className="welcome-sub">我记得你告诉过我的事，也能翻你的笔记。说「记住……」我就会记下来。</p>
+        </>
+      )}
       {onPick && (
         <div className="suggestions">
-          {SUGGESTIONS.map((s, i) => (
+          {(folder ? FOLDER_SUGGESTIONS : SUGGESTIONS).map((s, i) => (
             <button key={s} className="suggestion" style={{ animationDelay: `${200 + i * 60}ms` }} onClick={() => onPick(s)}>{s}</button>
           ))}
         </div>
@@ -270,13 +326,20 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
   const [find, setFind] = useState<{ rows: number[]; at: number; words: string[]; query: string } | null>(null);
   const [flash, setFlash] = useState<{ row: number; n: number } | null>(null);
   const [noting, setNoting] = useState(false);
+  /** 这个对话在工作文件夹里改过的文件；正在查看哪一处改动；是否打开改动列表 */
+  const [changes, setChanges] = useState<ChangeSummary[]>([]);
+  const [viewing, setViewing] = useState<number | null>(null);
+  const [showChanges, setShowChanges] = useState(false);
+  const changeMap = new Map(changes.map((c) => [c.id, c]));
+  const loadChanges = useCallback(() => { void api.changes(sessionId).then(setChanges).catch(() => {}); }, [sessionId]);
 
   const load = useCallback(async () => {
     const [d, m] = await Promise.all([api.session(sessionId), api.messages(sessionId)]);
     setDetail(d);
     setTurns(m);
     setLoaded(true);
-  }, [sessionId]);
+    if (d.workspace) loadChanges();
+  }, [sessionId, loadChanges]);
 
   useEffect(() => {
     void load();
@@ -292,6 +355,24 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
       void load();
     }
   };
+  const changeApproval = async (mode: ApprovalMode) => {
+    setDetail((d) => (d ? { ...d, approval: mode } : d));
+    try {
+      await api.setApproval(sessionId, mode);
+    } catch (e) {
+      setError(String(e));
+      void load();
+    }
+  };
+  const revertChange = async (id: number) => {
+    try {
+      await api.revertChange(id);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+    loadChanges();
+  };
+
   // 换到别的对话时停掉这里还没完成的回复
   useEffect(() => () => abortRef.current(), []);
   useEffect(() => {
@@ -358,7 +439,15 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
       else if (e.type === 'thinking') patchLast((t) => ({ ...t, thinking: (t.thinking ?? '') + e.text }));
       // 工具调用前后是两段话，中间空一行，和重新打开时的显示一致
       else if (e.type === 'tool' && e.state === 'start')
-        patchLast((t) => ({ ...t, text: t.text && !t.text.endsWith('\n\n') ? `${t.text}\n\n` : t.text, tools: [...(t.tools ?? []), e.label] }));
+        patchLast((t) => ({ ...t, text: t.text && !t.text.endsWith('\n\n') ? `${t.text}\n\n` : t.text, tools: [...(t.tools ?? []), e.label], ...(e.activity ? { activity: upsert(t.activity, e.activity) } : {}) }));
+      // 命令跑完、文件改完：换成最终结果；改了文件就刷新改动列表
+      else if (e.type === 'tool' && e.state === 'end' && e.activity) {
+        const act = e.activity;
+        patchLast((t) => ({ ...t, activity: upsert(t.activity, act) }));
+        if (act.kind === 'file') loadChanges();
+      }
+      else if (e.type === 'output')
+        patchLast((t) => ({ ...t, activity: t.activity?.map((a) => (a.id === e.id && a.kind === 'command' ? { ...a, output: (a.output + e.text).slice(-20_000) } : a)) }));
       else if (e.type === 'approval') setApproval(e);
       else if (e.type === 'compact') patchLast((t) => ({ ...t, compacting: e.state === 'start' }));
       else if (e.type === 'usage')
@@ -398,6 +487,21 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
       <header className="chat-header drag">
         <div className="chat-title">{detail?.title ?? ''}</div>
         <div className="chips">
+          {detail?.workspace && (
+            <button
+              className={`chip-btn folder-chip ${detail.workspaceMissing ? 'missing' : ''}`}
+              title={detail.workspaceMissing ? `文件夹不见了：${detail.workspace}` : `${detail.workspace}\n点一下在${isMac ? '访达' : '资源管理器'}里打开`}
+              onClick={() => void window.kaze.openFolder(detail.workspace!)}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
+              {folderName(detail.workspace)}{detail.workspaceMissing && '（不见了）'}
+            </button>
+          )}
+          {changes.length > 0 && (
+            <button className="chip-btn" title="这个对话改过的文件，可以查看和撤销" onClick={() => setShowChanges(true)}>
+              改了 {new Set(changes.filter((c) => !c.reverted).map((c) => c.path)).size} 个文件
+            </button>
+          )}
           <button
             className="chip-btn"
             disabled={busy || !turns.some((t) => t.role === 'user')}
@@ -421,7 +525,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
         </div>
       )}
       <div className={`messages ${find ? 'finding' : ''}`} ref={listRef}>
-        {loaded && !turns.length && <Welcome onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />}
+        {loaded && !turns.length && <Welcome folder={detail?.workspace} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />}
         {turns.map((t, i) =>
           t.role === 'notice' ? (
             <div key={i} className="notice-line"><span>{t.text}</span></div>
@@ -434,6 +538,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
               {t.compacting && <div className="compacting">对话比较长了，正在把前面的内容整理成摘要…</div>}
               {!!t.thinking && <ThinkingBlock text={t.thinking} live={!!t.streaming && !t.text} />}
               {!!t.tools?.length && <ToolTrail tools={t.tools} />}
+              {!!t.activity?.length && <ActivityList items={t.activity} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} />}
               <div className="answer find-scope">
                 {t.text ? (
                   <Markdown remarkPlugins={[remarkGfm]} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a> }}>
@@ -460,7 +565,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
           <textarea
             ref={inputRef}
             value={input}
-            placeholder="和 Kaze 说点什么…"
+            placeholder={detail?.workspace ? `让 Kaze 在「${folderName(detail.workspace)}」里做点什么…` : '和 Kaze 说点什么…'}
             rows={2}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -474,6 +579,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
             {detail && (
               <ModelPicker models={models} model={detail.model} thinking={detail.thinking} disabled={busy} onChange={(m, t) => void changeModel(m, t)} />
             )}
+            {detail && <ApprovalPicker mode={detail.approval} onChange={(m) => void changeApproval(m)} />}
             <span className="spacer" />
             {busy ? (
               <button className="send stop" title="停止" onClick={() => abortRef.current()}><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden><rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" /></svg></button>
@@ -483,7 +589,11 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
           </div>
         </div>
       </div>
-      {approval && <ApprovalDialog req={approval} onAnswer={(a, r) => void answer(a, r)} />}
+      {approval && (approval.kind === 'file_write' || approval.kind === 'command'
+        ? <WorkspaceApproval req={approval} folder={folderName(detail?.workspace ?? '')} onAnswer={(a, r) => void answer(a, r)} />
+        : <ApprovalDialog req={approval} onAnswer={(a, r) => void answer(a, r)} />)}
+      {showChanges && <ChangesDialog changes={changes} onClose={() => setShowChanges(false)} onView={setViewing} onRevert={(id) => void revertChange(id)} />}
+      {viewing !== null && <DiffDialog changeId={viewing} change={changeMap.get(viewing)} onClose={() => setViewing(null)} onRevert={() => { void revertChange(viewing); setViewing(null); }} />}
       {noting && <NoteDialog sessionId={sessionId} onClose={() => setNoting(false)} onSaved={onTurnDone} />}
     </div>
   );
@@ -518,7 +628,13 @@ function ToolTrail({ tools }: { tools: string[] }) {
   );
 }
 
-function ApprovalDialog({ req, onAnswer }: { req: ApprovalEvent; onAnswer: (approve: boolean, remember: boolean) => void }) {
+/** 按 id 更新一步；没有就加在后面 */
+function upsert(list: Activity[] | undefined, a: Activity): Activity[] {
+  const items = list ?? [];
+  return items.some((x) => x.id === a.id) ? items.map((x) => (x.id === a.id ? a : x)) : [...items, a];
+}
+
+function ApprovalDialog({ req, onAnswer }: { req: Extract<ApprovalEvent, { kind: 'edit_note' | 'mcp_tool' }>; onAnswer: (approve: boolean, remember: boolean) => void }) {
   const [remember, setRemember] = useState(false);
   if (req.kind === 'mcp_tool') {
     return (

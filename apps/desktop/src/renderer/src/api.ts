@@ -1,6 +1,6 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
-export type { NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
+import type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
+export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill };
 export type NoteInfo = { vault: boolean; existing: string | null; folder: string; folders: string[]; kinds: Record<NoteKind, string> };
@@ -24,7 +24,7 @@ export type MemoryOverview =
       resident: { persona: number; about: number; memory: number; recent: number; budget: number };
       recentChanges: JournalEntry[];
     };
-export type SessionDetail = Session & { model: string; thinking: Thinking; usage: { tokens: number | null; costUsd: number | null } };
+export type SessionDetail = Session & { model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null } };
 export type Thinking = 'off' | 'low' | 'medium' | 'high';
 export type ModelInfo = {
   ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; contextWindow: number; available: boolean;
@@ -69,7 +69,11 @@ const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path
 
 export const api = {
   sessions: () => json<Session[]>('/sessions'),
-  createSession: () => json<Session>('/sessions', { method: 'POST' }),
+  createSession: (workspace?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify(workspace ? { workspace } : {}) }),
+  setApproval: (id: string, mode: ApprovalMode) => json<{ ok: boolean }>(`/sessions/${id}/approval`, { method: 'PUT', body: JSON.stringify({ mode }) }),
+  changes: (id: string) => json<ChangeSummary[]>(`/sessions/${id}/changes`),
+  changeDiff: (id: number) => json<{ path: string; diff: string; isNew: boolean }>(`/changes/${id}`),
+  revertChange: (id: number) => json<ChangeSummary>(`/changes/${id}/revert`, { method: 'POST' }),
   session: (id: string) => json<SessionDetail>(`/sessions/${id}`),
   messages: (id: string) => json<DisplayMessage[]>(`/sessions/${id}/messages`),
   search: (q: string, opts: { role?: 'user' | 'assistant'; days?: number } = {}, signal?: AbortSignal) =>

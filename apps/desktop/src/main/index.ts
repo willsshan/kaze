@@ -7,8 +7,8 @@ import { join } from 'node:path';
 type Connection = { port: number; token: string };
 
 app.setName('Kaze');
-// 开发时可以用 KAZE_HOME 指到别的目录，测试不碰真实数据
-const kazeDir = (!app.isPackaged && process.env.KAZE_HOME) || join(app.getPath('appData'), 'Kaze');
+// 开发和真机自检时可以用 KAZE_HOME 指到别的目录，测试不碰真实数据
+const kazeDir = ((!app.isPackaged || process.env.KAZE_SMOKE_TEST) && process.env.KAZE_HOME) || join(app.getPath('appData'), 'Kaze');
 mkdirSync(kazeDir, { recursive: true });
 app.setPath('userData', join(kazeDir, 'electron'));
 const secretsFile = join(kazeDir, 'secrets.json');
@@ -77,7 +77,8 @@ function startCore(): Promise<Connection> {
   const child = utilityProcess.fork(join(import.meta.dirname, 'core.js'), [], { env: coreEnv(), serviceName: 'Kaze Core', stdio: 'inherit' });
   core = child;
   connection = new Promise((resolve, reject) => {
-    child.once('message', (m: { type: string } & Connection) => {
+    // 不能只听第一条消息：Core 启动时如果有错过的提醒，会先发通知再发 ready
+    child.on('message', (m: { type: string } & Connection) => {
       if (m.type === 'ready') resolve({ port: m.port, token: m.token });
     });
     child.once('exit', (code) => reject(new Error(`Kaze Core 启动失败（退出码 ${code}）`)));
@@ -232,6 +233,54 @@ function createTray() {
   );
 }
 
+// ---------- 真机自检 ----------
+
+/**
+ * CI 装好安装包后用 KAZE_SMOKE_TEST=<结果文件> 打开一次：Core 能起来、能查库，界面能渲染出来，
+ * 就把结果写进文件并退出（成功退出码 0）。顺带记下渲染进程和子进程的异常，方便看是哪里坏了。
+ */
+async function smokeTest(out: string) {
+  const problems: string[] = [];
+  app.on('child-process-gone', (_e, d) => problems.push(`子进程 ${d.type}${d.name ? `（${d.name}）` : ''} 退出：${d.reason}，退出码 ${d.exitCode}`));
+  app.on('render-process-gone', (_e, _w, d) => problems.push(`渲染进程退出：${d.reason}，退出码 ${d.exitCode}`));
+  const result: Record<string, unknown> = { version: app.getVersion(), exe: process.execPath, problems };
+  const step = async <T>(name: string, ms: number, run: () => Promise<T>): Promise<T> => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([run(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${ms / 1000} 秒内没有完成`)), ms); })]);
+    } catch (e) {
+      throw new Error(`${name}：${(e as Error).message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  try {
+    const conn = await step('Kaze Core 启动', 60_000, () => connection!);
+    result.sessions = await step('Kaze Core 接口', 10_000, async () => {
+      const r = await fetch(`http://127.0.0.1:${conn.port}/sessions`, { headers: { authorization: `Bearer ${conn.token}` } });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return ((await r.json()) as unknown[]).length;
+    });
+    result.text = await step('界面渲染', 30_000, async () => {
+      for (;;) {
+        const text = win && !win.isDestroyed() && !win.webContents.isLoading()
+          ? ((await win.webContents.executeJavaScript('document.getElementById("root")?.innerText ?? ""')) as string).trim()
+          : '';
+        if (text) return text.slice(0, 200);
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    });
+    result.ok = problems.length === 0;
+  } catch (e) {
+    result.ok = false;
+    result.error = (e as Error).message;
+  }
+  writeFileSync(out, JSON.stringify(result, null, 2));
+  quitting = true;
+  core?.kill();
+  app.exit(result.ok ? 0 : 1);
+}
+
 // ---------- 启动 ----------
 
 // 同一时间只允许一个 Kaze：再次打开时唤出已有窗口，自己立即退出
@@ -296,6 +345,7 @@ if (!app.requestSingleInstanceLock()) {
     // 系统切换深浅色时，Windows 标题栏按钮跟着变
     nativeTheme.on('updated', () => { if (!isMac && win && !win.isDestroyed()) win.setTitleBarOverlay(overlayColors()); });
     app.on('activate', showWindow);
+    if (process.env.KAZE_SMOKE_TEST) void smokeTest(process.env.KAZE_SMOKE_TEST);
   });
 
   app.on('will-quit', () => globalShortcut.unregisterAll());

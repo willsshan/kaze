@@ -53,6 +53,8 @@ export type Config = {
   onboarded: boolean;
   /** 「整理成笔记」上次保存到的文件夹（相对笔记库） */
   noteFolder: string;
+  /** 新对话默认的审批方式：ask 每次问我 / auto 自动 / full 完全放行 */
+  approval: 'ask' | 'auto' | 'full';
 };
 
 export const DEFAULT_CONFIG: Config = {
@@ -68,6 +70,7 @@ export const DEFAULT_CONFIG: Config = {
   onboarded: false,
   providers: [],
   noteFolder: 'Kaze/对话笔记',
+  approval: 'auto',
 };
 
 export class ConfigStore {

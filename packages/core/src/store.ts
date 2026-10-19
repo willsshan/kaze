@@ -12,6 +12,10 @@ export type Session = {
   /** 「服务商/模型」，null 表示用默认主模型 */
   model: string | null;
   thinking: string | null;
+  /** 绑定的工作文件夹（绝对路径），null 是普通对话 */
+  workspace: string | null;
+  /** 审批方式，null 表示用设置里的默认 */
+  approval: string | null;
 };
 
 export type UsageRecord = {
@@ -67,10 +71,17 @@ const MIGRATIONS = [
   // 全局搜索：清空历史对话索引，打开时重建（去掉定时任务的开场说明）
   `DELETE FROM message_index;
    INSERT INTO message_fts (message_fts) VALUES ('delete-all');`,
+  // 在文件夹里干活：会话绑定的工作文件夹、审批方式（null 用默认）；Kaze 改过的文件，改前改后都存下来，可以撤销
+  `ALTER TABLE sessions ADD COLUMN workspace TEXT;
+   ALTER TABLE sessions ADD COLUMN approval TEXT;
+   CREATE TABLE workspace_changes (
+     id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL,
+     before TEXT, after TEXT NOT NULL, created_at INTEGER NOT NULL, reverted_at INTEGER);
+   CREATE INDEX workspace_changes_session ON workspace_changes(session_id);`,
 ];
 
-/** 第一个需要重建历史索引的版本：升级跨过它时把已有的对话重新索引一遍 */
-const REINDEX_AT = MIGRATIONS.length;
+/** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
+const REINDEX_AT = 7;
 
 export class Store {
   readonly db: DB;
@@ -167,12 +178,12 @@ export class Store {
     this.db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
   }
 
-  createSession(agentId = 'kaze', title = '新对话'): Session {
+  createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null): Session {
     const now = Date.now();
-    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null };
+    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null };
     this.db
-      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt);
+      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace);
     return s;
   }
 
@@ -189,6 +200,10 @@ export class Store {
 
   setSessionModel(id: string, model: string | null, thinking: string | null) {
     this.db.prepare('UPDATE sessions SET model = ?, thinking = ? WHERE id = ?').run(model, thinking, id);
+  }
+
+  setSessionApproval(id: string, approval: string | null) {
+    this.db.prepare('UPDATE sessions SET approval = ? WHERE id = ?').run(approval, id);
   }
 
   renameSession(id: string, title: string) {
@@ -248,7 +263,7 @@ export class Store {
 }
 
 function toSession(r: Record<string, never>): Session {
-  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null };
+  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null };
 }
 
 /** 消息里给人看的文字：用户消息去掉时间标记，助手消息只取文字部分 */

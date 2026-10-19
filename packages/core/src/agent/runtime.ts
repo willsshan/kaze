@@ -6,7 +6,7 @@ import type { Store } from '../store.ts';
 import type { ConfigStore, ThinkingLevel } from '../config.ts';
 import type { Journal } from '../vault/journal.ts';
 import type { Notes } from '../vault/notes.ts';
-import type { Approvals, ApprovalRequest } from './approvals.ts';
+import { needsApproval, type Approvals, type ApprovalMode, type ApprovalRequest } from './approvals.ts';
 import { TASK_PREFIX, buildSystemPrompt, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
 import { dayKey, type MemoryService } from '../memory/memory.ts';
 import { buildTools, describeTool } from './tools.ts';
@@ -15,11 +15,18 @@ import { estimateTokens } from '../memory/memory.ts';
 import type { Skills } from '../skills/skills.ts';
 import type { McpManager } from '../mcp/mcp.ts';
 import type { Schedule, Scheduler } from '../schedule/schedule.ts';
+import { Workspace, projectInstructions } from '../workspace/workspace.ts';
+import { workspaceTools, type Activity } from '../workspace/tools.ts';
+import { shellFor } from '../workspace/command.ts';
+import type { Changes } from '../workspace/changes.ts';
 
 export type ChatEvent =
   | { type: 'delta'; text: string }
   | { type: 'thinking'; text: string }
-  | { type: 'tool'; id: string; name: string; label: string; state: 'start' | 'end'; isError?: boolean }
+  /** activity：执行的命令、改过的文件，界面单独显示 */
+  | { type: 'tool'; id: string; name: string; label: string; state: 'start' | 'end'; isError?: boolean; activity?: Activity }
+  /** 命令执行中的新输出 */
+  | { type: 'output'; id: string; text: string }
   | ({ type: 'approval'; id: string } & ApprovalRequest)
   | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
   /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
@@ -35,6 +42,7 @@ export type DisplayMessage = {
   text: string;
   thinking?: string;
   tools?: string[];
+  activity?: Activity[];
   usage?: { input: number; cacheRead: number; output: number; costUsd: number };
 };
 
@@ -49,7 +57,7 @@ export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron' };
 
 export type RuntimeDeps = {
   gateway: ModelGateway; store: Store; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals; memory: MemoryService;
-  skills?: Skills; mcp?: McpManager; schedules?: Scheduler;
+  skills?: Skills; mcp?: McpManager; schedules?: Scheduler; changes?: Changes;
   /** 每轮对话结束后调用（后台复盘据此排队） */
   onTurnEnd?: (sessionId: string) => void;
 };
@@ -84,8 +92,20 @@ export class Runtime {
     const webSearchKey = () => this.gateway.apiKey('tavily');
     const day = dayKey();
     const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false };
-    const confirm = (req: ApprovalRequest, signal?: AbortSignal) =>
-      live.unattended ? Promise.resolve(false) : this.deps.approvals.request(sessionId, req, (e) => live.emit(e), signal);
+    // 先按审批方式判断要不要问；定时任务没人在场，按「自动」判断，要问的一律不做
+    const confirm = (req: ApprovalRequest, signal?: AbortSignal) => {
+      if (!needsApproval(live.unattended ? 'auto' : this.approvalMode(sessionId), req)) return Promise.resolve(true);
+      return live.unattended ? Promise.resolve(false) : this.deps.approvals.request(sessionId, req, (e) => live.emit(e), signal);
+    };
+    // 绑定了工作文件夹：多一组看文件、改文件、执行命令的工具；文件夹不在了就只在提示词里说明
+    let workspace: Workspace | null = null;
+    if (session?.workspace) {
+      try {
+        workspace = new Workspace(session.workspace);
+      } catch {
+        workspace = null;
+      }
+    }
     const skills = this.deps.skills?.active() ?? [];
     const tools = buildTools({
       sessionId,
@@ -100,7 +120,9 @@ export class Runtime {
       skills: this.deps.skills,
       schedules: this.deps.schedules,
       unattended: () => live.unattended,
-    }).concat(this.deps.mcp?.agentTools(confirm) ?? []);
+    })
+      .concat(workspace && this.deps.changes ? workspaceTools({ sessionId, workspace, changes: this.deps.changes, confirm }) : [])
+      .concat(this.deps.mcp?.agentTools(confirm) ?? []);
     const agent = new Agent({
       initialState: {
         messages: history,
@@ -109,6 +131,11 @@ export class Runtime {
           webSearch: !!webSearchKey(),
           skills: skills.map((s) => ({ name: s.name, description: s.description })),
           mcp: this.deps.mcp?.connectedNames(),
+          workspace: session?.workspace
+            ? workspace
+              ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace) }
+              : { root: session.workspace, name: session.workspace, shell: '', missing: true }
+            : undefined,
         }, this.snapshot(sessionId, day)),
         tools,
         model: this.gateway.resolveRef(session?.model ?? null),
@@ -166,9 +193,17 @@ export class Runtime {
       } else if (e.type === 'message_update' && e.assistantMessageEvent.type === 'thinking_delta') {
         emit({ type: 'thinking', text: e.assistantMessageEvent.delta });
       } else if (e.type === 'tool_execution_start') {
-        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: this.describe(e.toolName, e.args), state: 'start' });
+        // 命令一开始就占好位置，输出接着往里填
+        const activity: Activity | undefined = e.toolName === 'run_command'
+          ? { kind: 'command', id: e.toolCallId, command: String(e.args?.command ?? ''), output: '', exitCode: null, status: 'running' }
+          : undefined;
+        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: this.describe(e.toolName, e.args), state: 'start', ...(activity ? { activity } : {}) });
+      } else if (e.type === 'tool_execution_update') {
+        const out = (e.partialResult as { details?: { output?: string } } | undefined)?.details?.output;
+        if (out) emit({ type: 'output', id: e.toolCallId, text: out });
       } else if (e.type === 'tool_execution_end') {
-        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: '', state: 'end', isError: e.isError });
+        const activity = (e.result as { details?: { activity?: Activity } } | undefined)?.details?.activity;
+        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: '', state: 'end', isError: e.isError, ...(activity ? { activity } : {}) });
       } else if (e.type === 'message_end' && e.message.role === 'assistant') {
         const m = e.message as AssistantMessage;
         this.gateway.record(m, purpose, 'kaze-main', sessionId);
@@ -265,6 +300,17 @@ export class Runtime {
     }
   }
 
+  /** 这个对话的审批方式：对话里选过就用对话的，否则用设置里的默认 */
+  approvalMode(sessionId: string): ApprovalMode {
+    return (this.store.getSession(sessionId)?.approval ?? this.deps.config.get().approval) as ApprovalMode;
+  }
+
+  /** 换了工作文件夹相关的设置，空闲的 Agent 重建 */
+  reload(sessionId: string) {
+    const l = this.live.get(sessionId);
+    if (l && !l.agent.state.isStreaming) this.live.delete(sessionId);
+  }
+
   private describe(name: string, args: Record<string, unknown>) {
     return this.deps.mcp?.describe(name) ?? describeTool(name, args);
   }
@@ -317,6 +363,11 @@ export class Runtime {
           // 只调用了工具、没有文字的回合也要占位，后面的回答会并进来，用量才不会漏算
           out.push({ role: 'assistant', seq, text: text || (a.errorMessage ? `（出错了：${a.errorMessage}）` : ''), usage, ...(tools.length ? { tools } : {}), ...(thinking ? { thinking } : {}) });
         }
+      } else if (m.role === 'toolResult') {
+        // 执行过的命令、改过的文件，挂到这一轮的回答上
+        const activity = (m.details as { activity?: Activity } | undefined)?.activity;
+        const last = out.at(-1);
+        if (activity && last?.role === 'assistant') last.activity = [...(last.activity ?? []), activity];
       }
     }
     return out;

@@ -1,6 +1,6 @@
 {
   "name": "@kaze/desktop",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "type": "module",
   "main": "out/main/index.js",
@@ -9,7 +9,8 @@
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dist": "electron-vite build && electron-builder --mac dmg --arm64",
-    "dist:win": "electron-vite build && electron-builder --win nsis --x64"
+    "dist:win": "electron-vite build && electron-builder --win nsis --x64",
+    "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
     "partial-json": "0.1.7"

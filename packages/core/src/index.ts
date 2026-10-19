@@ -15,3 +15,6 @@ export type { McpStatus } from './mcp/mcp.ts';
 export type { ProviderInfo } from './llm/gateway.ts';
 export type { CustomProvider } from './config.ts';
 export { NOTE_KINDS, type NoteDraft, type NoteKind } from './notes/session-note.ts';
+export type { ApprovalMode } from './agent/approvals.ts';
+export type { Activity } from './workspace/tools.ts';
+export type { ChangeSummary } from './workspace/changes.ts';

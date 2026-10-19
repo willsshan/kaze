@@ -1,0 +1,276 @@
+import { useEffect, useRef, useState } from 'react';
+import { api, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary } from './api.ts';
+import { Diff } from './pages.tsx';
+
+// 在文件夹里干活：审批方式选择、执行过的命令、改过的文件（能查看、撤销）、改文件和执行命令的确认弹窗。
+
+export const folderName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+
+export const APPROVAL: Record<ApprovalMode, { label: string; hint: string }> = {
+  ask: { label: '每次问我', hint: '只有看文件不问；改文件、执行命令、改你的笔记、用外部工具之前都先问你' },
+  auto: { label: '自动', hint: '在文件夹里改文件、执行只看不改的命令（ls、git status…）不问；其他命令和改你的笔记照旧先问。改过的文件都能撤销' },
+  full: { label: '完全放行', hint: '什么都不问，Kaze 可以直接执行任何命令。只在你信任这次任务时用' },
+};
+const MODES: ApprovalMode[] = ['ask', 'auto', 'full'];
+
+function ShieldIcon({ mode }: { mode: ApprovalMode }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M8 1.75 13 3.6v4.1c0 3.1-2.1 5.6-5 6.55-2.9-.95-5-3.45-5-6.55V3.6Z" />
+      {mode === 'ask' && <path d="M6.6 6.4a1.45 1.45 0 1 1 2 1.35c-.4.17-.6.5-.6.9v.2M8 10.9v.05" />}
+      {mode === 'auto' && <path d="m5.8 8.1 1.5 1.5 2.9-3.1" />}
+      {mode === 'full' && <path d="M8.7 4.9 6.6 8.4h2.8l-2.1 3.5" />}
+    </svg>
+  );
+}
+
+/** 输入框下面的审批方式：一个胶囊按钮，点开向上弹出三档 */
+export function ApprovalPicker({ mode, disabled, onChange }: { mode: ApprovalMode; disabled?: boolean; onChange: (m: ApprovalMode) => void }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('keydown', esc);
+    return () => {
+      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('keydown', esc);
+    };
+  }, [open]);
+  return (
+    <div className="ap" ref={ref}>
+      <button className={`ap-pill ${mode}`} disabled={disabled} title={`审批方式：${APPROVAL[mode].label}`} onClick={() => setOpen(!open)}>
+        <ShieldIcon mode={mode} />
+        <span>{APPROVAL[mode].label}</span>
+        <svg className="mp-caret" width="10" height="10" viewBox="0 0 10 10"><path d="M2 6.5 5 3.5 8 6.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+      </button>
+      {open && (
+        <div className="ap-pop" role="dialog" aria-label="审批方式">
+          <div className="mp-section">审批方式 · 哪些事要先问你</div>
+          {MODES.map((m) => (
+            <button key={m} className={`ap-item ${m} ${m === mode ? 'on' : ''}`} onClick={() => { onChange(m); setOpen(false); }}>
+              <span className="ap-icon"><ShieldIcon mode={m} /></span>
+              <span className="ap-text">
+                <span className="ap-name">{APPROVAL[m].label}{m === 'auto' && <span className="ap-tag">推荐</span>}</span>
+                <span className="ap-hint">{APPROVAL[m].hint}</span>
+              </span>
+              {m === mode && <svg className="mp-check" viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+            </button>
+          ))}
+          <div className="ap-foot muted small">只对这个对话生效；新对话的默认值在「设置」里改</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const STATUS: Record<Extract<Activity, { kind: 'command' }>['status'], string> = {
+  running: '运行中…', done: '完成', failed: '失败', timeout: '超时，已停止', stopped: '已停止', denied: '你没有同意，没有执行',
+};
+
+/** 一条命令：命令本身、状态、输出（默认只看最后几行） */
+function CommandBlock({ a }: { a: Extract<Activity, { kind: 'command' }> }) {
+  const [open, setOpen] = useState(false);
+  const bodyRef = useRef<HTMLPreElement>(null);
+  const lines = a.output.replace(/\s+$/, '').split('\n');
+  const tail = 12;
+  const shown = open ? a.output.replace(/\s+$/, '') : lines.slice(-tail).join('\n');
+  useEffect(() => {
+    if (a.status === 'running') bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight });
+  }, [a.output, a.status]);
+  const failed = a.status === 'failed' || a.status === 'timeout';
+  return (
+    <div className={`cmd ${a.status}`}>
+      <div className="cmd-head">
+        <span className="cmd-prompt">$</span>
+        <code className="cmd-text">{a.command}</code>
+        <span className={`cmd-status ${a.status}`}>
+          {a.status === 'running' && <span className="cmd-spin" />}
+          {failed && a.exitCode != null ? `退出码 ${a.exitCode}` : STATUS[a.status]}
+        </span>
+      </div>
+      {a.output.trim() && (
+        <>
+          <pre className="cmd-out" ref={bodyRef}>{shown}</pre>
+          {lines.length > tail && a.status !== 'running' && (
+            <button className="cmd-more" onClick={() => setOpen(!open)}>{open ? '收起' : `展开全部 ${lines.length} 行`}</button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** 一个改过的文件：路径、增删行数、查看改动、撤销 */
+function FileRow({ a, change, onView, onRevert }: {
+  a: Extract<Activity, { kind: 'file' }>; change?: ChangeSummary;
+  onView: () => void; onRevert: () => void;
+}) {
+  const reverted = change?.reverted;
+  return (
+    <div className={`file-row ${reverted ? 'reverted' : ''}`}>
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
+      <span className="file-verb">{a.isNew ? '新建' : '修改'}</span>
+      <code className="file-path" title={a.path}>{a.path}</code>
+      <span className="file-stat"><span className="add">+{a.added}</span> <span className="del">−{a.removed}</span></span>
+      <span className="spacer" />
+      <button className="link" onClick={onView}>查看</button>
+      {reverted ? <span className="muted small">已撤销</span> : <button className="link" disabled={change ? !change.canRevert : false} title={change && !change.canRevert ? '这个文件之后又被改过了' : '恢复成改之前的样子'} onClick={onRevert}>撤销</button>}
+    </div>
+  );
+}
+
+/** 一轮回答里执行的命令和改过的文件 */
+export function ActivityList({ items, changes, onView, onRevert }: {
+  items: Activity[]; changes: Map<number, ChangeSummary>;
+  onView: (changeId: number) => void; onRevert: (changeId: number) => void;
+}) {
+  return (
+    <div className="activity">
+      {items.map((a) => a.kind === 'command'
+        ? <CommandBlock key={a.id} a={a} />
+        : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
+    </div>
+  );
+}
+
+/** 查看一个文件改了什么，可以直接撤销 */
+export function DiffDialog({ changeId, change, onClose, onRevert }: { changeId: number; change?: ChangeSummary; onClose: () => void; onRevert: () => void }) {
+  const [d, setD] = useState<{ path: string; diff: string; isNew: boolean } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { void api.changeDiff(changeId).then(setD).catch((e: Error) => setError(e.message)); }, [changeId]);
+  return (
+    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="dialog" role="dialog" aria-modal="true">
+        <div className="dialog-head">
+          <div className="dialog-icon file">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
+          </div>
+          <div>
+            <div className="dialog-title">{d?.isNew ? 'Kaze 新建了这个文件' : 'Kaze 改了这个文件'}</div>
+            <div className="muted"><code>{d?.path ?? ''}</code></div>
+          </div>
+        </div>
+        {error ? <div className="error">{error}</div> : d ? <Diff text={d.diff} /> : <div className="muted">加载中…</div>}
+        <div className="dialog-foot">
+          <span className="muted small">{change?.reverted ? '这次改动已经撤销了' : change && !change.canRevert ? '这个文件之后又被改过，不能直接撤销' : d?.isNew ? '撤销会删掉这个文件' : '撤销会把文件恢复成改之前的样子'}</span>
+          <div className="dialog-actions">
+            <button className="btn-outline" onClick={onClose}>关闭</button>
+            {change && !change.reverted && <button className="btn-primary" disabled={!change.canRevert} onClick={onRevert}>撤销这次改动</button>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 这个对话里改过的所有文件 */
+export function ChangesDialog({ changes, onClose, onView, onRevert }: {
+  changes: ChangeSummary[]; onClose: () => void; onView: (id: number) => void; onRevert: (id: number) => void;
+}) {
+  const live = changes.filter((c) => !c.reverted);
+  return (
+    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="dialog" role="dialog" aria-modal="true">
+        <div className="dialog-head">
+          <div className="dialog-icon file">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
+          </div>
+          <div>
+            <div className="dialog-title">这个对话改过的文件</div>
+            <div className="muted small">按时间顺序；同一个文件改过几次，要从最后一次开始撤销</div>
+          </div>
+        </div>
+        <div className="changes-list">
+          {changes.map((c) => (
+            <div key={c.id} className={`file-row ${c.reverted ? 'reverted' : ''}`}>
+              <span className="file-verb">{c.isNew ? '新建' : '修改'}</span>
+              <code className="file-path" title={c.path}>{c.path}</code>
+              <span className="file-stat"><span className="add">+{c.added}</span> <span className="del">−{c.removed}</span></span>
+              <span className="muted small">{new Date(c.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</span>
+              <span className="spacer" />
+              <button className="link" onClick={() => onView(c.id)}>查看</button>
+              {c.reverted ? <span className="muted small">已撤销</span> : <button className="link" disabled={!c.canRevert} title={c.canRevert ? '' : '这个文件之后又被改过了'} onClick={() => onRevert(c.id)}>撤销</button>}
+            </div>
+          ))}
+        </div>
+        <div className="dialog-foot">
+          <span className="muted small">{live.length} 处改动还在 · 执行过的命令的效果没法在这里撤销</span>
+          <div className="dialog-actions"><button className="btn-primary" onClick={onClose}>完成</button></div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 改文件、执行命令的确认弹窗 */
+export function WorkspaceApproval({ req, folder, onAnswer }: {
+  req: Extract<ApprovalEvent, { kind: 'file_write' | 'command' }>; folder: string;
+  onAnswer: (approve: boolean, remember: boolean) => void;
+}) {
+  const [remember, setRemember] = useState(false);
+  if (req.kind === 'command') {
+    const compound = /[;&|<>`$\n\r]/.test(req.command);
+    return (
+      <div className="overlay">
+        <div className="dialog" role="dialog" aria-modal="true">
+          <div className="dialog-head">
+            <div className="dialog-icon cmd-icon">
+              <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m3 4.5 3.5 3.5L3 11.5M8.5 12h4.5" /></svg>
+            </div>
+            <div>
+              <div className="dialog-title">Kaze 想执行一条命令</div>
+              <div className="muted small">在 <code>{folder}{req.cwd !== '.' ? `/${req.cwd}` : ''}</code> 里执行</div>
+            </div>
+          </div>
+          {req.reason && <p className="approval-reason">{req.reason}</p>}
+          <pre className="args cmd-preview"><span className="cmd-prompt">$ </span>{req.command}</pre>
+          {compound ? (
+            <div className="muted small">这条命令连着好几步，每次都会问你</div>
+          ) : (
+            <label className="check">
+              <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+              本次对话内「{req.prefix}」开头的命令都不再询问
+            </label>
+          )}
+          <div className="dialog-foot">
+            <span className="muted small">命令的效果没法撤销，看清楚再允许</span>
+            <div className="dialog-actions">
+              <button className="btn-outline" onClick={() => onAnswer(false, false)}>不要执行</button>
+              <button className="btn-primary" autoFocus onClick={() => onAnswer(true, remember)}>执行</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="overlay">
+      <div className="dialog" role="dialog" aria-modal="true">
+        <div className="dialog-head">
+          <div className="dialog-icon file">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
+          </div>
+          <div>
+            <div className="dialog-title">{req.isNew ? 'Kaze 想新建一个文件' : 'Kaze 想修改一个文件'}</div>
+            <div className="muted"><code>{req.path}</code></div>
+          </div>
+        </div>
+        <Diff text={req.diff} />
+        <label className="check">
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+          本次对话内改这个文件夹里的文件都不再询问
+        </label>
+        <div className="dialog-foot">
+          <span className="muted small">允许后也能在对话里撤销</span>
+          <div className="dialog-actions">
+            <button className="btn-outline" onClick={() => onAnswer(false, false)}>不要改</button>
+            <button className="btn-primary" autoFocus onClick={() => onAnswer(true, remember)}>允许修改</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

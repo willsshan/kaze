@@ -6,7 +6,7 @@ import { ConfigStore } from '../src/config.ts';
 import { Skills, parseSkill, renderSkill } from '../src/skills/skills.ts';
 import { McpManager } from '../src/mcp/mcp.ts';
 import { buildSystemPrompt } from '../src/agent/prompt.ts';
-import type { ApprovalRequest } from '../src/agent/approvals.ts';
+import { needsApproval, type ApprovalRequest } from '../src/agent/approvals.ts';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'kaze-ext-'));
 
@@ -96,9 +96,16 @@ describe('MCP', () => {
     expect(r.content[0]).toEqual({ type: 'text', text: '和是 5' });
     await expect(tools.find((t) => t.name === 'mcp__echo__boom')!.execute('3', {})).rejects.toThrow('坏了');
 
-    // 关掉单个工具、关掉确认
+    expect(asked[0]).toMatchObject({ required: true });
+    expect(needsApproval('auto', asked[0])).toBe(true);
+    expect(needsApproval('full', asked[0])).toBe(false);
+
+    // 关掉单个工具、关掉确认：要不要问交给审批方式，「自动」下不问，「每次问我」还是要问
     await mcp.update(cfg.id, { disabledTools: ['boom'], confirm: false });
-    const t2 = mcp.agentTools(async () => false);
+    const t2 = mcp.agentTools(async (r) => {
+      expect(needsApproval('ask', r)).toBe(true);
+      return !needsApproval('auto', r);
+    });
     expect(t2.map((t) => t.name)).toEqual(['mcp__echo__add']);
     expect((await t2[0].execute('4', { a: 1, b: 1 })).content[0]).toEqual({ type: 'text', text: '和是 2' });
     await mcp.close();
