@@ -817,3 +817,27 @@ kbd { font-family: inherit; font-size: 11px; line-height: 1; padding: 3px 5px; b
 pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .radio-row { cursor: pointer; }
 .radio-row input { accent-color: var(--accent); width: 16px; height: 16px; flex-shrink: 0; }
+
+/* ---------- 检查更新 ---------- */
+.update-card { position: relative; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border)); background: color-mix(in srgb, var(--accent-soft) 60%, var(--card)); overflow: hidden; animation: kz-in .3s ease both; }
+.update-card-main { width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px 28px 10px 12px; text-align: left; }
+.update-card-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.update-card-text strong { font-size: 12.5px; color: var(--accent); }
+.update-dot { flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); animation: update-pulse 2s ease-in-out infinite; }
+.update-dot.ready { background: var(--sage); box-shadow: 0 0 0 3px color-mix(in srgb, var(--sage) 25%, transparent); }
+@keyframes update-pulse { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 8%, transparent); } }
+.update-card-x { position: absolute; top: 8px; right: 8px; width: 18px; height: 18px; border-radius: 5px; color: var(--muted); display: flex; align-items: center; justify-content: center; }
+.update-card-x:hover { background: var(--accent-soft); color: var(--accent); }
+.update-bar { height: 3px; background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.update-bar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+.update-bar.big { height: 6px; border-radius: 999px; overflow: hidden; }
+.update-dialog { width: min(560px, calc(100vw - 48px)); }
+.dialog-icon.update { color: var(--accent); background: var(--accent-soft); }
+.update-notes { max-height: 40vh; overflow-y: auto; padding: 12px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); font-size: 13.5px; }
+.update-notes > :first-child { margin-top: 0; }
+.update-notes > :last-child { margin-bottom: 0; }
+.update-page { align-self: flex-start; margin: -6px 0 0; font-size: 12.5px; }
+.update-progress { display: flex; flex-direction: column; gap: 6px; }
+.update-hint { font-size: 13px; line-height: 1.6; padding: 10px 14px; border-radius: 10px; background: var(--surface); }
+@media (prefers-reduced-motion: reduce) { .update-dot { animation: none; } }
+.radio-row > div { flex: 1; min-width: 0; }

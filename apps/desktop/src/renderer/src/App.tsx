@@ -12,6 +12,7 @@ import { greeting, KazeMark, NavIcon, SUGGESTIONS } from './brand.tsx';
 import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
+import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 
 type View = 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings';
@@ -89,6 +90,13 @@ export function App() {
 
   // 点了提醒的系统通知
   useEffect(() => window.kaze.onOpenView((v) => { if (v in VIEW_NAMES) setView(v as View); }), []);
+
+  // 检查更新：有新版本时侧边栏底部出现提示；点「以后再说」这个版本就不再提示，直到下次打开
+  const update = useUpdate();
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  useEffect(() => window.kaze.update.onOpen(() => setUpdateOpen(true)), []);
+  const showUpdateCard = !!update?.info && ['available', 'downloading', 'ready'].includes(update.status) && dismissed !== update.info.version;
 
   // 全局搜索：⌘K 打开，点结果跳到对应对话的那一条
   const [searching, setSearching] = useState(false);
@@ -211,6 +219,7 @@ export function App() {
           {projects.length > 0 && plain.length > 0 && <div className="section-label inline">最近对话</div>}
           {plain.map((s) => sessionButton(s))}
         </div>
+        {showUpdateCard && <UpdateCard s={update!} onOpen={() => setUpdateOpen(true)} onDismiss={() => setDismissed(update!.info!.version)} />}
         <div className="status">
           <span className={`dot ${coreError ? 'bad' : ''}`} />
           {coreError ? '后台未连接' : notes?.path ? `后台运行中 · 已索引 ${notes.notes} 篇笔记` : '后台运行中'}
@@ -249,6 +258,7 @@ export function App() {
             notes={notes}
             onNotesChanged={refreshNotes}
             onSettingsChanged={refreshSettings}
+            onOpenUpdate={() => setUpdateOpen(true)}
             onKeySaved={async () => {
               setHasKey(true);
               await refreshSessions();
@@ -258,6 +268,7 @@ export function App() {
         )}
       </main>
       <SearchPanel open={searching} onClose={() => setSearching(false)} onOpen={openHit} />
+      {updateOpen && update?.info && <UpdateDialog s={update} onClose={() => setUpdateOpen(false)} />}
     </div>
   );
 }

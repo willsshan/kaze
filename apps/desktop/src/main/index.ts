@@ -3,6 +3,7 @@
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeTheme, Notification, safeStorage, screen, shell, Tray, utilityProcess, type UtilityProcess } from 'electron';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { Updater } from './updater.ts';
 
 type Connection = { port: number; token: string };
 
@@ -33,6 +34,7 @@ let tray: Tray | null = null;
 let core: UtilityProcess | null = null;
 let connection: Promise<Connection> | null = null;
 let quitting = false;
+let updater: Updater | null = null;
 
 // ---------- API Key ----------
 
@@ -227,10 +229,27 @@ function createTray() {
     Menu.buildFromTemplate([
       { label: '打开 Kaze', click: showWindow },
       { label: '快速唤起', ...(quickKey ? { accelerator: quickKey } : {}), click: toggleQuick },
+      { label: '检查更新…', click: () => void checkFromTray() },
       { type: 'separator' },
       { label: '退出 Kaze', click: () => { quitting = true; app.quit(); } },
     ]),
   );
+}
+
+// ---------- 检查更新 ----------
+
+/** 托盘里点「检查更新」：有新版本就打开主窗口的更新弹窗，没有就弹个通知 */
+async function checkFromTray() {
+  if (!updater) return;
+  const s = await updater.check(true);
+  if (s.status === 'available' || s.status === 'downloading' || s.status === 'ready') {
+    showWindow();
+    const send = () => win?.webContents.send('open-update');
+    if (win?.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+    else send();
+  } else if (Notification.isSupported()) {
+    new Notification({ title: 'Kaze', body: s.status === 'latest' ? `已经是最新版本（${s.current}）` : `检查更新失败：${s.error ?? '未知原因'}` }).show();
+  }
 }
 
 // ---------- 真机自检 ----------
@@ -308,7 +327,14 @@ if (!app.requestSingleInstanceLock()) {
     if (typeof on === 'boolean') app.setLoginItemSettings({ openAtLogin: on, ...(args ? { args } : {}) });
     return app.getLoginItemSettings(args ? { args } : undefined).openAtLogin;
   });
-  ipcMain.handle('app:info', () => ({ platform: process.platform, quickKey }));
+  ipcMain.handle('app:info', () => ({ platform: process.platform, quickKey, version: app.getVersion() }));
+  ipcMain.handle('update:get', () => updater?.get() ?? null);
+  ipcMain.handle('update:check', () => updater?.check(true) ?? null);
+  ipcMain.handle('update:download', () => updater?.download());
+  ipcMain.handle('update:cancel', () => updater?.cancel());
+  ipcMain.handle('update:install', () => updater?.install() ?? '更新还没准备好');
+  ipcMain.handle('update:auto', (_e, on: boolean) => updater?.setAuto(on));
+  ipcMain.handle('update:page', () => updater?.openPage());
   ipcMain.handle('app:testNotify', () => notify('Kaze 提醒你', '这是一条测试通知。到点的提醒就会这样弹出来。'));
   ipcMain.handle('quick:hide', () => quick?.hide());
   ipcMain.handle('quick:resize', (_e, height: number) => {
@@ -342,6 +368,9 @@ if (!app.requestSingleInstanceLock()) {
     const atLogin = isMac ? app.getLoginItemSettings().wasOpenedAtLogin : process.argv.includes(HIDDEN_ARG);
     createWindow(!atLogin);
     createQuick();
+    // 检查更新：状态变化推给主窗口；装更新时退出 Kaze（自检时不查）
+    updater = new Updater(kazeDir, (s) => { if (win && !win.isDestroyed()) win.webContents.send('update:changed', s); }, () => { quitting = true; app.quit(); });
+    if (!process.env.KAZE_SMOKE_TEST) updater.start();
     // 系统切换深浅色时，Windows 标题栏按钮跟着变
     nativeTheme.on('updated', () => { if (!isMac && win && !win.isDestroyed()) win.setTitleBarOverlay(overlayColors()); });
     app.on('activate', showWindow);

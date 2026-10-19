@@ -51,6 +51,8 @@
 
 想试还没发布的最新改动：在 [Actions](https://github.com/willsshan/kaze/actions/workflows/ci.yml) 里打开最近一次成功的构建，页面底部的 `kaze-macos-latest` / `kaze-windows-latest` 就是安装包。
 
+装好以后 Kaze 会自己检查新版本（设置 →「关于与更新」）：Windows 在后台下载好，点一下就更新；macOS 下载好安装包后拖进「应用程序」替换。
+
 安装包还没有签名：macOS 第一次打开时在「系统设置 → 隐私与安全性」里点「仍要打开」；Windows 出现「Windows 已保护你的电脑」时点「更多信息 → 仍要运行」。
 
 ## 从源码运行
@@ -115,7 +117,8 @@ Core 跑在 Electron 的 utilityProcess 里，只监听 `127.0.0.1` 并要求令
 - [ ] 全局搜索里同时搜笔记
 - [x] 在文件夹里干活（读写文件、执行命令）和审批方式
 - [ ] 执行命令时的系统级沙箱
-- [ ] 安装包签名和自动更新
+- [x] 检查更新（Windows 一键更新）
+- [ ] 安装包签名（macOS 自动替换）
 - [ ] 在 IM 里和 Kaze 对话
 
 ## 许可

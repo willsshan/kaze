@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { UpdateState } from '../main/updater.ts';
 
 export type CoreConnection = { port: number; token: string };
 
@@ -13,7 +14,27 @@ const api = {
   testNotify: (): Promise<void> => ipcRenderer.invoke('app:testNotify'),
   /** 系统平台（快捷键显示 ⌘ 还是 Ctrl）、实际生效的快速唤起快捷键 */
   platform: process.platform,
-  appInfo: (): Promise<{ platform: string; quickKey: string | null }> => ipcRenderer.invoke('app:info'),
+  appInfo: (): Promise<{ platform: string; quickKey: string | null; version: string }> => ipcRenderer.invoke('app:info'),
+  // 检查更新
+  update: {
+    get: (): Promise<UpdateState | null> => ipcRenderer.invoke('update:get'),
+    check: (): Promise<UpdateState | null> => ipcRenderer.invoke('update:check'),
+    download: (): Promise<void> => ipcRenderer.invoke('update:download'),
+    cancel: (): Promise<void> => ipcRenderer.invoke('update:cancel'),
+    install: (): Promise<string | null> => ipcRenderer.invoke('update:install'),
+    setAuto: (on: boolean): Promise<void> => ipcRenderer.invoke('update:auto', on),
+    openPage: (): Promise<void> => ipcRenderer.invoke('update:page'),
+    onChange: (cb: (s: UpdateState) => void) => {
+      const h = (_e: unknown, s: UpdateState) => cb(s);
+      ipcRenderer.on('update:changed', h);
+      return () => void ipcRenderer.off('update:changed', h);
+    },
+    onOpen: (cb: () => void) => {
+      const h = () => cb();
+      ipcRenderer.on('open-update', h);
+      return () => void ipcRenderer.off('open-update', h);
+    },
+  },
   onOpenView: (cb: (view: string) => void) => {
     const h = (_e: unknown, view: string) => cb(view);
     ipcRenderer.on('open-view', h);
@@ -37,3 +58,4 @@ const api = {
 
 contextBridge.exposeInMainWorld('kaze', api);
 export type KazeBridge = typeof api;
+export type { UpdateState };

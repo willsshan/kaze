@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, formatCost, formatTokens, resetConnection, type Config, type JournalDetail, type JournalEntry, type NotesInfo } from './api.ts';
 import { ProviderSetup } from './providers.tsx';
 import { APPROVAL } from './workspace.tsx';
+import { AboutUpdate } from './update.tsx';
 
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
 
@@ -23,8 +24,9 @@ export function Diff({ text }: { text: string }) {
 
 // ---------- 设置 ----------
 
-export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved }: {
+export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved, onOpenUpdate }: {
   notes: NotesInfo | null;
+  onOpenUpdate: () => void;
   onNotesChanged: () => Promise<void>;
   onSettingsChanged: () => Promise<void>;
   onKeySaved: () => Promise<void>;
@@ -131,6 +133,9 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved 
       <section className="box">
         <KeyRow provider="tavily" label="Tavily API Key" placeholder="tvly-…" valid={(k) => k.length > 8} onSaved={onKeySaved} setMsg={setMsg} />
       </section>
+
+      <h2>关于与更新</h2>
+      <AboutUpdate onOpen={onOpenUpdate} />
 
       <h2>费用显示</h2>
       <section className="box">
