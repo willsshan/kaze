@@ -224,7 +224,8 @@ describe('整台电脑模式（没有绑定文件夹的对话）', () => {
     const out = await run('run_command', { command: WIN ? 'Get-ChildItem -Name' : 'ls', reason: '看看主目录' });
     expect(out).toContain('Documents');
     expect(asked[0]).toMatchObject({ kind: 'command', cwd: WIN ? expect.any(String) : '~' });
-  });
+    // Windows 上 PowerShell 启动慢，跟其他执行命令的测试一样多给点时间
+  }, 30_000);
 
   it('提示词里说明可以直接用电脑', () => {
     const p = buildSystemPrompt({ vaultConnected: true, webSearch: false, computer: { home: '/Users/a', shell: 'zsh', os: 'macOS' } });
