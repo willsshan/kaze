@@ -174,3 +174,142 @@ export function commandPrefix(command: string): string {
   const second = args[1];
   return second && /^[a-z][\w:-]*$/i.test(second) ? `${first} ${second}` : first;
 }
+
+// ---------- 「替我审批」下一定要问用户的命令 ----------
+
+/** 拆成一个个词，同时记下每个词是不是命令开头（分号、&&、管道、$( 之后） */
+function commandWords(cmd: string): { word: string; head: boolean }[] {
+  const out: { word: string; head: boolean }[] = [];
+  let cur = '';
+  let quote: string | null = null;
+  let head = true;
+  const push = () => {
+    if (cur) out.push({ word: cur, head });
+    if (cur) head = false;
+    cur = '';
+  };
+  for (const c of cmd) {
+    if (quote) {
+      if (c === quote) quote = null;
+      else cur += c;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (/[;&|\n\r(`{}]/.test(c)) { push(); head = true; }
+    else if (/\s/.test(c) || c === ')') push();
+    else cur += c;
+  }
+  push();
+  return out;
+}
+
+/** 写在命令前面、本身不干活的（sudo 另算） */
+const WRAPPERS = new Set(['env', 'nohup', 'time', 'command', 'exec', 'nice', 'xargs', 'builtin', 'caffeinate', 'timeout', 'stdbuf']);
+
+const DANGER: [RegExp, string][] = [
+  [/^(sudo|su|doas|runas)$/, '要用管理员权限'],
+  [/^(rm|rmdir|unlink|shred|srm|trash|del|erase|rd|remove-item|ri|rimraf|clear-content|clear-recyclebin)$/, '会删除文件'],
+  [/^(mkfs.*|dd|diskutil|fdisk|gdisk|parted|newfs.*|format|format-volume|clear-disk|initialize-disk|asr|bless|tmutil)$/, '会动磁盘'],
+  [/^(shutdown|reboot|halt|poweroff|stop-computer|restart-computer|logout)$/, '会关机或重启'],
+  [/^(kill|killall|pkill|taskkill|stop-process|spps|launchctl|systemctl|service|sc|schtasks|crontab|at)$/, '会结束程序或改开机启动、定时任务'],
+  [/^(defaults|osascript|security|csrutil|spctl|pmset|networksetup|scutil|nvram|systemsetup|dscl|profiles|tccutil|reg|set-itemproperty|new-itemproperty|remove-itemproperty|set-executionpolicy|bcdedit|netsh|setx)$/, '会改系统设置'],
+  [/^(chown|chgrp|chflags|icacls|takeown|cacls|set-acl)$/, '会改文件权限'],
+  [/^(ssh|scp|sftp|ftp|rsync|nc|ncat|netcat|telnet|socat|send-mailmessage|mail|sendmail)$/, '会连接别的电脑或往外发东西'],
+  [/^(eval|iex|invoke-expression|source)$/, '会把一段文字当命令执行'],
+];
+
+/**
+ * 「替我审批」时一定要问用户的命令，返回原因；判断不出危险返回 null（再交给小模型看）。
+ * 规则只管明显危险的：删除、管理员权限、改系统、连别的电脑、往网上发数据、推送发布、碰密钥等。
+ */
+export function dangerousCommand(command: string): string | null {
+  const cmd = command.trim();
+  if (SENSITIVE.test(cmd)) return '涉及存密码、密钥或浏览器数据的地方';
+  // 下载下来直接运行：curl … | sh、iwr … | iex
+  if (/\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[\s\S]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|fish|python3?|node|perl|ruby|iex|invoke-expression|pwsh|powershell)\b/i.test(cmd)) return '会下载一段程序直接运行';
+  // 改终端、系统的配置文件
+  if (/(>|\btee\b|sed\s+-i)[^\n]*(\.(zshrc|zprofile|bashrc|bash_profile|profile|zshenv)\b|\/etc\/|\/Library\/|hosts\b)/i.test(cmd)) return '会改终端或系统的配置文件';
+  const words = commandWords(cmd);
+  for (let i = 0; i < words.length; i++) {
+    if (!words[i].head) continue;
+    let j = i;
+    let prog = '';
+    // 跳过 env A=1、nohup、xargs 之类，找到真正执行的程序
+    while (j < words.length) {
+      const w = words[j].word;
+      const name = w.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, '');
+      if (/^[A-Za-z_]\w*=/.test(w) || WRAPPERS.has(name) || (j > i && w.startsWith('-'))) { j++; continue; }
+      prog = name;
+      break;
+    }
+    if (!prog) continue;
+    const rest: string[] = [];
+    for (let k = j + 1; k < words.length && !words[k].head; k++) rest.push(words[k].word);
+    for (const [re, why] of DANGER) if (re.test(prog)) return why;
+    const has = (re: RegExp) => rest.some((a) => re.test(a));
+    switch (prog) {
+      case 'find':
+        if (has(/^-(delete|exec|execdir|ok|okdir)$/)) return '会批量删除或处理文件';
+        break;
+      case 'chmod':
+      case 'xattr':
+        if (has(/^-\w*[rR]/)) return '会批量改文件权限';
+        break;
+      case 'git':
+        if (rest[0] === 'push') return '会把代码推送到网上';
+        if (rest[0] === 'reset' && has(/^--hard$/)) return '会丢掉 git 里没提交的改动';
+        if (rest[0] === 'clean' || (rest[0] === 'checkout' && has(/^(--|\.)$/)) || rest[0] === 'restore') return '会丢掉 git 里没提交的改动';
+        if (rest[0] === 'branch' && has(/^(-d|-D|--delete)$/)) return '会删除 git 分支';
+        if (rest[0] === 'stash' && (rest[1] === 'drop' || rest[1] === 'clear')) return '会丢掉 git 里存起来的改动';
+        if (rest[0] === 'filter-branch' || rest[0] === 'filter-repo' || (rest[0] === 'tag' && has(/^-d$|^--delete$/))) return '会改写 git 历史';
+        break;
+      case 'gh':
+        if (has(/^(create|delete|merge|close|edit|comment|upload|publish|transfer|archive|rename|--method|-X|-f|-F|--field|--raw-field)$/)) return '会在 GitHub 上做改动';
+        break;
+      case 'npm':
+      case 'pnpm':
+      case 'yarn':
+      case 'bun':
+        if (rest[0] === 'publish' || rest[0] === 'unpublish' || rest[0] === 'deprecate') return '会发布到网上';
+        if (has(/^(-g|--global)$/) || rest[0] === 'global') return '会给整台电脑装或卸软件';
+        break;
+      case 'cargo':
+      case 'twine':
+      case 'gem':
+      case 'pod':
+        if (has(/^(publish|upload|push|trunk)$/)) return '会发布到网上';
+        break;
+      case 'brew':
+      case 'port':
+      case 'apt':
+      case 'apt-get':
+      case 'yum':
+      case 'dnf':
+      case 'winget':
+      case 'choco':
+      case 'scoop':
+      case 'mas':
+        if (has(/^(install|uninstall|remove|reinstall|upgrade|purge|autoremove|untap|tap|cleanup)$/)) return '会给整台电脑装或卸软件';
+        break;
+      case 'pip':
+      case 'pip3':
+        if (rest[0] === 'uninstall') return '会卸载软件';
+        break;
+      case 'curl':
+        if (has(/^(-d|--data.*|-F|--form.*|-T|--upload-file|--json|-X(POST|PUT|PATCH|DELETE))$/) || rest.some((a, k) => (a === '-X' || a === '--request') && /^(post|put|patch|delete)$/i.test(rest[k + 1] ?? ''))) return '会往网上发送数据';
+        break;
+      case 'wget':
+        if (has(/^--(post|body|method)/)) return '会往网上发送数据';
+        break;
+      case 'invoke-webrequest':
+      case 'invoke-restmethod':
+      case 'iwr':
+      case 'irm':
+        if (has(/^-(body|infile|method)$/i)) return '会往网上发送数据';
+        break;
+      case 'docker':
+      case 'podman':
+        if (has(/^(rm|rmi|prune|push|kill|stop|down)$/)) return '会删除或停止容器，或推送镜像';
+        break;
+    }
+  }
+  return null;
+}

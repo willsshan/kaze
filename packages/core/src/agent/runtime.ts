@@ -20,7 +20,8 @@ import type { McpManager } from '../mcp/mcp.ts';
 import type { Schedule, Scheduler } from '../schedule/schedule.ts';
 import { Workspace, projectInstructions, sensitivePaths } from '../workspace/workspace.ts';
 import { workspaceTools, type Activity } from '../workspace/tools.ts';
-import { shellFor } from '../workspace/command.ts';
+import { dangerousCommand, shellFor } from '../workspace/command.ts';
+import { reviewCommand } from './reviewer.ts';
 import type { Changes } from '../workspace/changes.ts';
 
 export type ChatEvent =
@@ -56,6 +57,8 @@ type Live = {
   unattended: boolean;
   /** 用户在这个对话里用「+」引用过的文件：绑定了文件夹的对话也能读这些（文件夹外的） */
   referenced: Set<string>;
+  /** 「替我审批」在这个对话里放行过的命令，一模一样的再来就不用再判断 */
+  autoAllowed: Set<string>;
 };
 
 export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron' };
@@ -98,12 +101,24 @@ export class Runtime {
     if (comp && kept[0]?.role === 'user') history = [injectSummary(kept[0], comp.summary), ...kept.slice(1)];
     const webSearchKey = () => this.gateway.apiKey('tavily');
     const day = dayKey();
-    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false, referenced: new Set() };
+    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false, referenced: new Set(), autoAllowed: new Set() };
     for (const m of stored) if (m.role === 'user') for (const p of splitRefs(stripTime(textOf(m.content))).refs) live.referenced.add(resolve(p));
-    // 先按审批方式判断要不要问；定时任务没人在场，按「自动」判断，要问的一律不做
-    const confirm = (req: ApprovalRequest, signal?: AbortSignal) => {
-      if (!needsApproval(live.unattended ? 'auto' : this.approvalMode(sessionId), req)) return Promise.resolve(true);
-      return live.unattended ? Promise.resolve(false) : this.deps.approvals.request(sessionId, req, (e) => live.emit(e), signal);
+    // 先按审批方式判断要不要问；定时任务没人在场，按「替我审批」的规则判断（不找小模型），要问的一律不做
+    const confirm = async (req: ApprovalRequest, signal?: AbortSignal) => {
+      const mode = live.unattended ? 'auto' : this.approvalMode(sessionId);
+      if (!needsApproval(mode, req)) return true;
+      if (live.unattended) return false;
+      if (mode === 'auto' && req.kind === 'command' && !this.deps.approvals.isRemembered(sessionId, req)) {
+        const verdict = await this.review(sessionId, live, req, signal);
+        if (verdict.allow) {
+          // 工具据此在命令记录上标「已替你批准」
+          req.auto = verdict.why || '判断不危险';
+          return true;
+        }
+        if (signal?.aborted) return false;
+        req.why = verdict.why;
+      }
+      return this.deps.approvals.request(sessionId, req, (e) => live.emit(e), signal);
     };
     // 绑定了工作文件夹：多一组看文件、改文件、执行命令的工具；文件夹不在了就只在提示词里说明
     // 没有绑定文件夹：整台电脑模式，从主目录开始，存密码、密钥的地方不碰
@@ -340,6 +355,25 @@ export class Runtime {
     const rel = relative(vault.root, join(realpathSync(probe), rest));
     if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
     return residentNote(rel.split(sep).join('/'));
+  }
+
+  /** 「替我审批」：明显危险的直接交给用户；其余让小模型对照用户的原话判断，出错就交给用户 */
+  private async review(sessionId: string, live: Live, req: Extract<ApprovalRequest, { kind: 'command' }>, signal?: AbortSignal) {
+    const danger = dangerousCommand(req.command);
+    if (danger) return { allow: false, why: danger };
+    if (live.autoAllowed.has(req.command)) return { allow: true, why: '刚才判断过不危险' };
+    const userText = live.agent.state.messages
+      .filter((m) => m.role === 'user')
+      .slice(-3)
+      .map((m) => stripTaskPrefix(stripTime(textOf(m.content))))
+      .join('\n---\n');
+    try {
+      const v = await reviewCommand(this.gateway, { command: req.command, cwd: req.cwd, reason: req.reason, os: osName(), userText }, sessionId, signal);
+      if (v.allow) live.autoAllowed.add(req.command);
+      return v;
+    } catch {
+      return { allow: false, why: '' };
+    }
   }
 
   approvalMode(sessionId: string): ApprovalMode {

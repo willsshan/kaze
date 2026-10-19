@@ -9,14 +9,18 @@ export type ApprovalRequest =
   | { kind: 'mcp_tool'; path: string; server: string; tool: string; description: string; args: string; required: boolean }
   /** 新建或修改文件；outside：不在用户选的工作文件夹里（没有绑定文件夹的对话改电脑上的文件） */
   | { kind: 'file_write'; path: string; summary: string; diff: string; isNew: boolean; outside?: boolean }
-  /** 在工作文件夹里执行命令；prefix 是「不再询问」记住的范围，比如 npm test */
-  | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string }
+  /**
+   * 执行命令；prefix 是「不再询问」记住的范围，比如 npm test。
+   * 「替我审批」时：why 是 Kaze 为什么还是要问用户（会删除文件…）；auto 是替用户批准了、没有问（理由）
+   */
+  | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string; why?: string; auto?: string }
   /** 打开一个地址里夹带了大段内容的网页；path 是「fetch:域名」，记住时按域名；why 是为什么要问 */
   | { kind: 'fetch_url'; url: string; host: string; path: string; why: string };
 
 /**
- * 审批方式：ask 每次问我（只有读不问）；auto 自动（改工作文件夹里的文件、只读命令不问，其余照旧问，
- * 包括改文件夹以外的文件）；
+ * 审批方式：ask 每次问我（只有读不问）；
+ * auto 替我审批（改工作文件夹里的文件、只读命令不问；别的命令明显危险的问，其余交给小模型判断，
+ * 不危险就不问。改文件夹以外的文件照旧问）；
  * full 完全放行（什么都不问）。
  */
 export type ApprovalMode = 'ask' | 'auto' | 'full';
@@ -54,8 +58,8 @@ export class Approvals {
 
   /** 发起审批。emit 把请求推给界面；signal 中断（用户点了停止）视为拒绝。 */
   request(sessionId: string, req: ApprovalRequest, emit: (e: { type: 'approval'; id: string } & ApprovalRequest) => void, signal?: AbortSignal): Promise<boolean> {
+    if (this.isRemembered(sessionId, req)) return Promise.resolve(true);
     const key = rememberKey(req);
-    if (key && this.remembered.get(sessionId)?.has(key)) return Promise.resolve(true);
     if (signal?.aborted) return Promise.resolve(false);
     const id = randomUUID();
     return new Promise((resolve) => {
@@ -69,6 +73,12 @@ export class Approvals {
       this.pending.set(id, { sessionId, key, resolve: done });
       emit({ type: 'approval', id, ...req });
     });
+  }
+
+  /** 用户在这个对话里已经勾过「不再询问」 */
+  isRemembered(sessionId: string, req: ApprovalRequest): boolean {
+    const key = rememberKey(req);
+    return !!key && !!this.remembered.get(sessionId)?.has(key);
   }
 
   answer(id: string, approve: boolean, remember = false): boolean {

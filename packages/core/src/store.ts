@@ -20,7 +20,7 @@ export type Session = {
 
 export type UsageRecord = {
   sessionId: string | null;
-  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note';
+  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve';
   logicalModel: string;
   provider: string;
   model: string;

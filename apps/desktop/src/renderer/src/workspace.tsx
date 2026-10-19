@@ -9,7 +9,7 @@ export const folderName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() 
 
 export const APPROVAL: Record<ApprovalMode, { label: string; hint: string }> = {
   ask: { label: '每次问我', hint: '只有看文件不问；改文件、执行命令、改你的笔记、用外部工具之前都先问你' },
-  auto: { label: '自动', hint: '看文件、执行只看不改的命令（ls、git status…）不问，在你选的文件夹里改文件也不问；其他命令、改文件夹以外的文件和你的笔记照旧先问。改过的文件都能撤销' },
+  auto: { label: '替我审批', hint: 'Kaze 先替你判断：不危险的命令直接执行，在你选的文件夹里改文件也不问；删除文件、改系统设置、往网上发东西、碰密码钥匙这类才问你。改文件夹以外的文件和你的笔记照旧先问' },
   full: { label: '完全放行', hint: '什么都不问，Kaze 可以直接执行任何命令。只在你信任这次任务时用' },
 };
 const MODES: ApprovalMode[] = ['ask', 'auto', 'full'];
@@ -104,6 +104,7 @@ function CommandBlock({ a }: { a: Extract<Activity, { kind: 'command' }> }) {
           {status}
           {!running && a.durationMs != null && a.status !== 'denied' && <span className="cmd-time"> · {seconds(a.durationMs)}</span>}
         </span>
+        {a.auto && <span className="cmd-auto" title={`Kaze 替你批准了：${a.auto}`}>已替你批准</span>}
       </button>
       {open && (
         <div className="cmd-body">
@@ -113,6 +114,7 @@ function CommandBlock({ a }: { a: Extract<Activity, { kind: 'command' }> }) {
               <CopyButton text={a.command} label="复制命令" />
             </div>
             <pre className="cmd-input"><span className="cmd-prompt">$ </span>{a.command}</pre>
+            {a.auto && <div className="cmd-auto-why">没有问你，Kaze 替你批准了：{a.auto}</div>}
           </div>
           {a.status !== 'denied' && (
             <div className="cmd-section">
@@ -252,6 +254,12 @@ export function WorkspaceApproval({ req, folder, onAnswer }: {
               <div className="muted small">在 <code>{folder === null ? req.cwd : `${folder}${req.cwd !== '.' ? `/${req.cwd}` : ''}`}</code> 里执行</div>
             </div>
           </div>
+          {req.why && (
+            <div className="approval-why">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M8 1.75 13 3.6v4.1c0 3.1-2.1 5.6-5 6.55-2.9-.95-5-3.45-5-6.55V3.6Z" /><path d="M8 5.5v3M8 10.75v.05" /></svg>
+              <span>这条要你确认：{req.why}</span>
+            </div>
+          )}
           {req.reason && <p className="approval-reason">{req.reason}</p>}
           <pre className="args cmd-preview"><span className="cmd-prompt">$ </span>{req.command}</pre>
           {compound ? (

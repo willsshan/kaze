@@ -1,5 +1,5 @@
 // 真机测试：把打好的安装包真的装上、打开一次，确认 Kaze Core 和界面都能起来。
-// Windows 静默安装两遍：默认位置，和带中文、空格的目录；macOS 直接打开 release 里的 Kaze.app。
+// Windows 静默安装两遍：默认位置，和带中文、空格的目录；macOS 挂载 .dmg，查签名，再从里面打开 Kaze.app。
 // 数据放在临时目录（KAZE_HOME），不碰真实数据。用法：node scripts/smoke.mjs
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -59,9 +59,26 @@ if (process.platform === 'win32') {
     }
   }
 } else if (process.platform === 'darwin') {
-  const dir = readdirSync(release).find((f) => f.startsWith('mac') && existsSync(join(release, f, 'Kaze.app')));
-  if (!dir) throw new Error('release 里没有 Kaze.app，先运行 npm run dist');
-  ok = await launch('macOS', join(release, dir, 'Kaze.app', 'Contents', 'MacOS', 'Kaze'));
+  // 测用户真正拿到的东西：挂载 .dmg，先查签名完整（签名不完整的 App 从网上下载后 macOS 会说「已损坏」），再从里面打开
+  const dmg = readdirSync(release).find((f) => /^Kaze-.*\.dmg$/.test(f));
+  if (!dmg) throw new Error('release 里没有 .dmg，先运行 npm run dist');
+  const mount = mkdtempSync(join(tmpdir(), 'kaze-dmg-'));
+  const attach = spawnSync('hdiutil', ['attach', join(release, dmg), '-nobrowse', '-readonly', '-mountpoint', mount], { encoding: 'utf-8' });
+  if (attach.status !== 0) throw new Error(`挂载 ${dmg} 失败：${attach.stderr}`);
+  try {
+    const app = join(mount, 'Kaze.app');
+    console.log(`\n=== macOS · 签名检查 ===\n${app}`);
+    const verify = spawnSync('codesign', ['--verify', '--deep', '--strict', '--verbose=2', app], { encoding: 'utf-8' });
+    console.log(verify.stderr.trim());
+    if (verify.status !== 0) {
+      console.log('签名不完整：用户下载后打开会提示「已损坏」');
+      ok = false;
+    }
+    ok = (await launch('macOS · 从 .dmg 打开', join(app, 'Contents', 'MacOS', 'Kaze'))) && ok;
+  } finally {
+    spawnSync('hdiutil', ['detach', mount, '-force']);
+    rmSync(mount, { recursive: true, force: true });
+  }
 }
 
 console.log(ok ? '\n真机测试通过' : '\n真机测试没有通过');

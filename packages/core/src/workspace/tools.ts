@@ -13,7 +13,9 @@ import { commandPrefix, runCommand, shellFor } from './command.ts';
 
 /** 界面上显示的一步：执行的命令（带输出），或者改过的文件（能查看、撤销） */
 export type Activity =
-  | { kind: 'command'; id: string; command: string; output: string; exitCode: number | null; status: 'running' | 'done' | 'failed' | 'timeout' | 'stopped' | 'denied'; cwd?: string; durationMs?: number }
+  | { kind: 'command'; id: string; command: string; output: string; exitCode: number | null; status: 'running' | 'done' | 'failed' | 'timeout' | 'stopped' | 'denied'; cwd?: string; durationMs?: number;
+      /** 「替我审批」没问用户就放行了：理由 */
+      auto?: string }
   | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean };
 
 export type WorkspaceToolContext = {
@@ -219,7 +221,8 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       execute: async ({ command, reason, cwd, timeout_seconds }, signal, id, onUpdate) => {
         const dir = ws.resolve(cwd ?? '', true);
         const where = dir.rel || '.';
-        const ok = await ctx.confirm({ kind: 'command', command, cwd: where, reason: reason ?? '', prefix: commandPrefix(command) }, signal);
+        const req: Extract<ApprovalRequest, { kind: 'command' }> = { kind: 'command', command, cwd: where, reason: reason ?? '', prefix: commandPrefix(command) };
+        const ok = await ctx.confirm(req, signal);
         if (!ok) {
           const activity: Activity = { kind: 'command', id, command, output: '', exitCode: null, status: 'denied' };
           return text('用户没有同意执行这条命令。停下来告诉用户你本来打算做什么，不要换别的命令绕过去。', { activity });
@@ -242,7 +245,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         });
         if (timer) clearTimeout(timer);
         flush();
-        const activity: Activity = { kind: 'command', id, command, output: shown, exitCode: r.exitCode, status: r.status, cwd: where, durationMs: r.durationMs };
+        const activity: Activity = { kind: 'command', id, command, output: shown, exitCode: r.exitCode, status: r.status, cwd: where, durationMs: r.durationMs, ...(req.auto ? { auto: req.auto } : {}) };
         const head =
           r.status === 'timeout' ? `命令超过 ${timeoutMs / 1000} 秒没结束，已经停掉了。` :
           r.status === 'stopped' ? '用户停止了这条命令。' :

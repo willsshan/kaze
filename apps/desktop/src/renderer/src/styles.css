@@ -830,6 +830,8 @@ kbd { font-family: inherit; font-size: 11px; line-height: 1; padding: 3px 5px; b
 .cmd-status.failed, .cmd-status.timeout { color: var(--danger); }
 .cmd-status.denied, .cmd-status.stopped { color: var(--warn); }
 .cmd-time { color: var(--muted); }
+.cmd-auto { flex-shrink: 0; font-size: 11px; color: var(--sage); background: color-mix(in srgb, var(--sage) 12%, transparent); border-radius: 999px; padding: 1px 8px; }
+.cmd-auto-why { margin-top: 6px; font-size: 12px; color: var(--muted); }
 .cmd-spin { width: 10px; height: 10px; border-radius: 50%; border: 1.6px solid color-mix(in srgb, var(--accent) 30%, transparent); border-top-color: var(--accent); animation: cmd-spin .8s linear infinite; }
 @keyframes cmd-spin { to { transform: rotate(360deg); } }
 .cmd-body { border-top: 1px solid var(--border); background: color-mix(in srgb, var(--surface) 55%, transparent); }
@@ -854,6 +856,8 @@ kbd { font-family: inherit; font-size: 11px; line-height: 1; padding: 3px 5px; b
 .dialog-icon.file { color: var(--accent); background: var(--accent-soft); }
 .dialog-icon.cmd-icon { color: var(--warn); background: var(--warn-soft); }
 .approval-reason { margin: 0; }
+.approval-why { display: flex; align-items: center; gap: 7px; background: var(--warn-soft); color: var(--warn); border-radius: 8px; padding: 7px 10px; font-size: 13px; }
+.approval-why svg { flex-shrink: 0; }
 pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .radio-row { cursor: pointer; }
 .radio-row input { accent-color: var(--accent); width: 16px; height: 16px; flex-shrink: 0; }
