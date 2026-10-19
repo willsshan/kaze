@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
-import { Workspace, globToRegex, projectInstructions } from '../src/workspace/workspace.ts';
+import { Workspace, globToRegex, projectInstructions, sensitivePaths } from '../src/workspace/workspace.ts';
 import { Changes } from '../src/workspace/changes.ts';
 import { workspaceTools, type Activity } from '../src/workspace/tools.ts';
 import { commandEnv, commandPrefix, isSafeCommand, runCommand } from '../src/workspace/command.ts';
@@ -146,6 +146,90 @@ describe('工作文件夹：读写和撤销', () => {
     const r = await run('write_file', { path: 'src/app.ts', content: 'gone' });
     expect(r.text).toContain('没有同意');
     expect(readFileSync(join(root, 'src', 'app.ts'), 'utf-8')).toContain('login');
+  });
+});
+
+describe('整台电脑模式（没有绑定文件夹的对话）', () => {
+  /** 假的主目录：文稿、下载、项目、存密钥的 .ssh、系统数据 Library、照片图库，外加主目录以外的一个文件夹 */
+  function computer(answer: (r: ApprovalRequest) => boolean = () => true) {
+    const home = tmp();
+    const other = tmp();
+    mkdirSync(join(home, 'Documents', '报销'), { recursive: true });
+    mkdirSync(join(home, 'Downloads'), { recursive: true });
+    mkdirSync(join(home, '.ssh'), { recursive: true });
+    mkdirSync(join(home, 'Library', 'Caches'), { recursive: true });
+    mkdirSync(join(home, 'Pictures', 'Photos Library.photoslibrary'), { recursive: true });
+    mkdirSync(join(home, 'KazeData'), { recursive: true });
+    writeFileSync(join(home, 'Documents', '报销', '十月发票.txt'), '发票金额 128 元\n');
+    writeFileSync(join(home, 'Downloads', 'notes.md'), '# 下载的笔记\n发票在文稿里\n');
+    writeFileSync(join(home, '.ssh', 'id_ed25519'), 'PRIVATE KEY\n');
+    writeFileSync(join(home, 'Library', 'Caches', '发票.txt'), '缓存\n');
+    writeFileSync(join(home, 'Pictures', 'Photos Library.photoslibrary', '发票.txt'), '图库里面\n');
+    writeFileSync(join(home, 'KazeData', 'secrets.json'), '{}');
+    writeFileSync(join(other, 'todo.txt'), 'buy milk\n');
+    const ws = new Workspace(home, { computer: true, deny: sensitivePaths(home, [join(home, 'KazeData')]) });
+    const store = new Store(':memory:');
+    const changes = new Changes(store.db);
+    const asked: ApprovalRequest[] = [];
+    const tools = Object.fromEntries(workspaceTools({ sessionId: 's1', workspace: ws, changes, confirm: async (r) => { asked.push(r); return answer(r); } }).map((t) => [t.name, t]));
+    const run = async (name: string, args: Record<string, unknown>) => (await tools[name].execute('t1', args as never)).content.map((c) => (c as { text: string }).text).join('');
+    return { home, other, ws, changes, asked, run };
+  }
+
+  it('路径可以是 ~/…、绝对路径或相对主目录，显示成 ~/…；主目录以外也能看', async () => {
+    const { other, ws, run } = computer();
+    expect(ws.resolve('~/Documents/报销/十月发票.txt').rel).toBe(WIN ? ws.resolve('Documents/报销/十月发票.txt').abs : '~/Documents/报销/十月发票.txt');
+    expect(ws.resolve('Downloads/notes.md').abs).toBe(join(ws.root, 'Downloads', 'notes.md'));
+    expect(await run('read_file', { path: join(other, 'todo.txt') })).toContain('buy milk');
+  });
+
+  it('存密钥的地方和 Kaze 自己的数据读不了、找不到，大小写换了也不行', async () => {
+    const { ws, run } = computer();
+    expect(() => ws.resolve('~/.ssh/id_ed25519')).toThrow(/密钥/);
+    expect(() => ws.resolve('KazeData/secrets.json')).toThrow(/密钥/);
+    if (!WIN && process.platform === 'darwin') expect(() => ws.resolve('~/.SSH/id_ed25519')).toThrow(/密钥/);
+    await expect(run('read_file', { path: '~/.ssh/id_ed25519' })).rejects.toThrow(/密钥/);
+    expect(await run('grep', { pattern: 'PRIVATE' })).toContain('没有搜到');
+  });
+
+  it('从主目录找文件：跳过隐藏目录、系统数据目录和照片图库', async () => {
+    const { run } = computer();
+    const out = await run('find_files', { pattern: '*发票*' });
+    expect(out).toContain('十月发票.txt');
+    expect(out).not.toContain('Library');
+    expect(out).not.toContain('photoslibrary');
+    expect(await run('grep', { pattern: '发票', path: '~/Downloads' })).toContain('notes.md');
+    // 明确指定了系统数据目录还是能看
+    expect(await run('list_files', { dir: '~/Library/Caches' })).toContain('发票.txt');
+  });
+
+  it('改电脑上的文件：「自动」也要先问，按文件记住；能撤销', async () => {
+    const { home, changes, asked, run } = computer();
+    const out = await run('edit_file', { path: '~/Downloads/notes.md', old_text: '发票在文稿里', new_text: '发票在 ~/Documents/报销' });
+    expect(out).toContain('已修改');
+    const req = asked[0];
+    expect(req).toMatchObject({ kind: 'file_write', outside: true });
+    expect(needsApproval('auto', req)).toBe(true);
+    expect(needsApproval('full', req)).toBe(false);
+    const [c] = changes.list('s1');
+    expect(c.canRevert).toBe(true);
+    changes.revert(c.id);
+    expect(readFileSync(join(home, 'Downloads', 'notes.md'), 'utf-8')).toContain('发票在文稿里');
+  });
+
+  it('命令默认在主目录执行；提到密钥位置的命令只读也要先问', async () => {
+    expect(isSafeCommand('ls Documents')).toBe(true);
+    for (const c of ['cat .ssh/id_ed25519', 'ls .aws', 'cat id_rsa', 'cat .env', 'type server.pem', 'ls "Library/Application Support/Google/Chrome/Default/Login Data"']) expect(isSafeCommand(c), c).toBe(false);
+    const { asked, run } = computer();
+    const out = await run('run_command', { command: WIN ? 'Get-ChildItem -Name' : 'ls', reason: '看看主目录' });
+    expect(out).toContain('Documents');
+    expect(asked[0]).toMatchObject({ kind: 'command', cwd: WIN ? expect.any(String) : '~' });
+  });
+
+  it('提示词里说明可以直接用电脑', () => {
+    const p = buildSystemPrompt({ vaultConnected: true, webSearch: false, computer: { home: '/Users/a', shell: 'zsh', os: 'macOS' } });
+    expect(p).toContain('## 用户的电脑');
+    expect(p).toContain('~/Downloads');
   });
 });
 

@@ -7,15 +7,16 @@ export type ApprovalRequest =
   | { kind: 'edit_note'; path: string; summary: string; reason: string; diff: string; isNew: boolean }
   /** 调用 MCP 工具；path 是「mcp:服务/工具」，用来记住本次对话已放行；required：这个服务设了「调用前确认」 */
   | { kind: 'mcp_tool'; path: string; server: string; tool: string; description: string; args: string; required: boolean }
-  /** 新建或修改工作文件夹里的文件 */
-  | { kind: 'file_write'; path: string; summary: string; diff: string; isNew: boolean }
+  /** 新建或修改文件；outside：不在用户选的工作文件夹里（没有绑定文件夹的对话改电脑上的文件） */
+  | { kind: 'file_write'; path: string; summary: string; diff: string; isNew: boolean; outside?: boolean }
   /** 在工作文件夹里执行命令；prefix 是「不再询问」记住的范围，比如 npm test */
   | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string }
   /** 打开一个地址里夹带了大段内容的网页；path 是「fetch:域名」，记住时按域名；why 是为什么要问 */
   | { kind: 'fetch_url'; url: string; host: string; path: string; why: string };
 
 /**
- * 审批方式：ask 每次问我（只有读不问）；auto 自动（改工作文件夹里的文件、只读命令不问，其余照旧问）；
+ * 审批方式：ask 每次问我（只有读不问）；auto 自动（改工作文件夹里的文件、只读命令不问，其余照旧问，
+ * 包括改文件夹以外的文件）；
  * full 完全放行（什么都不问）。
  */
 export type ApprovalMode = 'ask' | 'auto' | 'full';
@@ -27,19 +28,19 @@ export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean
   switch (req.kind) {
     case 'edit_note': return true;
     case 'mcp_tool': return mode === 'ask' || req.required;
-    case 'file_write': return mode === 'ask';
+    case 'file_write': return mode === 'ask' || !!req.outside;
     case 'command': return mode === 'ask' || !isSafeCommand(req.command);
     case 'fetch_url': return true;
   }
 }
 
-/** 「本次对话内不再询问」记住什么：笔记按路径，MCP 按工具，改文件是整个文件夹，命令按开头；连在一起的复合命令不记 */
+/** 「本次对话内不再询问」记住什么：笔记按路径，MCP 按工具，改文件是整个文件夹（文件夹以外按文件），命令按开头；连在一起的复合命令不记 */
 function rememberKey(req: ApprovalRequest): string | null {
   switch (req.kind) {
     case 'edit_note':
     case 'mcp_tool':
     case 'fetch_url': return `${req.kind}:${req.path}`;
-    case 'file_write': return 'file_write:*';
+    case 'file_write': return req.outside ? `file_write:${req.path}` : 'file_write:*';
     case 'command': return /[;&|<>`$\n\r]/.test(req.command) ? null : `command:${commandPrefix(req.command)}`;
   }
 }

@@ -64,7 +64,7 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
     }
   });
   const changes = new Changes(store.db);
-  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, skills, mcp, schedules: scheduler, changes, onTurnEnd: (id) => background.touch(id) });
+  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, skills, mcp, schedules: scheduler, changes, dataDir: dir, onTurnEnd: (id) => background.touch(id) });
   mcp.start();
   scheduler.start();
   for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => void mcp.close().finally(() => process.exit(0)));

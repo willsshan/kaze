@@ -134,6 +134,9 @@ export function splitArgs(cmd: string): string[] {
   return out;
 }
 
+/** 提到存密码、密钥、浏览器数据的位置的命令（cat .ssh/id_rsa 之类），只读也要先问 */
+const SENSITIVE = /(^|[\s'"\\/=])\.(ssh|gnupg|aws|azure|kube|docker|netrc|git-credentials|npmrc|pypirc)\b|\.config[\\/](gh|gcloud)\b|keychains?\b|cookies|credentials|login data|user data|\bid_(rsa|ed25519|ecdsa|dsa)\b|\.(pem|p12|pfx|key)\b|\.env\b/i;
+
 /**
  * 只读、只看文件夹里面的命令：ls、cat、grep、git status / diff / log 之类，以及「程序 --version」。
  * 带管道、重定向、分号、变量展开的，涉及文件夹以外路径（绝对路径、~、..）的，一律不算。
@@ -141,6 +144,7 @@ export function splitArgs(cmd: string): string[] {
 export function isSafeCommand(command: string): boolean {
   const cmd = command.trim();
   if (!cmd || /[;&|<>`$\n\r(){}]/.test(cmd)) return false;
+  if (SENSITIVE.test(cmd)) return false;
   const args = splitArgs(cmd);
   if (!args.length) return false;
   if (args.some((a) => /^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(a) || /(^|[\\/])\.\.([\\/]|$)/.test(a))) return false;

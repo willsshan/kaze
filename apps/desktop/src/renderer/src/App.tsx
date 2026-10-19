@@ -360,7 +360,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
     setDetail(d);
     setTurns(m);
     setLoaded(true);
-    if (d.workspace) loadChanges();
+    loadChanges();
   }, [sessionId, loadChanges]);
 
   useEffect(() => {
@@ -612,7 +612,7 @@ function Chat({ sessionId, autoSend, onAutoSent, onTurnDone, focus, onFocusDone 
         </div>
       </div>
       {approval && (approval.kind === 'file_write' || approval.kind === 'command'
-        ? <WorkspaceApproval req={approval} folder={folderName(detail?.workspace ?? '')} onAnswer={(a, r) => void answer(a, r)} />
+        ? <WorkspaceApproval req={approval} folder={detail?.workspace ? folderName(detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
         : <ApprovalDialog req={approval} onAnswer={(a, r) => void answer(a, r)} />)}
       {showChanges && <ChangesDialog changes={changes} onClose={() => setShowChanges(false)} onView={setViewing} onRevert={(id) => void revertChange(id)} />}
       {viewing !== null && <DiffDialog changeId={viewing} change={changeMap.get(viewing)} onClose={() => setViewing(null)} onRevert={() => { void revertChange(viewing); setViewing(null); }} />}

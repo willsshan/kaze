@@ -48,8 +48,13 @@ export class Changes {
     return r && toChange(r);
   }
 
+  /** 记录里的路径是文件夹里的相对路径，或整台电脑模式下的 ~/… 和绝对路径，都按整台电脑模式解析 */
+  private ws(c: Change): Workspace {
+    return new Workspace(c.root, { computer: true });
+  }
+
   private current(c: Change): string | null {
-    const abs = new Workspace(c.root).resolve(c.path).abs;
+    const abs = this.ws(c).resolve(c.path).abs;
     return existsSync(abs) ? readFileSync(abs, 'utf-8') : null;
   }
 
@@ -85,7 +90,7 @@ export class Changes {
     const c = this.get(id);
     if (!c) throw new WorkspaceError('没有这条改动');
     if (c.revertedAt) throw new WorkspaceError('这条改动已经撤销过了');
-    const ws = new Workspace(c.root);
+    const ws = this.ws(c);
     const { abs } = ws.resolve(c.path);
     if (this.current(c) !== c.after) {
       throw new WorkspaceError(`${c.path} 在这之后又被改过了，不能直接撤销。如果是 Kaze 后面又改了它，先撤销后面那次`);

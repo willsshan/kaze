@@ -8,7 +8,7 @@ export const folderName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() 
 
 export const APPROVAL: Record<ApprovalMode, { label: string; hint: string }> = {
   ask: { label: '每次问我', hint: '只有看文件不问；改文件、执行命令、改你的笔记、用外部工具之前都先问你' },
-  auto: { label: '自动', hint: '在文件夹里改文件、执行只看不改的命令（ls、git status…）不问；其他命令和改你的笔记照旧先问。改过的文件都能撤销' },
+  auto: { label: '自动', hint: '看文件、执行只看不改的命令（ls、git status…）不问，在你选的文件夹里改文件也不问；其他命令、改文件夹以外的文件和你的笔记照旧先问。改过的文件都能撤销' },
   full: { label: '完全放行', hint: '什么都不问，Kaze 可以直接执行任何命令。只在你信任这次任务时用' },
 };
 const MODES: ApprovalMode[] = ['ask', 'auto', 'full'];
@@ -207,7 +207,8 @@ export function ChangesDialog({ changes, onClose, onView, onRevert }: {
 
 /** 改文件、执行命令的确认弹窗 */
 export function WorkspaceApproval({ req, folder, onAnswer }: {
-  req: Extract<ApprovalEvent, { kind: 'file_write' | 'command' }>; folder: string;
+  /** folder：对话绑定的文件夹名；null 是没有绑定文件夹（直接用电脑） */
+  req: Extract<ApprovalEvent, { kind: 'file_write' | 'command' }>; folder: string | null;
   onAnswer: (approve: boolean, remember: boolean) => void;
 }) {
   const [remember, setRemember] = useState(false);
@@ -222,7 +223,7 @@ export function WorkspaceApproval({ req, folder, onAnswer }: {
             </div>
             <div>
               <div className="dialog-title">Kaze 想执行一条命令</div>
-              <div className="muted small">在 <code>{folder}{req.cwd !== '.' ? `/${req.cwd}` : ''}</code> 里执行</div>
+              <div className="muted small">在 <code>{folder === null ? req.cwd : `${folder}${req.cwd !== '.' ? `/${req.cwd}` : ''}`}</code> 里执行</div>
             </div>
           </div>
           {req.reason && <p className="approval-reason">{req.reason}</p>}
@@ -254,14 +255,14 @@ export function WorkspaceApproval({ req, folder, onAnswer }: {
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
           </div>
           <div>
-            <div className="dialog-title">{req.isNew ? 'Kaze 想新建一个文件' : 'Kaze 想修改一个文件'}</div>
+            <div className="dialog-title">{req.isNew ? `Kaze 想${req.outside ? '在你的电脑上' : ''}新建一个文件` : `Kaze 想修改${req.outside ? '你电脑上的' : '一个'}文件`}</div>
             <div className="muted"><code>{req.path}</code></div>
           </div>
         </div>
         <Diff text={req.diff} />
         <label className="check">
           <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-          本次对话内改这个文件夹里的文件都不再询问
+          {req.outside ? '本次对话内改这个文件不再询问' : '本次对话内改这个文件夹里的文件都不再询问'}
         </label>
         <div className="dialog-foot">
           <span className="muted small">允许后也能在对话里撤销</span>

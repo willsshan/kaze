@@ -1,5 +1,6 @@
 // 对话运行时：每个会话一个 Pi Agent，负责恢复历史、流式输出、落库和记账。
 import { existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { Agent, type AgentEvent, type AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
@@ -17,7 +18,7 @@ import { estimateTokens } from '../memory/memory.ts';
 import type { Skills } from '../skills/skills.ts';
 import type { McpManager } from '../mcp/mcp.ts';
 import type { Schedule, Scheduler } from '../schedule/schedule.ts';
-import { Workspace, projectInstructions } from '../workspace/workspace.ts';
+import { Workspace, projectInstructions, sensitivePaths } from '../workspace/workspace.ts';
 import { workspaceTools, type Activity } from '../workspace/tools.ts';
 import { shellFor } from '../workspace/command.ts';
 import type { Changes } from '../workspace/changes.ts';
@@ -60,6 +61,8 @@ export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron' };
 export type RuntimeDeps = {
   gateway: ModelGateway; store: Store; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals; memory: MemoryService;
   skills?: Skills; mcp?: McpManager; schedules?: Scheduler; changes?: Changes;
+  /** Kaze 自己的数据目录：Kaze 看电脑上的文件时不能碰（里面有对话库和加密的密钥） */
+  dataDir?: string;
   /** 每轮对话结束后调用（后台复盘据此排队） */
   onTurnEnd?: (sessionId: string) => void;
 };
@@ -100,10 +103,18 @@ export class Runtime {
       return live.unattended ? Promise.resolve(false) : this.deps.approvals.request(sessionId, req, (e) => live.emit(e), signal);
     };
     // 绑定了工作文件夹：多一组看文件、改文件、执行命令的工具；文件夹不在了就只在提示词里说明
+    // 没有绑定文件夹：整台电脑模式，从主目录开始，存密码、密钥的地方不碰
+    const deny = sensitivePaths(homedir(), this.deps.dataDir ? [this.deps.dataDir] : []);
     let workspace: Workspace | null = null;
     if (session?.workspace) {
       try {
-        workspace = new Workspace(session.workspace);
+        workspace = new Workspace(session.workspace, { deny });
+      } catch {
+        workspace = null;
+      }
+    } else {
+      try {
+        workspace = new Workspace(homedir(), { computer: true, deny });
       } catch {
         workspace = null;
       }
@@ -138,6 +149,7 @@ export class Runtime {
               ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace) }
               : { root: session.workspace, name: session.workspace, shell: '', missing: true }
             : undefined,
+          computer: !session?.workspace && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
         }, this.snapshot(sessionId, day)),
         tools,
         model: this.gateway.resolveRef(session?.model ?? null),
@@ -408,4 +420,9 @@ function textOf(content: unknown): string {
 
 function sumUsage(a: NonNullable<DisplayMessage['usage']>, b: NonNullable<DisplayMessage['usage']>) {
   return { input: a.input + b.input, cacheRead: a.cacheRead + b.cacheRead, output: a.output + b.output, costUsd: a.costUsd + b.costUsd };
+}
+
+/** 给模型看的系统名称 */
+function osName(): string {
+  return process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
 }

@@ -1,10 +1,13 @@
-// 对话绑定了工作文件夹时多出来的工具：浏览、找文件、搜内容、读、改、执行命令。
+// 看文件、改文件、执行命令的工具：对话绑定了工作文件夹时限定在文件夹里，没绑定时用整台电脑。
+// 浏览、找文件、搜内容、读（Word、PDF、Excel 转成文字读）、改、执行命令。
 // 改文件和执行命令先过审批（由审批方式决定问不问），改过的文件记进 workspace_changes，可以撤销。
 import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import { unifiedDiff } from '../vault/journal.ts';
 import type { ApprovalRequest } from '../agent/approvals.ts';
+import { existsSync } from 'node:fs';
 import { WorkspaceError, type Workspace } from './workspace.ts';
+import { DOCUMENT_EXT, readDocument } from './documents.ts';
 import { countDiff, type Changes } from './changes.ts';
 import { commandPrefix, runCommand, shellFor } from './command.ts';
 
@@ -29,6 +32,7 @@ const DEFAULT_TIMEOUT = 120;
 const MAX_TIMEOUT = 600;
 /** 界面上的命令输出只留最后这么多 */
 const UI_OUTPUT = 20_000;
+const READ_ONLY_DOC = 'Word、PDF、Excel 只能读、不能直接改（改了格式会坏）。可以把整理好的内容写成新的 .md 或 .csv 文件，或者告诉用户怎么改';
 
 const text = (t: string, details: unknown = null): AgentToolResult<unknown> => ({ content: [{ type: 'text', text: t }], details });
 
@@ -44,6 +48,11 @@ const withEol = (text: string, crlf: boolean) => (crlf ? text.replace(/\r?\n/g, 
 
 export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
   const ws = ctx.workspace;
+  // 整台电脑模式（没有绑定文件夹的对话）和文件夹模式，工具一样，说明不一样
+  const pc = ws.computer;
+  const PLACE = pc ? '电脑上' : '工作文件夹里';
+  const PATH = pc ? '文件路径：~/…、绝对路径，或相对主目录的路径' : '相对工作文件夹的路径';
+  const DIR = pc ? '目录：~/…、绝对路径，或相对主目录的路径；不填是主目录（范围很大，尽量指定）' : '相对工作文件夹的子目录，不填是根目录';
 
   /** 改文件的公共部分：审批 → 写入 → 记改动 */
   const save = async (
@@ -53,7 +62,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     if (blocked) return text(blocked);
     if (before === after) return text(`${rel} 的内容没有变化，没有写入。`);
     const diff = unifiedDiff(rel, before, after);
-    const ok = await ctx.confirm({ kind: 'file_write', path: rel, summary, diff, isNew: before === null }, signal);
+    const ok = await ctx.confirm({ kind: 'file_write', path: rel, summary, diff, isNew: before === null, outside: pc }, signal);
     if (!ok) return text(`用户没有同意修改 ${rel}，这次没有改。停下来告诉用户你本来打算怎么改，不要换别的办法绕过去。`, { approved: false });
     ws.writeRaw(abs, after);
     const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: rel, before, after });
@@ -66,9 +75,11 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     tool({
       name: 'list_files',
       label: '浏览文件夹',
-      description: '列出工作文件夹（或其中某个子目录）里的文件和子目录，子目录以 / 结尾。会跳过 node_modules、.git 和 .gitignore 里忽略的内容。',
+      description: pc
+        ? '列出电脑上某个目录里的文件和子目录，子目录以 / 结尾。会跳过隐藏文件、node_modules 这类依赖和系统数据目录。'
+        : '列出工作文件夹（或其中某个子目录）里的文件和子目录，子目录以 / 结尾。会跳过 node_modules、.git 和 .gitignore 里忽略的内容。',
       parameters: Type.Object({
-        dir: Type.Optional(Type.String({ description: '相对工作文件夹的子目录，不填是根目录' })),
+        dir: Type.Optional(Type.String({ description: DIR })),
         depth: Type.Optional(Type.Number({ description: '往下看几层，默认 2，最多 6' })),
       }),
       execute: async ({ dir, depth }) => text(ws.list(dir ?? '', depth ?? 2)),
@@ -76,44 +87,54 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     tool({
       name: 'find_files',
       label: '找文件',
-      description: '按通配符找文件，返回相对路径。不带 / 的模式只比文件名、匹配所有层级（比如 *.ts、*config*）；带 / 的比相对路径（比如 src/**/*.test.ts）。',
+      description: pc
+        ? '按通配符在电脑上找文件。不带 / 的模式只比文件名、匹配所有层级（比如 *.pdf、*发票*）；带 / 的比相对 dir 的路径。用户说的是某类文件时，先猜可能在的目录（文稿、桌面、下载）再找，比从主目录全找快。'
+        : '按通配符找文件，返回相对路径。不带 / 的模式只比文件名、匹配所有层级（比如 *.ts、*config*）；带 / 的比相对路径（比如 src/**/*.test.ts）。',
       parameters: Type.Object({
         pattern: Type.String({ description: '通配符，支持 * ? ** {a,b}' }),
-        dir: Type.Optional(Type.String({ description: '只在这个子目录里找' })),
+        dir: Type.Optional(Type.String({ description: pc ? `只在这个目录里找。${DIR}` : '只在这个子目录里找' })),
       }),
       execute: async ({ pattern, dir }) => {
-        const { files, more } = ws.find(pattern, dir ?? '');
-        if (!files.length) return text(`没有找到匹配 ${pattern} 的文件。`);
-        return text(files.join('\n') + (more ? `\n…还有 ${more} 个，换个更具体的模式` : ''));
+        const { files, more, partial } = ws.find(pattern, dir ?? '');
+        const note = partial ? '\n…范围太大，只看了一部分。指定一个更具体的目录再找' : '';
+        if (!files.length) return text(`没有找到匹配 ${pattern} 的文件。${note}`);
+        return text(files.join('\n') + (more ? `\n…还有 ${more} 个，换个更具体的模式` : '') + note);
       },
     }),
     tool({
       name: 'grep',
       label: '搜索内容',
-      description: '在工作文件夹的文本文件里搜索（正则表达式），返回「路径:行号: 这一行」。可以限定子目录或文件，或者用通配符筛文件。',
+      description: `在${PLACE}的文本文件里搜索（正则表达式），返回「路径:行号: 这一行」。可以限定目录或文件，或者用通配符筛文件。只搜纯文本文件，Word、PDF、Excel 里的内容要用 read_file 读。${pc ? '尽量指定目录，从主目录全搜很慢。' : ''}`,
       parameters: Type.Object({
         pattern: Type.String({ description: '正则表达式，比如 function\\s+login 或 TODO' }),
-        path: Type.Optional(Type.String({ description: '只搜这个子目录或文件' })),
+        path: Type.Optional(Type.String({ description: pc ? `只搜这个目录或文件。${DIR}` : '只搜这个子目录或文件' })),
         glob: Type.Optional(Type.String({ description: '只搜匹配的文件，比如 *.py' })),
         ignore_case: Type.Optional(Type.Boolean({ description: '不区分大小写' })),
       }),
       execute: async ({ pattern, path, glob, ignore_case }) => {
-        const { hits, files, more } = ws.grep(pattern, { path, glob, ignoreCase: ignore_case });
-        if (!hits.length) return text(`没有搜到 ${pattern}。`);
-        return text(`${files} 个文件里搜到 ${hits.length}${more ? '+' : ''} 处：\n${hits.join('\n')}${more ? '\n…结果太多，只列了前面的，可以缩小范围' : ''}`);
+        const { hits, files, more, partial } = ws.grep(pattern, { path, glob, ignoreCase: ignore_case });
+        const note = partial ? '\n…范围太大，只搜了一部分文件。指定一个更具体的目录再搜' : '';
+        if (!hits.length) return text(`没有搜到 ${pattern}。${note}`);
+        return text(`${files} 个文件里搜到 ${hits.length}${more ? '+' : ''} 处：\n${hits.join('\n')}${more ? '\n…结果太多，只列了前面的，可以缩小范围' : ''}${note}`);
       },
     }),
     tool({
       name: 'read_file',
       label: '读文件',
-      description: `读工作文件夹里的文本文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读，一次最多 ${READ_LINES} 行。`,
+      description:
+        `读${PLACE}的文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读，一次最多 ${READ_LINES} 行。` +
+        'Word（.docx）、PDF、Excel（.xlsx / .xls / .ods）也能读，会转成文字：Word 保留标题、列表和表格，PDF 按页分开，Excel 每个工作表一节、每行逗号分隔。这些格式只能读、不能改。',
       parameters: Type.Object({
-        path: Type.String({ description: '相对工作文件夹的路径' }),
+        path: Type.String({ description: PATH }),
         offset: Type.Optional(Type.Number({ description: '从第几行开始（从 1 数），默认 1' })),
         limit: Type.Optional(Type.Number({ description: `读多少行，默认 ${READ_LINES}` })),
       }),
       execute: async ({ path, offset, limit }) => {
-        const f = ws.read(path);
+        let f: { rel: string; text: string } | null;
+        if (DOCUMENT_EXT.test(path)) {
+          const { abs, rel } = ws.resolve(path);
+          f = existsSync(abs) ? { rel, text: await readDocument(abs) } : null;
+        } else f = ws.read(path);
         if (!f) throw new WorkspaceError(`没有这个文件：${path}`);
         const lines = f.text.split('\n');
         const start = Math.max(1, Math.floor(offset ?? 1));
@@ -137,15 +158,16 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       name: 'edit_file',
       label: '改文件',
       description:
-        '修改工作文件夹里的文件：把 old_text 换成 new_text。old_text 要从文件里原样复制（不带行号），而且在文件里只出现一次——不唯一就多带几行上下文；' +
-        '要全部替换就设 replace_all。改之前先用 read_file 读过。',
+        `修改${PLACE}的文件：把 old_text 换成 new_text。old_text 要从文件里原样复制（不带行号），而且在文件里只出现一次——不唯一就多带几行上下文；` +
+        `要全部替换就设 replace_all。改之前先用 read_file 读过。${pc ? '每次都会先请用户确认。' : ''}`,
       parameters: Type.Object({
-        path: Type.String({ description: '相对工作文件夹的路径' }),
+        path: Type.String({ description: PATH }),
         old_text: Type.String({ description: '要被替换的原文' }),
         new_text: Type.String({ description: '替换成的新内容' }),
         replace_all: Type.Optional(Type.Boolean({ description: '替换所有出现的地方' })),
       }),
       execute: async ({ path, old_text, new_text, replace_all }, signal, id) => {
+        if (DOCUMENT_EXT.test(path)) throw new WorkspaceError(READ_ONLY_DOC);
         const f = ws.read(path);
         if (!f) throw new WorkspaceError(`没有这个文件：${path}。新建文件用 write_file`);
         const oldText = old_text.replace(/\r\n?/g, '\n');
@@ -161,12 +183,13 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     tool({
       name: 'write_file',
       label: '写文件',
-      description: '新建文件，或者用新内容整篇覆盖已有文件（需要的上层目录会自动建好）。只改一部分时用 edit_file。',
+      description: `新建文件，或者用新内容整篇覆盖已有文件（需要的上层目录会自动建好）。只改一部分时用 edit_file。${pc ? '每次都会先请用户确认。' : ''}`,
       parameters: Type.Object({
-        path: Type.String({ description: '相对工作文件夹的路径' }),
+        path: Type.String({ description: PATH }),
         content: Type.String({ description: '文件的完整内容' }),
       }),
       execute: async ({ path, content }, signal, id) => {
+        if (DOCUMENT_EXT.test(path)) throw new WorkspaceError(READ_ONLY_DOC);
         const { abs, rel } = ws.resolve(path);
         const f = ws.read(path);
         const after = withEol(content.replace(/\r\n?/g, '\n'), f?.crlf ?? false);
@@ -177,12 +200,12 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       name: 'run_command',
       label: '执行命令',
       description:
-        `在工作文件夹里执行一条命令（${shellFor('').name}），返回输出和退出码。没有输入（不能交互），默认 ${DEFAULT_TIMEOUT} 秒超时，最长 ${MAX_TIMEOUT} 秒。` +
+        `${pc ? '在电脑上' : '在工作文件夹里'}执行一条命令（${shellFor('').name}），返回输出和退出码。没有输入（不能交互），默认 ${DEFAULT_TIMEOUT} 秒超时，最长 ${MAX_TIMEOUT} 秒。` +
         '适合跑测试、构建、git 查看、执行脚本；不要启动一直运行的服务（开发服务器、watch 模式）。',
       parameters: Type.Object({
         command: Type.String({ description: '要执行的命令' }),
         reason: Type.String({ description: '一句话说明为什么要执行，用户确认时会看到' }),
-        cwd: Type.Optional(Type.String({ description: '在哪个子目录执行，不填是工作文件夹根目录' })),
+        cwd: Type.Optional(Type.String({ description: pc ? `在哪个目录执行。${DIR.replace('（范围很大，尽量指定）', '')}` : '在哪个子目录执行，不填是工作文件夹根目录' })),
         timeout_seconds: Type.Optional(Type.Number({ description: `超时秒数，默认 ${DEFAULT_TIMEOUT}` })),
       }),
       execute: async ({ command, reason, cwd, timeout_seconds }, signal, id, onUpdate) => {
