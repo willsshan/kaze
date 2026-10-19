@@ -78,6 +78,12 @@ export function createApp(deps: AppDeps) {
       usage: store.sessionUsage(s.id),
     });
   });
+  app.delete('/sessions/:id', (c) => {
+    const id = c.req.param('id');
+    if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);
+    const err = runtime.deleteSession(id);
+    return err ? c.json({ error: err }, 409) : c.json({ ok: true });
+  });
   // 这个对话的审批方式，立刻生效（包括正在等的下一次操作）
   app.put('/sessions/:id/approval', async (c) => {
     const id = c.req.param('id');

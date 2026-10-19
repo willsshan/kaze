@@ -19,6 +19,8 @@ export function openDb(path = ':memory:'): DB {
   const db = new Sqlite(path);
   if (path !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
+  // 删掉的对话、笔记在数据库文件里清零，不留在空闲页里
+  db.exec('PRAGMA secure_delete = ON');
   return db;
 }
 

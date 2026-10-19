@@ -1,5 +1,7 @@
 // 用户设置：存在应用数据目录的 config.json。API Key 不在这里，见 secrets。
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+// MCP 服务的环境变量和请求头里常有 Token，存盘时用桌面端从系统钥匙串取出的密钥（KAZE_CONFIG_KEY）加密。
+import { chmodSync, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
 export type LogicalModel = 'kaze-main' | 'kaze-small';
@@ -77,10 +79,16 @@ export class ConfigStore {
   private readonly file: string;
   private value: Config;
 
-  constructor(dir: string) {
+  constructor(dir: string, private readonly key: Buffer | null = configKey()) {
     this.file = join(dir, 'config.json');
     const saved = existsSync(this.file) ? (JSON.parse(readFileSync(this.file, 'utf-8')) as Partial<Config>) : {};
     this.value = { ...DEFAULT_CONFIG, ...saved, models: { ...DEFAULT_CONFIG.models, ...saved.models } };
+    this.value.mcp = this.value.mcp.map((m) => mapSecrets(m, (v) => this.open(v)));
+    if (existsSync(this.file)) {
+      chmodSync(this.file, 0o600);
+      // 以前明文存的 Token，有了密钥就加密重存一遍
+      if (this.key && this.value.mcp.some((m) => [m.env, m.headers].some((r) => r && Object.values(r).some((v) => !v.startsWith(SEALED))))) this.save();
+    }
   }
 
   get(): Config {
@@ -89,11 +97,54 @@ export class ConfigStore {
 
   update(patch: Partial<Config>): Config {
     this.value = { ...this.value, ...patch, models: { ...this.value.models, ...patch.models } };
-    const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.value, null, 2));
-    renameSync(tmp, this.file);
+    this.save();
     return this.get();
   }
+
+  private save() {
+    const onDisk = { ...this.value, mcp: this.value.mcp.map((m) => mapSecrets(m, (v) => this.seal(v))) };
+    const tmp = `${this.file}.tmp`;
+    writeFileSync(tmp, JSON.stringify(onDisk, null, 2), { mode: 0o600 });
+    renameSync(tmp, this.file);
+  }
+
+  /** 加密一个值：enc:v1:<base64(iv | tag | 密文)>，AES-256-GCM。没有密钥（单独跑 Core 时）就原样存 */
+  private seal(v: string): string {
+    if (!this.key || v.startsWith(SEALED)) return v;
+    const iv = randomBytes(12);
+    const c = createCipheriv('aes-256-gcm', this.key, iv);
+    const body = Buffer.concat([c.update(v, 'utf8'), c.final()]);
+    return SEALED + Buffer.concat([iv, c.getAuthTag(), body]).toString('base64');
+  }
+
+  private open(v: string): string {
+    if (!v.startsWith(SEALED)) return v;
+    if (!this.key) return v;
+    try {
+      const raw = Buffer.from(v.slice(SEALED.length), 'base64');
+      const d = createDecipheriv('aes-256-gcm', this.key, raw.subarray(0, 12));
+      d.setAuthTag(raw.subarray(12, 28));
+      return Buffer.concat([d.update(raw.subarray(28)), d.final()]).toString('utf8');
+    } catch {
+      // 钥匙串里的密钥换了：解不开，保持原样，用户在「技能与工具」里重新填
+      console.error('[kaze] MCP 配置里有一个值解密失败');
+      return v;
+    }
+  }
+}
+
+const SEALED = 'enc:v1:';
+
+/** 桌面端传进来的配置加密密钥（64 位十六进制） */
+function configKey(): Buffer | null {
+  const hex = process.env.KAZE_CONFIG_KEY;
+  return hex && /^[0-9a-f]{64}$/i.test(hex) ? Buffer.from(hex, 'hex') : null;
+}
+
+/** 对 MCP 配置里的环境变量值和请求头值逐个做转换 */
+function mapSecrets(m: McpServerConfig, f: (v: string) => string): McpServerConfig {
+  const map = (r?: Record<string, string>) => (r ? Object.fromEntries(Object.entries(r).map(([k, v]) => [k, f(v)])) : r);
+  return { ...m, ...(m.env ? { env: map(m.env) } : {}), ...(m.headers ? { headers: map(m.headers) } : {}) };
 }
 
 /** API Key 由桌面端用系统钥匙串解密后通过环境变量传进来；开发时读项目根目录的 .env。 */

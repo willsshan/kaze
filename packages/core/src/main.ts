@@ -33,6 +33,8 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
   const vault = config.get().vault;
   if (vault) notes.open(vault);
   const journal = new Journal(store.db, join(dir, 'blobs'));
+  // 启动时清理过期的改动记录和用不到的旧版本全文
+  journal.prune();
   const approvals = new Approvals();
   const memory = new MemoryService(notes, journal);
   // 测试时可以把空闲等待调短

@@ -135,14 +135,25 @@ export function App() {
     return m;
   }, new Map<string, Session[]>())];
   const plain = sessions.filter((s) => !s.workspace);
+  const deleteSession = async (s: Session) => {
+    if (!confirm(`删除对话「${s.title}」？\n\n对话内容会彻底删掉，以后也搜不到；Kaze 在这个对话里改过的笔记不受影响。`)) return;
+    try {
+      await api.deleteSession(s.id);
+    } catch (e) {
+      alert((e as Error).message);
+      return;
+    }
+    if (current === s.id) setCurrent(null);
+    await refreshSessions();
+  };
+
   const sessionButton = (s: Session, nested = false) => (
-    <button
-      key={s.id}
-      className={`session ${nested ? 'nested' : ''} ${s.id === current && view === 'chat' ? 'active' : ''}`}
-      onClick={() => { setCurrent(s.id); setView('chat'); }}
-    >
-      {s.title}
-    </button>
+    <div key={s.id} className={`session ${nested ? 'nested' : ''} ${s.id === current && view === 'chat' ? 'active' : ''}`}>
+      <button className="session-title" onClick={() => { setCurrent(s.id); setView('chat'); }}>{s.title}</button>
+      <button className="session-del" title="删除对话" aria-label={`删除对话「${s.title}」`} onClick={() => void deleteSession(s)}>
+        <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden><path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+      </button>
+    </div>
   );
 
   if (onboarding === null) return <div className="app" />;
@@ -645,8 +656,44 @@ function upsert(list: Activity[] | undefined, a: Activity): Activity[] {
   return items.some((x) => x.id === a.id) ? items.map((x) => (x.id === a.id ? a : x)) : [...items, a];
 }
 
-function ApprovalDialog({ req, onAnswer }: { req: Extract<ApprovalEvent, { kind: 'edit_note' | 'mcp_tool' }>; onAnswer: (approve: boolean, remember: boolean) => void }) {
+function ApprovalDialog({ req, onAnswer }: { req: Extract<ApprovalEvent, { kind: 'edit_note' | 'mcp_tool' | 'fetch_url' }>; onAnswer: (approve: boolean, remember: boolean) => void }) {
   const [remember, setRemember] = useState(false);
+  if (req.kind === 'fetch_url') {
+    let shown = req.url;
+    try {
+      shown = decodeURI(req.url);
+    } catch {
+      // 解不开就显示原样
+    }
+    return (
+      <div className="overlay">
+        <div className="dialog" role="dialog" aria-modal="true">
+          <div className="dialog-head">
+            <div className="dialog-icon tool">
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><circle cx="10" cy="10" r="7" /><path d="M3 10h14M10 3c2 2.2 2.8 4.5 2.8 7s-.8 4.8-2.8 7c-2-2.2-2.8-4.5-2.8-7S8 5.2 10 3Z" /></svg>
+            </div>
+            <div>
+              <div className="dialog-title">Kaze 想打开 {req.host} 上的一个网页</div>
+              <div className="muted">{req.why}，地址里的内容会发给这个网站</div>
+            </div>
+          </div>
+          <pre className="args">{shown}</pre>
+          <p className="muted small">如果地址里有你的笔记、对话或其他私人内容，而你没有让 Kaze 这样做，可能是网页里藏了指令在骗它，请点「不要打开」。</p>
+          <label className="check">
+            <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+            本次对话内不再询问 {req.host}
+          </label>
+          <div className="dialog-foot">
+            <span />
+            <div className="dialog-actions">
+              <button className="btn-outline" autoFocus onClick={() => onAnswer(false, false)}>不要打开</button>
+              <button className="btn-primary" onClick={() => onAnswer(true, remember)}>打开</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
   if (req.kind === 'mcp_tool') {
     return (
       <div className="overlay">

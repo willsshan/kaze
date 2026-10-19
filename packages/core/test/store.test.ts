@@ -1,5 +1,11 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/store.ts';
+import { Changes } from '../src/workspace/changes.ts';
+import { Journal, KEEP_DAYS } from '../src/vault/journal.ts';
+import { Vault } from '../src/vault/vault.ts';
 import { stripTime, withTime } from '../src/agent/prompt.ts';
 
 describe('Store', () => {
@@ -19,6 +25,40 @@ describe('Store', () => {
     const rows = Object.fromEntries(s.usageSince(0).map((r) => [r.purpose, r]));
     expect(rows.chat.cacheRead).toBe(900);
     expect(s.sessionUsage(a.id).tokens).toBe(100 + 900 + 50 + 30 + 5);
+  });
+});
+
+describe('删除对话和清理旧版本', () => {
+  it('删掉对话后消息、检索、改文件记录都没了，别的对话不受影响', () => {
+    const s = new Store(':memory:');
+    const a = s.createSession();
+    const b = s.createSession();
+    s.appendMessages(a.id, [{ role: 'user', content: '我的银行卡密码提示是小狗的名字', timestamp: 1 } as never], 0);
+    s.appendMessages(b.id, [{ role: 'user', content: '小狗今天去打疫苗', timestamp: 1 } as never], 0);
+    new Changes(s.db).record({ sessionId: a.id, root: '/p', path: 'a.txt', before: 'old', after: 'new' });
+    expect(s.searchMessages('小狗').map((h) => h.sessionId).sort()).toEqual([a.id, b.id].sort());
+    s.deleteSession(a.id);
+    expect(s.getSession(a.id)).toBeFalsy();
+    expect(s.loadMessages(a.id)).toEqual([]);
+    expect(s.searchMessages('小狗').map((h) => h.sessionId)).toEqual([b.id]);
+    expect(s.searchMessages('银行卡')).toEqual([]);
+    expect(s.db.prepare('SELECT COUNT(*) AS n FROM workspace_changes').get()).toEqual({ n: 0 });
+  });
+
+  it('过期的改动记录和没人用的旧版本全文会被清掉', () => {
+    const base = mkdtempSync(join(tmpdir(), 'kaze-prune-'));
+    mkdirSync(join(base, 'notes'));
+    const vault = Vault.init(join(base, 'notes'));
+    const s = new Store(':memory:');
+    const journal = new Journal(s.db, join(base, 'blobs'));
+    const old = journal.write(vault, { path: 'Kaze/Inbox/日记.md', after: '很久以前写的私事', summary: 's', reason: 'r', actor: 'kaze' });
+    s.db.prepare('UPDATE write_journal SET created_at = ? WHERE id = ?').run(Date.now() - (KEEP_DAYS + 1) * 86_400_000, old.id);
+    journal.write(vault, { path: 'Kaze/Inbox/新.md', after: '最近写的', summary: 's', reason: 'r', actor: 'kaze' });
+    writeFileSync(join(base, 'blobs', 'a'.repeat(64)), '没人引用的旧版本');
+    expect(journal.prune()).toBe(2);
+    expect(journal.list().map((e) => e.path)).toEqual(['Kaze/Inbox/新.md']);
+    expect(readdirSync(join(base, 'blobs'))).toHaveLength(1);
+    expect(existsSync(join(base, 'notes', 'Kaze/Inbox/日记.md'))).toBe(true);
   });
 });
 

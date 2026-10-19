@@ -70,6 +70,7 @@ const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path
 export const api = {
   sessions: () => json<Session[]>('/sessions'),
   createSession: (workspace?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify(workspace ? { workspace } : {}) }),
+  deleteSession: (id: string) => json<{ ok: boolean }>(`/sessions/${id}`, { method: 'DELETE' }),
   setApproval: (id: string, mode: ApprovalMode) => json<{ ok: boolean }>(`/sessions/${id}/approval`, { method: 'PUT', body: JSON.stringify({ mode }) }),
   changes: (id: string) => json<ChangeSummary[]>(`/sessions/${id}/changes`),
   changeDiff: (id: number) => json<{ path: string; diff: string; isNew: boolean }>(`/changes/${id}`),

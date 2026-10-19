@@ -10,7 +10,9 @@ export type ApprovalRequest =
   /** 新建或修改工作文件夹里的文件 */
   | { kind: 'file_write'; path: string; summary: string; diff: string; isNew: boolean }
   /** 在工作文件夹里执行命令；prefix 是「不再询问」记住的范围，比如 npm test */
-  | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string };
+  | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string }
+  /** 打开一个地址里夹带了大段内容的网页；path 是「fetch:域名」，记住时按域名；why 是为什么要问 */
+  | { kind: 'fetch_url'; url: string; host: string; path: string; why: string };
 
 /**
  * 审批方式：ask 每次问我（只有读不问）；auto 自动（改工作文件夹里的文件、只读命令不问，其余照旧问）；
@@ -27,6 +29,7 @@ export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean
     case 'mcp_tool': return mode === 'ask' || req.required;
     case 'file_write': return mode === 'ask';
     case 'command': return mode === 'ask' || !isSafeCommand(req.command);
+    case 'fetch_url': return true;
   }
 }
 
@@ -34,7 +37,8 @@ export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean
 function rememberKey(req: ApprovalRequest): string | null {
   switch (req.kind) {
     case 'edit_note':
-    case 'mcp_tool': return `${req.kind}:${req.path}`;
+    case 'mcp_tool':
+    case 'fetch_url': return `${req.kind}:${req.path}`;
     case 'file_write': return 'file_write:*';
     case 'command': return /[;&|<>`$\n\r]/.test(req.command) ? null : `command:${commandPrefix(req.command)}`;
   }

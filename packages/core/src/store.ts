@@ -210,6 +210,28 @@ export class Store {
     this.db.prepare('UPDATE sessions SET title = ? WHERE id = ?').run(title, id);
   }
 
+  /**
+   * 删除一个对话：消息、检索索引、在工作文件夹里改文件的记录（存着改前改后的全文）一起删掉，
+   * 删掉的内容在数据库文件里也清零。改笔记的记录留着（改的是笔记本身，还能撤销），只是不再指向这个对话。
+   */
+  deleteSession(id: string) {
+    tx(this.db, () => {
+      const rows = this.db.prepare('SELECT id FROM message_index WHERE session_id = ?').all(id) as { id: number }[];
+      const unindex = this.db.prepare('DELETE FROM message_fts WHERE rowid = ?');
+      for (const r of rows) unindex.run(r.id);
+      for (const sql of [
+        'DELETE FROM message_index WHERE session_id = ?',
+        'DELETE FROM workspace_changes WHERE session_id = ?',
+        'DELETE FROM messages WHERE session_id = ?',
+        'UPDATE write_journal SET session_id = NULL WHERE session_id = ?',
+        'UPDATE schedules SET session_id = NULL WHERE session_id = ?',
+        'UPDATE schedules SET created_in = NULL WHERE created_in = ?',
+        'UPDATE usage SET session_id = NULL WHERE session_id = ?',
+        'DELETE FROM sessions WHERE id = ?',
+      ]) this.db.prepare(sql).run(id);
+    });
+  }
+
   loadMessages(sessionId: string): AgentMessage[] {
     return (this.db
       .prepare('SELECT json FROM messages WHERE session_id = ? ORDER BY seq')

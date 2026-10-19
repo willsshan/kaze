@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -72,6 +72,24 @@ describe('MCP', () => {
     expect(new ConfigStore(dir).get().mcp[1].headers).toEqual({ Authorization: 'Bearer x' });
     expect(() => mcp.importJson('{"a":1}')).toThrow('没有在这段配置里找到服务');
     expect(() => mcp.importJson('不是 json')).toThrow('JSON');
+  });
+
+  it('Token 加密存盘，读出来是原文；以前明文存的自动改成加密', () => {
+    const dir = tmp();
+    const key = Buffer.alloc(32, 7);
+    const server = { id: 'gh', name: 'GitHub', enabled: true, transport: 'stdio' as const, command: 'npx', env: { GITHUB_TOKEN: 'ghp_secret123' }, confirm: false };
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ mcp: [server] }));
+    expect(new ConfigStore(dir, key).get().mcp[0].env).toEqual({ GITHUB_TOKEN: 'ghp_secret123' });
+    const disk = readFileSync(join(dir, 'config.json'), 'utf-8');
+    expect(disk).not.toContain('ghp_secret123');
+    expect(disk).toContain('enc:v1:');
+    if (process.platform !== 'win32') expect(statSync(join(dir, 'config.json')).mode & 0o777).toBe(0o600);
+    const store = new ConfigStore(dir, key);
+    store.update({ mcp: [{ ...server, id: 'api', transport: 'http', url: 'https://x', headers: { Authorization: 'Bearer tok_9' } }] });
+    expect(readFileSync(join(dir, 'config.json'), 'utf-8')).not.toContain('tok_9');
+    expect(new ConfigStore(dir, key).get().mcp[0].headers).toEqual({ Authorization: 'Bearer tok_9' });
+    // 密钥不对：解不开就保持密文，不会崩
+    expect(new ConfigStore(dir, Buffer.alloc(32, 1)).get().mcp[0].headers?.Authorization).toMatch(/^enc:v1:/);
   });
 
   it('连接本地服务、列工具、调用、确认和报错', async () => {

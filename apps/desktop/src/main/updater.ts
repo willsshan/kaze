@@ -169,7 +169,8 @@ export class Updater {
 
   /** 打开 Release 页面（没有对应平台的安装包，或者用户想看完整说明） */
   openPage() {
-    if (this.state.info?.url) void shell.openExternal(this.state.info.url);
+    // 只打开 GitHub 的网页
+    if (this.state.info?.url.startsWith('https://github.com/')) void shell.openExternal(this.state.info.url);
   }
 
   /** 新版本已经装上了：清掉以前下载的安装包 */

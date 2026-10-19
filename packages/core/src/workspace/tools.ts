@@ -18,6 +18,8 @@ export type WorkspaceToolContext = {
   workspace: Workspace;
   changes: Changes;
   confirm: (req: ApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
+  /** 不许用改文件工具碰的文件（工作文件夹选的是笔记文件夹时，常驻记忆和技能说明）：返回拒绝的原因 */
+  protect?: (abs: string) => string | null;
 };
 
 const READ_LINES = 2_000;
@@ -47,6 +49,8 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
   const save = async (
     id: string, rel: string, abs: string, before: string | null, after: string, summary: string, signal?: AbortSignal,
   ): Promise<AgentToolResult<unknown>> => {
+    const blocked = ctx.protect?.(abs);
+    if (blocked) return text(blocked);
     if (before === after) return text(`${rel} 的内容没有变化，没有写入。`);
     const diff = unifiedDiff(rel, before, after);
     const ok = await ctx.confirm({ kind: 'file_write', path: rel, summary, diff, isNew: before === null }, signal);

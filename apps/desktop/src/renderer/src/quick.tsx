@@ -191,7 +191,7 @@ export function Quick() {
             {!!state.tools.length && <div className="muted small">{state.tools.at(-1)}{state.tools.length > 1 ? ` 等 ${state.tools.length} 步` : ''}</div>}
             {approval && (
               <div className="quick-approval">
-                <span>{approval.kind === 'mcp_tool' ? `Kaze 想使用「${approval.server}」的 ${approval.tool}` : approval.kind === 'command' ? `Kaze 想执行 ${approval.command}` : `Kaze 想修改 ${approval.path}`}</span>
+                <span>{approval.kind === 'mcp_tool' ? `Kaze 想使用「${approval.server}」的 ${approval.tool}` : approval.kind === 'command' ? `Kaze 想执行 ${approval.command}` : approval.kind === 'fetch_url' ? `Kaze 想打开 ${approval.host} 上的网页（${approval.why}）` : `Kaze 想修改 ${approval.path}`}</span>
                 <button className="btn-outline" onClick={() => { void api.answerApproval(approval.id, false, false); setApproval(null); }}>不要</button>
                 <button className="btn-primary" onClick={() => { void api.answerApproval(approval.id, true, false); setApproval(null); }}>允许</button>
               </div>

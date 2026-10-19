@@ -1,4 +1,6 @@
 // 对话运行时：每个会话一个 Pi Agent，负责恢复历史、流式输出、落库和记账。
+import { existsSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { Agent, type AgentEvent, type AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ModelGateway } from '../llm/gateway.ts';
@@ -9,7 +11,7 @@ import type { Notes } from '../vault/notes.ts';
 import { needsApproval, type Approvals, type ApprovalMode, type ApprovalRequest } from './approvals.ts';
 import { TASK_PREFIX, buildSystemPrompt, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
 import { dayKey, type MemoryService } from '../memory/memory.ts';
-import { buildTools, describeTool } from './tools.ts';
+import { buildTools, describeTool, residentNote } from './tools.ts';
 import { COMPACT, SUMMARY_PROMPT, estimateMessages, injectSummary, planCut, renderForSummary } from './compact.ts';
 import { estimateTokens } from '../memory/memory.ts';
 import type { Skills } from '../skills/skills.ts';
@@ -121,7 +123,7 @@ export class Runtime {
       schedules: this.deps.schedules,
       unattended: () => live.unattended,
     })
-      .concat(workspace && this.deps.changes ? workspaceTools({ sessionId, workspace, changes: this.deps.changes, confirm }) : [])
+      .concat(workspace && this.deps.changes ? workspaceTools({ sessionId, workspace, changes: this.deps.changes, confirm, protect: (abs) => this.protectedInVault(abs) }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
     const agent = new Agent({
       initialState: {
@@ -301,6 +303,21 @@ export class Runtime {
   }
 
   /** 这个对话的审批方式：对话里选过就用对话的，否则用设置里的默认 */
+  /** 工作文件夹里的这个文件如果其实是笔记文件夹里的常驻记忆或技能说明，返回拒绝的原因 */
+  private protectedInVault(abs: string): string | null {
+    const vault = this.deps.notes.vault;
+    if (!vault) return null;
+    let probe = abs;
+    let rest = '';
+    while (!existsSync(probe) && dirname(probe) !== probe) {
+      rest = rest ? join(basename(probe), rest) : basename(probe);
+      probe = dirname(probe);
+    }
+    const rel = relative(vault.root, join(realpathSync(probe), rest));
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+    return residentNote(rel.split(sep).join('/'));
+  }
+
   approvalMode(sessionId: string): ApprovalMode {
     return (this.store.getSession(sessionId)?.approval ?? this.deps.config.get().approval) as ApprovalMode;
   }
@@ -313,6 +330,15 @@ export class Runtime {
 
   private describe(name: string, args: Record<string, unknown>) {
     return this.deps.mcp?.describe(name) ?? describeTool(name, args);
+  }
+
+  /** 删除对话；正在回答（包括定时任务正在跑）时不让删，返回原因 */
+  deleteSession(sessionId: string): string | null {
+    const l = this.live.get(sessionId);
+    if (l?.agent.state.isStreaming) return 'Kaze 正在这个对话里回答，先停止再删除';
+    this.live.delete(sessionId);
+    this.store.deleteSession(sessionId);
+    return null;
   }
 
   abort(sessionId: string) {

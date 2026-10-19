@@ -1,8 +1,10 @@
 // Electron 主进程：拉起 Kaze Core、托盘常驻、保存 API Key（系统钥匙串加密）、全局快捷键唤起小窗口。
 // 关掉窗口只是隐藏，Core 继续在后台运行；从托盘菜单「退出」才会真正结束。
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeTheme, Notification, safeStorage, screen, shell, Tray, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, type IpcMainInvokeEvent, Menu, nativeTheme, Notification, safeStorage, screen, shell, Tray, utilityProcess, type UtilityProcess } from 'electron';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Updater } from './updater.ts';
 
 type Connection = { port: number; token: string };
@@ -13,6 +15,7 @@ const kazeDir = ((!app.isPackaged || process.env.KAZE_SMOKE_TEST) && process.env
 mkdirSync(kazeDir, { recursive: true });
 app.setPath('userData', join(kazeDir, 'electron'));
 const secretsFile = join(kazeDir, 'secrets.json');
+const configKeyFile = join(kazeDir, 'config.key');
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -50,6 +53,23 @@ function writeSecret(provider: string, key: string) {
   writeFileSync(secretsFile, JSON.stringify(raw), { mode: 0o600 });
 }
 
+/**
+ * Core 加密 config.json 里 MCP Token 用的密钥：第一次随机生成，用系统钥匙串加密后存在数据目录。
+ * 钥匙串不可用或解不开时返回 null，Core 就按原样存。
+ */
+function configKey(): string | null {
+  try {
+    if (!safeStorage.isEncryptionAvailable()) return null;
+    if (existsSync(configKeyFile)) return safeStorage.decryptString(readFileSync(configKeyFile));
+    const key = randomBytes(32).toString('hex');
+    writeFileSync(configKeyFile, safeStorage.encryptString(key), { mode: 0o600 });
+    return key;
+  } catch (e) {
+    console.error('[kaze] 取不到配置加密密钥：', (e as Error).message);
+    return null;
+  }
+}
+
 /** 开发时没有保存过 Key，就读仓库根目录的 .env。 */
 function devEnv(): Record<string, string> {
   if (app.isPackaged) return {};
@@ -70,6 +90,8 @@ const keyEnv = (provider: string) => `${provider.toUpperCase().replace(/[^A-Z0-9
 function coreEnv(): Record<string, string> {
   const env: Record<string, string> = { ...(process.env as Record<string, string>), ...devEnv(), KAZE_HOME: kazeDir };
   for (const [provider, key] of Object.entries(readSecrets())) env[keyEnv(provider)] = key;
+  const ck = configKey();
+  if (ck) env.KAZE_CONFIG_KEY = ck;
   return env;
 }
 
@@ -141,16 +163,7 @@ function createWindow(visible = true) {
       win?.hide();
     }
   });
-  // 页面里的外部链接一律交给系统浏览器打开，窗口本身不跳走
-  win.webContents.on('will-navigate', (e, url) => {
-    if (url.startsWith('http://localhost') || url.startsWith('file://')) return;
-    e.preventDefault();
-    if (/^https?:/.test(url)) void shell.openExternal(url);
-  });
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
-    return { action: 'deny' };
-  });
+  lockDown(win);
   loadRenderer(win);
 }
 
@@ -161,9 +174,61 @@ function overlayColors() {
 }
 const TITLE_BAR_HEIGHT = 38;
 
+const RENDERER_FILE = resolve(import.meta.dirname, '../renderer/index.html');
+
 function loadRenderer(w: BrowserWindow, hash = '') {
   if (process.env.ELECTRON_RENDERER_URL) void w.loadURL(`${process.env.ELECTRON_RENDERER_URL}${hash ? `#${hash}` : ''}`);
-  else void w.loadFile(join(import.meta.dirname, '../renderer/index.html'), hash ? { hash } : {});
+  else void w.loadFile(RENDERER_FILE, hash ? { hash } : {});
+}
+
+// ---------- 安全：窗口里只显示 Kaze 自己的页面 ----------
+// 页面能拿到 Core 的令牌，所以窗口绝不能跳到别的页面（外部网站、拖进来的 HTML 文件）；
+// 链接交给系统打开时只放行网页和邮件，file:// 和其他协议可能直接运行电脑上的程序。
+
+/** 是不是 Kaze 自己的页面：开发时是 Vite 的地址，打包后是 renderer/index.html（# 后面不算） */
+function isAppUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (process.env.ELECTRON_RENDERER_URL) return u.origin === new URL(process.env.ELECTRON_RENDERER_URL).origin;
+    if (u.protocol !== 'file:') return false;
+    const file = fileURLToPath(u);
+    return isWin ? file.toLowerCase() === RENDERER_FILE.toLowerCase() : file === RENDERER_FILE;
+  } catch {
+    return false;
+  }
+}
+
+/** 用系统默认程序打开链接，只放行 http、https 和 mailto */
+function openExternal(url: string) {
+  try {
+    if (['http:', 'https:', 'mailto:'].includes(new URL(url).protocol)) void shell.openExternal(url);
+  } catch {
+    // 不是合法地址，忽略
+  }
+}
+
+/** 窗口不跳走、不开新窗口、不嵌网页；链接交给系统浏览器 */
+function lockDown(w: BrowserWindow) {
+  const stay = (e: Electron.Event, url: string) => {
+    if (isAppUrl(url)) return;
+    e.preventDefault();
+    openExternal(url);
+  };
+  w.webContents.on('will-navigate', stay);
+  w.webContents.on('will-redirect', stay);
+  w.webContents.on('will-attach-webview', (e) => e.preventDefault());
+  w.webContents.setWindowOpenHandler(({ url }) => {
+    openExternal(url);
+    return { action: 'deny' };
+  });
+}
+
+/** 只接受 Kaze 自己页面发来的请求 */
+function handle(channel: string, fn: (e: IpcMainInvokeEvent, ...args: any[]) => unknown) {
+  ipcMain.handle(channel, (e, ...args) => {
+    if (!isAppUrl(e.senderFrame?.url ?? '')) throw new Error('拒绝来自外部页面的请求');
+    return fn(e, ...args);
+  });
 }
 
 // ---------- 快速唤起 ----------
@@ -189,10 +254,7 @@ function createQuick() {
   });
   quick.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   quick.on('blur', () => quick?.hide());
-  quick.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
-    return { action: 'deny' };
-  });
+  lockDown(quick);
   loadRenderer(quick, 'quick');
 }
 
@@ -308,49 +370,49 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on('second-instance', showWindow);
 
-  ipcMain.handle('core:connection', () => connection);
-  ipcMain.handle('secrets:has', (_e, provider: string) => {
+  handle('core:connection', () => connection);
+  handle('secrets:has', (_e, provider: string) => {
     return provider in readSecrets() || !!devEnv()[keyEnv(provider)];
   });
-  ipcMain.handle('dialog:pickFolder', async (_e, title: string) => {
+  handle('dialog:pickFolder', async (_e, title: string) => {
     const opts = { title, properties: ['openDirectory', 'createDirectory'] as ('openDirectory' | 'createDirectory')[] };
     const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
     return r.canceled ? null : r.filePaths[0];
   });
   // 只打开笔记文件（.md / .txt），交给系统默认应用（比如 Obsidian、Typora）
-  ipcMain.handle('shell:openNote', (_e, path: string) => (/\.(md|markdown|txt)$/i.test(path) ? shell.openPath(path) : '只能打开笔记文件'));
-  ipcMain.handle('shell:openFolder', (_e, path: string) => (existsSync(path) && statSync(path).isDirectory() ? shell.openPath(path) : '只能打开文件夹'));
+  handle('shell:openNote', (_e, path: string) => (/\.(md|markdown|txt)$/i.test(path) ? shell.openPath(path) : '只能打开笔记文件'));
+  handle('shell:openFolder', (_e, path: string) => (existsSync(path) && statSync(path).isDirectory() ? shell.openPath(path) : '只能打开文件夹'));
   // 开机自动启动：提醒要 Kaze 在后台开着才能按时弹出
-  ipcMain.handle('app:loginItem', (_e, on?: boolean) => {
+  handle('app:loginItem', (_e, on?: boolean) => {
     // Windows 靠启动参数区分「开机自启」和「用户自己打开」
     const args = isWin ? [HIDDEN_ARG] : undefined;
     if (typeof on === 'boolean') app.setLoginItemSettings({ openAtLogin: on, ...(args ? { args } : {}) });
     return app.getLoginItemSettings(args ? { args } : undefined).openAtLogin;
   });
-  ipcMain.handle('app:info', () => ({ platform: process.platform, quickKey, version: app.getVersion() }));
-  ipcMain.handle('update:get', () => updater?.get() ?? null);
-  ipcMain.handle('update:check', () => updater?.check(true) ?? null);
-  ipcMain.handle('update:download', () => updater?.download());
-  ipcMain.handle('update:cancel', () => updater?.cancel());
-  ipcMain.handle('update:install', () => updater?.install() ?? '更新还没准备好');
-  ipcMain.handle('update:auto', (_e, on: boolean) => updater?.setAuto(on));
-  ipcMain.handle('update:page', () => updater?.openPage());
-  ipcMain.handle('app:testNotify', () => notify('Kaze 提醒你', '这是一条测试通知。到点的提醒就会这样弹出来。'));
-  ipcMain.handle('quick:hide', () => quick?.hide());
-  ipcMain.handle('quick:resize', (_e, height: number) => {
+  handle('app:info', () => ({ platform: process.platform, quickKey, version: app.getVersion() }));
+  handle('update:get', () => updater?.get() ?? null);
+  handle('update:check', () => updater?.check(true) ?? null);
+  handle('update:download', () => updater?.download());
+  handle('update:cancel', () => updater?.cancel());
+  handle('update:install', () => updater?.install() ?? '更新还没准备好');
+  handle('update:auto', (_e, on: boolean) => updater?.setAuto(on));
+  handle('update:page', () => updater?.openPage());
+  handle('app:testNotify', () => notify('Kaze 提醒你', '这是一条测试通知。到点的提醒就会这样弹出来。'));
+  handle('quick:hide', () => quick?.hide());
+  handle('quick:resize', (_e, height: number) => {
     if (!quick || quick.isDestroyed()) return;
     const [x, y] = quick.getPosition();
     quick.setBounds({ x, y, width: QUICK_WIDTH, height: Math.round(Math.min(Math.max(height, 80), 620)) });
   });
   // 从小窗口跳到主窗口继续这个对话
-  ipcMain.handle('quick:open', (_e, sessionId: string, text?: string) => {
+  handle('quick:open', (_e, sessionId: string, text?: string) => {
     quick?.hide();
     showWindow();
     const send = () => win?.webContents.send('open-session', sessionId, text);
     if (win?.webContents.isLoading()) win.webContents.once('did-finish-load', send);
     else send();
   });
-  ipcMain.handle('secrets:set', (_e, provider: string, key: string) => {
+  handle('secrets:set', (_e, provider: string, key: string) => {
     writeSecret(provider, key.trim());
     return restartCore();
   });

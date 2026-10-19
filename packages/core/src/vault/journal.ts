@@ -1,7 +1,7 @@
 // 写入日志：Kaze 对笔记文件夹的每一次写入都先记账再落盘，之后可以逐条查看 diff、撤销。
-// 改前改后的全文按 sha256 存在 <数据目录>/blobs/，同样的内容只存一份。
+// 改前改后的全文按 sha256 存在 <数据目录>/blobs/，同样的内容只存一份。记录保留 KEEP_DAYS 天，过期的连同全文一起清掉。
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createTwoFilesPatch } from 'diff';
 import type { DB } from '../sqlite.ts';
@@ -33,6 +33,9 @@ export function unifiedDiff(path: string, before: string | null, after: string |
   const first = lines.findIndex((l) => l.startsWith('@@'));
   return first < 0 ? '' : lines.slice(first).join('\n').trimEnd();
 }
+
+/** 改动记录保留多久：超过就不能再撤销，存的旧版本全文也删掉 */
+export const KEEP_DAYS = 90;
 
 export class Journal {
   constructor(private readonly db: DB, private readonly blobDir: string) {
@@ -86,6 +89,24 @@ export class Journal {
       )
       .run(now, vault.root, rel, stored, afterHash, w.summary, w.reason, w.actor, w.sessionId ?? null, w.tool ?? null);
     return this.get(Number(lastInsertRowid))!;
+  }
+
+  /** 删掉过期的记录，再删掉没有任何记录用到的全文（包括用户删掉的笔记的旧版本）。返回删了几个文件 */
+  prune(now = Date.now()): number {
+    this.db.prepare('DELETE FROM write_journal WHERE created_at < ?').run(now - KEEP_DAYS * 86_400_000);
+    const used = new Set<string>();
+    for (const r of this.db.prepare('SELECT before_hash AS b, after_hash AS a FROM write_journal').all() as { b: string | null; a: string | null }[]) {
+      if (r.b) used.add(r.b);
+      if (r.a) used.add(r.a);
+    }
+    let removed = 0;
+    for (const name of readdirSync(this.blobDir)) {
+      if (/^[0-9a-f]{64}$/.test(name) && !used.has(name)) {
+        rmSync(join(this.blobDir, name), { force: true });
+        removed++;
+      }
+    }
+    return removed;
   }
 
   list(limit = 200): JournalEntry[] {

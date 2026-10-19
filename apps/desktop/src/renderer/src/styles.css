@@ -104,6 +104,11 @@ nav { display: flex; flex-direction: column; gap: 1px; }
 .session { padding: 7px 10px; border-radius: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; color: color-mix(in srgb, var(--text) 85%, var(--muted)); transition: background .15s; }
 .session:hover { background: color-mix(in srgb, var(--card) 60%, transparent); }
 .session.active { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.session { display: flex; align-items: center; gap: 2px; padding: 0; }
+.session-title { flex: 1; min-width: 0; padding: 7px 10px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: inherit; font: inherit; }
+.session-del { flex-shrink: 0; display: grid; place-items: center; width: 22px; height: 22px; margin-right: 4px; border-radius: 6px; color: var(--muted); opacity: 0; transition: opacity .15s, background .15s; }
+.session:hover .session-del, .session-del:focus-visible { opacity: 1; }
+.session-del:hover { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
 .status { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); padding: 0 8px; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sage); box-shadow: 0 0 0 3px color-mix(in srgb, var(--sage) 20%, transparent); }
 .dot.bad { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 20%, transparent); }
@@ -755,7 +760,8 @@ kbd { font-family: inherit; font-size: 11px; line-height: 1; padding: 3px 5px; b
 .project-add { width: 24px; height: 24px; margin-right: 4px; border-radius: 6px; color: var(--muted); display: flex; align-items: center; justify-content: center; opacity: 0; transition: opacity .15s, background .15s, color .15s; }
 .project-head:hover .project-add, .project-add:focus-visible { opacity: 1; }
 .project-add:hover { background: var(--accent-soft); color: var(--accent); }
-.session.nested { padding-left: 33px; font-size: 13.5px; }
+.session.nested { font-size: 13.5px; }
+.session.nested .session-title { padding-left: 33px; }
 .empty-actions { display: flex; gap: 10px; }
 
 .folder-chip { max-width: 220px; }
