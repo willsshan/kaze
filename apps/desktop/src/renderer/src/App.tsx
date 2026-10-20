@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api, formatCost, formatTokens, setCurrency, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Agent, type AgentTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
 import { Extensions } from './extensions.tsx';
 import { Onboarding } from './onboarding.tsx';
 import { Reminders } from './reminders.tsx';
-import { greeting, KazeMark, NavIcon, SUGGESTIONS } from './brand.tsx';
+import { greeting, NavIcon, SUGGESTIONS } from './brand.tsx';
 import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
 import { CopyButton, RefChips, RenameInput, splitRefs, withRefs } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
+import { AgentAvatar, AgentDialog, AgentSwitcher } from './agents.tsx';
 
 type View = 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings';
 const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', reminders: '提醒', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
@@ -34,10 +35,31 @@ export function App() {
   const [coreError, setCoreError] = useState<string | null>(null);
   /** null：还在判断；true：显示首次引导 */
   const [onboarding, setOnboarding] = useState<boolean | null>(null);
+  // 多个 Agent：当前是哪个（记在本机，下次打开还是它），侧栏只列它的对话
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [templates, setTemplates] = useState<AgentTemplate[]>([]);
+  const [agentId, setAgentId] = useState<string>(() => { try { return localStorage.getItem('kaze.agent') ?? 'kaze'; } catch { return 'kaze'; } });
+  const agentRef = useRef(agentId);
+  agentRef.current = agentId;
+  /** 正在新建（agent 为 null）或编辑的 Agent */
+  const [agentDialog, setAgentDialog] = useState<{ agent: Agent | null } | null>(null);
+  const agent = agents.find((a) => a.id === agentId) ?? agents.find((a) => a.isDefault);
 
-  const refreshSessions = useCallback(async () => {
+  const refreshAgents = useCallback(async () => {
     try {
-      const list = await api.sessions();
+      const r = await api.agents();
+      setAgents(r.agents);
+      setTemplates(r.templates);
+      // 记住的 Agent 被删了：回到 Kaze
+      if (!r.agents.some((a) => a.id === agentRef.current)) setAgentId('kaze');
+    } catch {
+      // 后台没连上时状态栏会提示
+    }
+  }, []);
+
+  const refreshSessions = useCallback(async (forAgent?: string) => {
+    try {
+      const list = await api.sessions(forAgent ?? agentRef.current);
       setSessions(list);
       setCoreError(null);
       return list;
@@ -46,6 +68,31 @@ export function App() {
       return [];
     }
   }, []);
+
+  const switchAgent = async (id: string) => {
+    setAgentId(id);
+    agentRef.current = id;
+    try { localStorage.setItem('kaze.agent', id); } catch { /* 记不住也没关系 */ }
+    const list = await refreshSessions(id);
+    setCurrent(list[0]?.id ?? null);
+    setView('chat');
+  };
+  /** 打开一个对话（搜索结果、提醒、通知点进来的）：属于别的 Agent 就先切过去 */
+  const openSession = async (id: string) => {
+    try {
+      const d = await api.session(id);
+      if (d.agentId !== agentRef.current) {
+        setAgentId(d.agentId);
+        agentRef.current = d.agentId;
+        try { localStorage.setItem('kaze.agent', d.agentId); } catch { /* 同上 */ }
+      }
+    } catch {
+      // 对话不在了也照常切过去，界面会显示空
+    }
+    await refreshSessions();
+    setCurrent(id);
+    setView('chat');
+  };
 
   const refreshNotes = useCallback(async () => {
     try {
@@ -77,19 +124,19 @@ export function App() {
 
   useEffect(() => {
     void anyKey().then(setHasKey);
+    void refreshAgents();
     void refreshSessions().then((list) => setCurrent((c) => c ?? list[0]?.id ?? null));
     void refreshNotes();
     void refreshSettings();
-  }, [refreshSessions, refreshNotes, refreshSettings]);
+  }, [refreshSessions, refreshNotes, refreshSettings, refreshAgents]);
 
   // 快速唤起里点了「在主窗口继续」
   const [autoSend, setAutoSend] = useState<{ id: string; text: string } | null>(null);
   useEffect(() => window.kaze.onOpenSession((id, text) => {
-    void refreshSessions();
     if (text) setAutoSend({ id, text });
-    setCurrent(id);
-    setView('chat');
-  }), [refreshSessions]);
+    void openSession(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), []);
 
   // 点了提醒的系统通知
   useEffect(() => window.kaze.onOpenView((v) => { if (v in VIEW_NAMES) setView(v as View); }), []);
@@ -116,13 +163,13 @@ export function App() {
   }, []);
   const openHit = (t: SearchTarget) => {
     setFocus(t);
-    setCurrent(t.sessionId);
-    setView('chat');
+    void openSession(t.sessionId);
   };
 
   const newChat = async (workspace?: string) => {
-    const s = await api.createSession(workspace);
+    const s = await api.createSession(agentId, workspace);
     await refreshSessions();
+    void refreshAgents();
     setCurrent(s.id);
     setView('chat');
   };
@@ -195,13 +242,13 @@ export function App() {
     <div className="app">
       <aside className="sidebar">
         <div className="drag" />
-        <div className="agent">
-          <KazeMark size={34} />
-          <div>
-            <div className="agent-name">Kaze <span className="agent-kanji">風</span></div>
-            <div className="muted small">懂你的私人助理</div>
-          </div>
-        </div>
+        <AgentSwitcher
+          agents={agents}
+          current={agent}
+          onSwitch={(id) => void switchAgent(id)}
+          onNew={() => setAgentDialog({ agent: null })}
+          onEdit={(a) => setAgentDialog({ agent: a })}
+        />
         <div className="new-row">
           <button className="new-chat" onClick={() => void newChat()}>
             <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
@@ -270,6 +317,7 @@ export function App() {
               <Chat
                 key={current}
                 sessionId={current}
+                agent={agent}
                 autoSend={autoSend?.id === current ? autoSend.text : undefined}
                 onAutoSent={() => setAutoSend(null)}
                 title={sessions.find((s) => s.id === current)?.title}
@@ -278,13 +326,13 @@ export function App() {
                 onFocusDone={() => setFocus(null)}
               />
             ) : (
-              <Empty onNew={() => void newChat()} onFolder={() => void newFolderChat()} />
+              <Empty agent={agent} onNew={() => void newChat()} onFolder={() => void newFolderChat()} />
             )}
         </div>
-        {view === 'memory' && <Memory onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />}
-        {view === 'reminders' && <Reminders onOpenSession={(id) => { void refreshSessions(); setCurrent(id); setView('chat'); }} />}
+        {view === 'memory' && <Memory key={agentId} agent={agent} onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />}
+        {view === 'reminders' && <Reminders agents={agents} agentId={agentId} onOpenSession={(id) => void openSession(id)} />}
         {view === 'extensions' && <Extensions />}
-        {view === 'journal' && <Journal onOpenSession={(id) => { setCurrent(id); setView('chat'); }} onChanged={() => void refreshNotes()} />}
+        {view === 'journal' && <Journal onOpenSession={(id) => void openSession(id)} onChanged={() => void refreshNotes()} />}
         {view === 'usage' && <Usage />}
         {view === 'settings' && (
           <Settings
@@ -301,15 +349,43 @@ export function App() {
         )}
       </main>
       <SearchPanel open={searching} onClose={() => setSearching(false)} onOpen={openHit} />
+      {agentDialog && (
+        <AgentDialog
+          agent={agentDialog.agent}
+          templates={templates}
+          onClose={() => setAgentDialog(null)}
+          onSave={async (b) => {
+            if (agentDialog.agent) {
+              await api.updateAgent(agentDialog.agent.id, { name: b.name, avatar: b.avatar, color: b.color });
+              await refreshAgents();
+            } else {
+              const a = await api.createAgent(b);
+              await refreshAgents();
+              await switchAgent(a.id);
+            }
+            setAgentDialog(null);
+          }}
+          onEditPersona={() => { const a = agentDialog.agent!; setAgentDialog(null); void switchAgent(a.id).then(() => setView('memory')); }}
+          onDelete={async () => {
+            const a = agentDialog.agent!;
+            const what = [a.sessions && `${a.sessions} 个对话`, a.schedules && `${a.schedules} 个提醒和定时任务`].filter(Boolean).join('、');
+            if (!confirm(`删除「${a.name}」？\n\n${what ? `它的${what}会一起删掉。` : ''}它在笔记文件夹里的人格和记忆（Kaze/Agents/${a.folder}/）会留着，不想要可以自己删。`)) return;
+            await api.deleteAgent(a.id);
+            setAgentDialog(null);
+            await refreshAgents();
+            if (a.id === agentId) await switchAgent('kaze');
+          }}
+        />
+      )}
       {updateOpen && update?.info && <UpdateDialog s={update} onClose={() => setUpdateOpen(false)} />}
     </div>
   );
 }
 
-function Empty({ onNew, onFolder }: { onNew: () => void; onFolder: () => void }) {
+function Empty({ agent, onNew, onFolder }: { agent?: Agent; onNew: () => void; onFolder: () => void }) {
   return (
     <div className="empty">
-      <Welcome />
+      <Welcome agent={agent} />
       <div className="empty-actions">
         <button className="btn-primary" onClick={onNew}>开始新对话</button>
         <button className="btn-outline" onClick={onFolder}>在文件夹里干活</button>
@@ -321,10 +397,11 @@ function Empty({ onNew, onFolder }: { onNew: () => void; onFolder: () => void })
 const FOLDER_SUGGESTIONS = ['看看这个文件夹里都有什么，是做什么的', '跑一下测试，看看有没有失败的', '找找代码里的 TODO，列个清单'];
 
 /** 新对话的欢迎页：头像、按时间打招呼、几个可以直接点的开场白；绑定了文件夹就说明能在里面做什么 */
-function Welcome({ onPick, folder }: { onPick?: (text: string) => void; folder?: string | null }) {
+function Welcome({ onPick, folder, agent }: { onPick?: (text: string) => void; folder?: string | null; agent?: Agent }) {
+  const other = agent && !agent.isDefault;
   return (
     <div className="welcome">
-      <div className="welcome-mark"><KazeMark size={76} /></div>
+      <div className="welcome-mark"><AgentAvatar agent={agent} size={76} /></div>
       {folder ? (
         <>
           <h2 className="welcome-title">在「{folderName(folder)}」里干活</h2>
@@ -332,8 +409,8 @@ function Welcome({ onPick, folder }: { onPick?: (text: string) => void; folder?:
         </>
       ) : (
         <>
-          <h2 className="welcome-title">{greeting()}，今天想聊点什么？</h2>
-          <p className="welcome-sub">我记得你告诉过我的事，也能翻你的笔记。说「记住……」我就会记下来。</p>
+          <h2 className="welcome-title">{greeting()}{other ? `，我是${agent.name}` : '，今天想聊点什么？'}</h2>
+          <p className="welcome-sub">{other ? '我有自己的说话方式和记忆，你告诉 Kaze 的「关于我」我也知道。说「记住……」我就会记下来。' : '我记得你告诉过我的事，也能翻你的笔记。说「记住……」我就会记下来。'}</p>
         </>
       )}
       {onPick && (
@@ -349,9 +426,9 @@ function Welcome({ onPick, folder }: { onPick?: (text: string) => void; folder?:
 
 type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean };
 
-function Chat({ sessionId, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone }: {
-  /** 侧边栏里的名字（改名、自动起名后会变） */
-  sessionId: string; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
+function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone }: {
+  /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字） */
+  sessionId: string; agent?: Agent; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
   focus?: SearchTarget | null; onFocusDone?: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -588,7 +665,7 @@ function Chat({ sessionId, title, autoSend, onAutoSent, onTurnDone, focus, onFoc
         </div>
       )}
       <div className={`messages ${find ? 'finding' : ''}`} ref={listRef}>
-        {loaded && !turns.length && <Welcome folder={detail?.workspace} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />}
+        {loaded && !turns.length && <Welcome agent={agent} folder={detail?.workspace} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />}
         {turns.map((t, i) =>
           t.role === 'notice' ? (
             <div key={i} className="notice-line"><span>{t.text}</span></div>
@@ -596,7 +673,7 @@ function Chat({ sessionId, title, autoSend, onAutoSent, onTurnDone, focus, onFoc
             <UserTurn key={i} text={t.text} rowRef={(el) => { rowRefs.current[i] = el; }} className={flash?.row === i ? `flash f${flash.n % 2}` : ''} />
           ) : (
             <div key={i} ref={(el) => { rowRefs.current[i] = el; }} className={`agent-row ${flash?.row === i ? `flash f${flash.n % 2}` : ''}`}>
-            <KazeMark size={26} className={t.streaming ? 'live' : ''} />
+            <AgentAvatar agent={agent} size={26} className={t.streaming ? 'live' : ''} />
             <div className="agent-turn">
               {t.compacting && <div className="compacting">对话比较长了，正在把前面的内容整理成摘要…</div>}
               {!!t.thinking && <ThinkingBlock text={t.thinking} live={!!t.streaming && !t.text} />}
@@ -631,7 +708,7 @@ function Chat({ sessionId, title, autoSend, onAutoSent, onTurnDone, focus, onFoc
           <textarea
             ref={inputRef}
             value={input}
-            placeholder={detail?.workspace ? `让 Kaze 在「${folderName(detail.workspace)}」里做点什么…` : '和 Kaze 说点什么…'}
+            placeholder={detail?.workspace ? `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么…` : `和 ${agent?.name ?? 'Kaze'} 说点什么…`}
             rows={2}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {

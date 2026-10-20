@@ -29,9 +29,11 @@ export type Schedule = {
   /** 在哪个对话里创建的 */
   createdIn: string | null;
   createdAt: number;
+  /** 属于哪个 Agent：定时任务由它来做 */
+  agentId: string;
 };
 
-export type ScheduleInput = { kind: 'remind' | 'task'; title: string; prompt?: string | null; repeat: Repeat; createdIn?: string | null };
+export type ScheduleInput = { kind: 'remind' | 'task'; title: string; prompt?: string | null; repeat: Repeat; createdIn?: string | null; agentId?: string };
 
 const WEEK = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const TIME = /^([01]?\d|2[0-3]):([0-5]\d)$/;
@@ -166,8 +168,8 @@ export class Scheduler {
     if (next === null) throw new Error('算不出下一次的时间，请换个说法');
     const id = randomUUID();
     this.db
-      .prepare('INSERT INTO schedules (id, kind, title, prompt, repeat, enabled, next_run, created_in, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)')
-      .run(id, input.kind, title, input.kind === 'task' ? input.prompt!.trim() : null, JSON.stringify(repeat), next, input.createdIn ?? null, now);
+      .prepare('INSERT INTO schedules (id, kind, title, prompt, repeat, enabled, next_run, created_in, created_at, agent_id) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)')
+      .run(id, input.kind, title, input.kind === 'task' ? input.prompt!.trim() : null, JSON.stringify(repeat), next, input.createdIn ?? null, now, input.agentId ?? 'kaze');
     return this.get(id)!;
   }
 
@@ -230,7 +232,7 @@ function toSchedule(r: Row): Schedule {
   return {
     id: r.id, kind: r.kind, title: r.title, prompt: r.prompt, repeat: JSON.parse(r.repeat) as Repeat, enabled: !!r.enabled,
     nextRun: r.next_run, lastRun: r.last_run, lastStatus: r.last_status, lastResult: r.last_result, sessionId: r.session_id,
-    createdIn: r.created_in, createdAt: r.created_at,
+    createdIn: r.created_in, createdAt: r.created_at, agentId: r.agent_id ?? 'kaze',
   };
 }
 

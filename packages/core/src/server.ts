@@ -1,5 +1,7 @@
 // 本地 HTTP 服务：只监听 127.0.0.1，所有请求都要带启动时生成的令牌。
 // 对话用 SSE 流式返回；以后的工具审批、通知推送再加 WebSocket。
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { NOTE_KINDS, draftNote, linkedNote, noteFolders, saveNote, type NoteKind } from './notes/session-note.ts';
@@ -26,15 +28,19 @@ import type { CustomProvider } from './config.ts';
 import { APPROVAL_MODES, type ApprovalMode } from './agent/approvals.ts';
 import { Workspace, WorkspaceError } from './workspace/workspace.ts';
 import type { Changes } from './workspace/changes.ts';
+import { AGENT_TEMPLATES, AgentError, DEFAULT_AGENT, type Agents, type AgentInfo } from './agent/agents.ts';
+import { KAZE_AREA } from './vault/vault.ts';
 
 export type AppDeps = {
   token: string; store: Store; runtime: Runtime; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals;
   memory: MemoryService; background: Background; gateway: ModelGateway; skills: Skills; mcp: McpManager; scheduler: Scheduler;
-  changes: Changes;
+  changes: Changes; agents: Agents;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents } = deps;
+  /** 请求里带的 agent（查询参数或请求体）对应的记忆；没带或找不到就是 Kaze */
+  const memoryFor = (id: string | null | undefined) => runtime.memoryOf(agents.resolve(id));
   const app = new Hono();
 
   app.use('*', async (c, next) => {
@@ -44,7 +50,7 @@ export function createApp(deps: AppDeps) {
 
   app.get('/health', (c) => c.json({ ok: true }));
 
-  app.get('/sessions', (c) => c.json(store.listSessions()));
+  app.get('/sessions', (c) => c.json(store.listSessions(agents.resolve(c.req.query('agent')).id)));
   // 跨会话搜索：q 搜索词；role=user|assistant 只搜提问或回答；days 只搜最近几天
   app.get('/search', (c) => {
     const q = (c.req.query('q') ?? '').slice(0, 200);
@@ -57,10 +63,11 @@ export function createApp(deps: AppDeps) {
   });
   // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活）
   app.post('/sessions', async (c) => {
-    const body = await c.req.json<{ workspace?: string }>().catch(() => ({}) as { workspace?: string });
-    if (!body.workspace) return c.json(store.createSession());
+    const body = await c.req.json<{ workspace?: string; agent?: string }>().catch(() => ({}) as { workspace?: string; agent?: string });
+    const agent = agents.resolve(body.agent).id;
+    if (!body.workspace) return c.json(store.createSession(agent));
     try {
-      return c.json(store.createSession('kaze', '新对话', new Workspace(body.workspace).root));
+      return c.json(store.createSession(agent, '新对话', new Workspace(body.workspace).root));
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);
     }
@@ -68,11 +75,13 @@ export function createApp(deps: AppDeps) {
   app.get('/sessions/:id', (c) => {
     const s = store.getSession(c.req.param('id'));
     if (!s) return c.json({ error: 'not found' }, 404);
-    const model = gateway.resolveRef(s.model);
+    const agent = agents.resolve(s.agentId);
+    const model = gateway.resolveRef(s.model ?? agent.model);
     return c.json({
       ...s,
+      agentId: agent.id,
       model: `${model.provider}/${model.id}`,
-      thinking: s.thinking ?? config.get().thinking,
+      thinking: s.thinking ?? agent.thinking ?? config.get().thinking,
       approval: runtime.approvalMode(s.id),
       workspaceMissing: !!s.workspace && !(() => { try { return new Workspace(s.workspace!); } catch { return null; } })(),
       usage: store.sessionUsage(s.id),
@@ -234,18 +243,78 @@ export function createApp(deps: AppDeps) {
     }
   });
 
+  // ---------- 多个 Agent ----------
+  /** 名单里带上每个 Agent 有几个对话、几个定时任务 */
+  const agentView = (a: AgentInfo) => {
+    const counts = store.db.prepare('SELECT count(*) AS n FROM sessions WHERE agent_id = ?').get(a.id) as { n: number };
+    return { ...a, sessions: counts.n, schedules: scheduler.list().filter((s) => s.agentId === a.id).length, isDefault: a.id === DEFAULT_AGENT };
+  };
+  app.get('/agents', (c) => c.json({ agents: agents.list().map(agentView), templates: AGENT_TEMPLATES.map(({ key, name, avatar, color, intro }) => ({ key, name, avatar, color, intro })) }));
+  app.post('/agents', async (c) => {
+    const b = await c.req.json<{ name: string; avatar?: string; color?: string; template?: string }>();
+    try {
+      const vault = notes.vault;
+      const a = agents.create(b, (folder) => !!vault && existsSync(join(vault.root, KAZE_AREA, 'Agents', folder)));
+      // 连着笔记文件夹就把人格写成文件，用户在记忆面板和任何编辑器里都能改
+      if (vault) runtime.memoryOf(a).replace('persona', a.persona, { reason: `新建 Agent「${a.name}」`, tool: 'panel', actor: 'user', summary: `新建 Agent「${a.name}」的人格` });
+      return c.json(agentView(a));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.patch('/agents/:id', async (c) => {
+    const id = c.req.param('id');
+    const before = agents.get(id);
+    if (!before) return c.json({ error: 'not found' }, 404);
+    const b = await c.req.json<{ name?: string; avatar?: string; color?: string }>();
+    try {
+      const a = agents.update(id, { name: b.name, avatar: b.avatar, color: b.color });
+      // 改了名字：人格文件里的「名字：」跟着改，下一个对话起就用新名字
+      if (a.name !== before.name && notes.vault) {
+        const persona = runtime.memoryOf(before).read('persona');
+        if (/^名字[:：].*$/m.test(persona)) {
+          runtime.memoryOf(a).replace('persona', persona.replace(/^名字[:：].*$/m, `名字：${a.name}`), { reason: `Agent 改名为「${a.name}」`, tool: 'panel', actor: 'user', summary: `人格：名字改成「${a.name}」` });
+        }
+      }
+      runtime.invalidate();
+      return c.json(agentView(a));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  /** 删掉一个 Agent：它的对话和定时任务一起删；笔记文件夹里的人格和记忆留着，用户自己决定要不要删 */
+  app.delete('/agents/:id', (c) => {
+    const id = c.req.param('id');
+    const a = agents.get(id);
+    if (!a) return c.json({ error: 'not found' }, 404);
+    if (id === DEFAULT_AGENT) return c.json({ error: 'Kaze 自己不能删除' }, 400);
+    const sessions = store.db.prepare('SELECT id FROM sessions WHERE agent_id = ?').all(id) as { id: string }[];
+    if (sessions.some((s) => runtime.isBusy(s.id))) return c.json({ error: `「${a.name}」正在回答，先停止再删除` }, 409);
+    for (const s of sessions) runtime.deleteSession(s.id);
+    for (const s of scheduler.list()) if (s.agentId === id) scheduler.remove(s.id);
+    try {
+      agents.remove(id);
+    } catch (e) {
+      return c.json({ error: e instanceof AgentError ? e.message : String(e) }, 400);
+    }
+    return c.json({ ok: true, folder: `${KAZE_AREA}/Agents/${a.folder}` });
+  });
+
   // ---------- 记忆 ----------
   app.get('/memory', (c) => {
     if (!memory.available) return c.json({ available: false });
-    const recentChanges = journal.list(300).filter((e) => e.root === notes.vault!.root && memory.isMemoryPath(e.path)).slice(0, 8);
-    return c.json({ available: true, ...memory.overview(), recentChanges });
+    const m = memoryFor(c.req.query('agent'));
+    // 别的 Agent 的人格和记忆不列在这里
+    const own = (p: string) => !p.startsWith(`${KAZE_AREA}/Agents/`) || p.startsWith(`${KAZE_AREA}/Agents/${m.agent}/`);
+    const recentChanges = journal.list(300).filter((e) => e.root === notes.vault!.root && m.isMemoryPath(e.path) && own(e.path)).slice(0, 8);
+    return c.json({ available: true, ...m.overview(), recentChanges });
   });
   app.put('/memory/:target', async (c) => {
     const target = c.req.param('target') as Target;
     if (!['about', 'memory', 'persona'].includes(target)) return c.json({ error: 'unknown target' }, 400);
     const { content } = await c.req.json<{ content: string }>();
     try {
-      memory.replace(target, content, { reason: '在记忆面板里直接修改', tool: 'panel', actor: 'user', summary: `${TARGET_NAMES[target]}：手动修改` });
+      memoryFor(c.req.query('agent')).replace(target, content, { reason: '在记忆面板里直接修改', tool: 'panel', actor: 'user', summary: `${TARGET_NAMES[target]}：手动修改` });
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);
     }
@@ -261,7 +330,7 @@ export function createApp(deps: AppDeps) {
   app.post('/memory/rollover', async (c) => {
     const { day } = await c.req.json<{ day: string }>();
     await background.rollover(day);
-    return c.json(memory.day(day));
+    return c.json(memoryFor(c.req.query('agent')).day(day));
   });
 
   // ---------- 工具审批 ----------
@@ -283,9 +352,9 @@ export function createApp(deps: AppDeps) {
     }
   });
   app.post('/schedules', async (c) => {
-    const b = await c.req.json<{ kind: 'remind' | 'task'; title: string; prompt?: string | null; repeat: Repeat }>();
+    const b = await c.req.json<{ kind: 'remind' | 'task'; title: string; prompt?: string | null; repeat: Repeat; agent?: string }>();
     try {
-      return c.json(view(scheduler.add(b)));
+      return c.json(view(scheduler.add({ ...b, agentId: agents.resolve(b.agent).id })));
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);
     }

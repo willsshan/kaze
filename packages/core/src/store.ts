@@ -1,4 +1,4 @@
-// 会话、消息、用量的持久化。所有数据都带 agent_id，为 v0.2 的多 Agent 预留。
+// 会话、消息、用量的持久化。会话带 agent_id：属于哪个 Agent（见 agent/agents.ts）。
 import { randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { openDb, tx, type DB } from './sqlite.ts';
@@ -6,6 +6,7 @@ import { indexText } from './search/cjk.ts';
 import { searchChats, type ChatSearchOptions } from './search/chats.ts';
 import { stripTaskPrefix, stripTime } from './agent/prompt.ts';
 import { SCHEDULE_MIGRATION } from './schedule/schedule.ts';
+import { AGENTS_MIGRATION } from './agent/agents.ts';
 
 export type Session = {
   id: string; agentId: string; title: string; createdAt: number; updatedAt: number;
@@ -78,6 +79,8 @@ const MIGRATIONS = [
      id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL,
      before TEXT, after TEXT NOT NULL, created_at INTEGER NOT NULL, reverted_at INTEGER);
    CREATE INDEX workspace_changes_session ON workspace_changes(session_id);`,
+  // 多个 Agent：名单；定时任务属于哪个 Agent
+  AGENTS_MIGRATION,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */

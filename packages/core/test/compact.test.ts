@@ -34,9 +34,9 @@ describe('长对话压缩', () => {
   it('给小模型的原文包含工具调用和截断后的结果', () => {
     const text = renderForSummary(convo.slice(1, 7));
     expect(text).toContain('用户：第一轮');
-    expect(text).toContain('（Kaze 读了 工作/a.md）');
+    expect(text).toContain('（助理 读了 工作/a.md）');
     expect(text).toMatch(/（工具结果：很长的一段话.*…）/);
-    expect(text).toContain('Kaze：答一');
+    expect(text).toContain('助理：答一');
   });
 
   it('摘要放进保留的第一条用户消息开头', () => {

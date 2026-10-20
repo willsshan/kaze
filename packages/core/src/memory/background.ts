@@ -9,6 +9,7 @@ import { messageText, type Store, type UsageRecord } from '../store.ts';
 import { describeTool } from '../agent/tools.ts';
 import { VaultError } from '../vault/vault.ts';
 import { LIMITS, TARGET_NAMES, dayKey, shiftDay, type MemoryService, type Op, type Target } from './memory.ts';
+import type { Agents } from '../agent/agents.ts';
 
 export type BackgroundOptions = { idleMs: number; turnThreshold: number; tickMs: number };
 const DEFAULTS: BackgroundOptions = { idleMs: 10 * 60_000, turnThreshold: 10, tickMs: 60_000 };
@@ -16,7 +17,7 @@ const TRANSCRIPT_LIMIT = 16_000;
 
 type ReviewOps = Partial<Record<'about' | 'memory' | 'today', Op[]>>;
 
-const REVIEW_PROMPT = `你是私人 Agent「Kaze」的记忆整理员。阅读一段用户和 Kaze 的对话，判断哪些信息值得写进长期记忆，只输出 JSON。
+const REVIEW_PROMPT = (agent: string) => `你是私人 Agent「${agent}」的记忆整理员。阅读一段用户和 ${agent} 的对话，判断哪些信息值得写进长期记忆，只输出 JSON。
 
 分流规则：
 - about（关于用户）：用户是谁（身份、职业、长期项目）、偏好（沟通方式、格式、做事习惯）、长期关注。section 只能是「基本」「偏好」「长期情况」。
@@ -36,7 +37,7 @@ export class Background {
   private readonly opts: BackgroundOptions;
 
   constructor(
-    private readonly deps: { store: Store; gateway: ModelGateway; memory: MemoryService },
+    private readonly deps: { store: Store; gateway: ModelGateway; memory: MemoryService; agents?: Agents },
     opts: Partial<BackgroundOptions> = {},
   ) {
     this.opts = { ...DEFAULTS, ...opts };
@@ -80,11 +81,18 @@ export class Background {
     }
   }
 
-  /** 复盘一个会话里还没复盘过的部分 */
+  /** 每个 Agent 的记忆（近况各记各的） */
+  private memories(): MemoryService[] {
+    return this.deps.agents?.list().map((a) => this.deps.memory.as(a)) ?? [this.deps.memory];
+  }
+
+  /** 复盘一个会话里还没复盘过的部分，写进这个会话所属 Agent 的记忆 */
   async review(sessionId: string) {
-    const { store, memory } = this.deps;
+    const { store } = this.deps;
     const session = store.getSession(sessionId);
     if (!session) return;
+    const agent = this.deps.agents?.resolve(session.agentId);
+    const memory = agent ? this.deps.memory.as(agent) : this.deps.memory;
     const from = (store.pendingReviews().find((p) => p.id === sessionId)?.reviewedUpto) ?? 0;
     const msgs = store.loadMessagesFrom(sessionId, from);
     if (!msgs.length) return;
@@ -96,18 +104,17 @@ export class Background {
       `【现有 memory】\n${memory.read('memory')}`,
       `【现有 today（${day}）】\n${today.items.map((i) => `- ${i}`).join('\n') || '（空）'}`,
     ].join('\n\n');
-    const out = await this.ask(REVIEW_PROMPT, `${current}\n\n【对话《${session.title}》】\n${transcript}`, 'review', sessionId);
+    const out = await this.ask(REVIEW_PROMPT(memory.name), `${current}\n\n【对话《${session.title}》】\n${transcript}`, 'review', sessionId);
     const ops = parseJson<ReviewOps>(out) ?? {};
     const meta = { reason: `后台复盘《${session.title}》`, tool: 'review' as const, sessionId };
     for (const t of ['about', 'memory'] as const) {
-      if (ops[t]?.length) await this.applyWithConsolidate(t, sanitize(ops[t]!), meta);
+      if (ops[t]?.length) await this.applyWithConsolidate(memory, t, sanitize(ops[t]!), meta);
     }
-    if (ops.today?.length) await this.applyDayWithConsolidate(day, sanitize(ops.today), meta);
+    if (ops.today?.length) await this.applyDayWithConsolidate(memory, day, sanitize(ops.today), meta);
     store.setReviewed(sessionId, from + msgs.length);
   }
 
-  private async applyWithConsolidate(target: Target, ops: Op[], meta: { reason: string; tool: 'review' | 'rollover'; sessionId?: string | null }) {
-    const { memory } = this.deps;
+  private async applyWithConsolidate(memory: MemoryService, target: Target, ops: Op[], meta: { reason: string; tool: 'review' | 'rollover'; sessionId?: string | null }) {
     try {
       memory.apply(target, ops, meta);
       return;
@@ -140,8 +147,7 @@ export class Background {
     }
   }
 
-  private async applyDayWithConsolidate(day: string, ops: Op[], meta: { reason: string; tool: 'review'; sessionId: string }) {
-    const { memory } = this.deps;
+  private async applyDayWithConsolidate(memory: MemoryService, day: string, ops: Op[], meta: { reason: string; tool: 'review'; sessionId: string }) {
     try {
       memory.applyDay(ops, meta, day);
       return;
@@ -181,8 +187,12 @@ export class Background {
     this.deps.store.kvSet('rollover:last', today);
   }
 
+  /** 某一天：每个 Agent 的近况各压成一句 */
   async rollover(day: string) {
-    const { memory } = this.deps;
+    for (const memory of this.memories()) await this.rolloverOne(memory, day);
+  }
+
+  private async rolloverOne(memory: MemoryService, day: string) {
     const d = memory.day(day);
     if (!d.items.length || d.summary) return;
     const out = await this.ask(
@@ -200,7 +210,10 @@ export class Background {
     const today = dayKey();
     const last = this.deps.store.kvGet('merge:last');
     if (last && last > shiftDay(today, -7)) return;
-    const days = Array.from({ length: 7 }, (_, i) => this.deps.memory.day(shiftDay(today, -(i + 8)))).filter((d) => d.summary || d.items.length);
+    // 所有 Agent 的近况一起看：「关于我」是大家共享的
+    const days = this.memories().flatMap((m) =>
+      Array.from({ length: 7 }, (_, i) => m.day(shiftDay(today, -(i + 8)))).filter((d) => d.summary || d.items.length).map((d) => ({ ...d, day: m.agent === 'Kaze' ? d.day : `${d.day}（${m.name}）` })),
+    ).sort((a, b) => a.day.localeCompare(b.day));
     if (days.length) {
       const out = await this.ask(
         '下面是用户一周多以前每天的近况。挑出到现在仍然有效、值得长期记住的情况（长期项目、持续的关注点、生活变化），' +
@@ -211,7 +224,7 @@ export class Background {
         null,
       );
       const ops = parseJson<{ about?: Op[] }>(out)?.about;
-      if (ops?.length) await this.applyWithConsolidate('about', sanitize(ops).map((o) => (o.op === 'add' ? { ...o, section: '长期情况' } : o)), { reason: '每周把较早的近况并入长期情况', tool: 'rollover' });
+      if (ops?.length) await this.applyWithConsolidate(this.deps.memory, 'about', sanitize(ops).map((o) => (o.op === 'add' ? { ...o, section: '长期情况' } : o)), { reason: '每周把较早的近况并入长期情况', tool: 'rollover' });
     }
     this.deps.store.kvSet('merge:last', today);
   }
@@ -237,9 +250,9 @@ export function renderTranscript(msgs: AgentMessage[]): string {
     if (m.role === 'user') lines.push(`用户：${messageText(m)}`);
     else if (m.role === 'assistant') {
       const a = m as AssistantMessage;
-      for (const c of a.content) if (c.type === 'toolCall') lines.push(`（Kaze ${describeTool(c.name, c.arguments as Record<string, unknown>)}）`);
+      for (const c of a.content) if (c.type === 'toolCall') lines.push(`（助理 ${describeTool(c.name, c.arguments as Record<string, unknown>)}）`);
       const t = messageText(m);
-      if (t.trim()) lines.push(`Kaze：${t}`);
+      if (t.trim()) lines.push(`助理：${t}`);
     }
   }
   const all = lines.join('\n');

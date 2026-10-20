@@ -106,7 +106,7 @@ describe('history search & transcript', () => {
     const t = renderTranscript(msgs);
     expect(t).toContain('用户：帮我整理季度报告的用户增长部分');
     expect(t).not.toContain('当前时间');
-    expect(t).toContain('（Kaze 写入 Kaze/Inbox/季度报告.md）');
+    expect(t).toContain('（助理 写入 Kaze/Inbox/季度报告.md）');
     expect(parseJson<{ a: number }>('```json\n{"a":1}\n```')).toEqual({ a: 1 });
   });
 });

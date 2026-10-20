@@ -5,6 +5,9 @@ import { api, type ApprovalEvent, type ParsedSchedule } from './api.ts';
 import { KazeMark } from './brand.tsx';
 import { ENTER, mod, modDown } from './platform.ts';
 
+/** 主窗口里当前选的 Agent（同一个应用共用本机存储）；找不到时 Core 当作 Kaze */
+const currentAgent = () => { try { return localStorage.getItem('kaze.agent') ?? 'kaze'; } catch { return 'kaze'; } };
+
 // 快速唤起：任何应用里按 ⌥ 空格弹出。回车直接问 Kaze，⌘1 记一笔，⌘↩ 到主窗口里问。
 // 输入里带时间（「明天三点提醒我…」）时，第一项变成「设为提醒」。
 type Action = 'remind' | 'ask' | 'note' | 'main';
@@ -91,7 +94,7 @@ export function Quick() {
     try {
       // 已经有回答时接着问，就接在同一个对话里
       const prev = stateRef.current;
-      const sessionId = prev.kind === 'answered' ? prev.sessionId : (await api.createSession()).id;
+      const sessionId = prev.kind === 'answered' ? prev.sessionId : (await api.createSession(currentAgent())).id;
       const s = { id: sessionId };
       setState({ kind: 'asking', question: text, sessionId, text: '', tools: [] });
       setInput('');
@@ -126,7 +129,7 @@ export function Quick() {
   const toMain = async (text: string) => {
     try {
       // 交给主窗口去发，回复在主窗口里流式显示
-      const s = await api.createSession();
+      const s = await api.createSession(currentAgent());
       await window.kaze.openInMain(s.id, text);
       setInput('');
     } catch (e) {

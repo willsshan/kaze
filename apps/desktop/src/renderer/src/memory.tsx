@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { isMac } from './platform.ts';
-import { api, formatTokens, type MemoryOverview, type MemoryTarget } from './api.ts';
+import { api, formatTokens, type Agent, type MemoryOverview, type MemoryTarget } from './api.ts';
 import { changeLabel, dayLabel, time } from './pages.tsx';
 
 type Tab = 'about' | 'memory' | 'recent' | 'persona';
@@ -8,18 +8,21 @@ const TABS: Record<Tab, string> = { about: '关于我', memory: '记忆', recent
 const NOTES: Record<MemoryTarget, string> = { about: '所有 Agent 共享', memory: '工作约定、环境信息', persona: '名字和说话方式' };
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
 
-export function Memory({ onOpenJournal, onGoSettings }: { onOpenJournal: () => void; onGoSettings: () => void }) {
+/** agent：看哪个 Agent 的记忆（人格、记忆、近况是它自己的，「关于我」大家共享） */
+export function Memory({ agent, onOpenJournal, onGoSettings }: { agent?: Agent; onOpenJournal: () => void; onGoSettings: () => void }) {
+  const agentId = agent?.id ?? 'kaze';
+  const who = agent?.name ?? 'Kaze';
   const [data, setData] = useState<MemoryOverview | null>(null);
   const [tab, setTab] = useState<Tab>('about');
   const [error, setError] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
     try {
-      setData(await api.memory());
+      setData(await api.memory(agentId));
     } catch (e) {
       setError((e as Error).message);
     }
-  }, []);
+  }, [agentId]);
   useEffect(() => {
     void reload();
   }, [reload]);
@@ -54,8 +57,8 @@ export function Memory({ onOpenJournal, onGoSettings }: { onOpenJournal: () => v
         <div className="drag page-drag" />
         <div className="memory-title">
           <div>
-            <h1>记忆</h1>
-            <p className="muted">Kaze 记住的一切都在这里，也都是你笔记文件夹里的普通文件：{home(data.dir)}/</p>
+            <h1>{agent && !agent.isDefault ? `${who} 的记忆` : '记忆'}</h1>
+            <p className="muted">{who} 记住的一切都在这里，也都是你笔记文件夹里的普通文件：{home(data.dir)}/{agent && !agent.isDefault ? `。「关于我」所有 Agent 共享，人格、记忆和近况是 ${who} 自己的` : ''}</p>
           </div>
           <button className="btn-outline" onClick={() => void window.kaze.openFolder(data.dir)}>{isMac ? '在 Finder 中打开' : '在资源管理器中打开'}</button>
         </div>
@@ -71,7 +74,7 @@ export function Memory({ onOpenJournal, onGoSettings }: { onOpenJournal: () => v
           {tab === 'recent' ? (
             <Recent data={data} />
           ) : (
-            <Editor key={tab} target={tab} file={data.files[tab]} onSaved={reload} />
+            <Editor key={tab} agentId={agentId} target={tab} file={data.files[tab]} onSaved={reload} />
           )}
         </div>
         <aside className="memory-side">
@@ -86,7 +89,7 @@ export function Memory({ onOpenJournal, onGoSettings }: { onOpenJournal: () => v
             <div className="muted small">人格 {r.persona} · 关于我 {r.about} · 记忆 {r.memory} · 近况 {r.recent}</div>
           </div>
           <div className="side-title">最近改动</div>
-          {!data.recentChanges.length && <p className="muted small">还没有改动。和 Kaze 聊天时说「记住……」，或者等对话结束后的后台复盘。</p>}
+          {!data.recentChanges.length && <p className="muted small">还没有改动。和 {who} 聊天时说「记住……」，或者等对话结束后的后台复盘。</p>}
           {data.recentChanges.map((e) => (
             <div key={e.id} className={`change ${e.revertedBy ? 'reverted' : ''}`}>
               <div className="change-meta">
@@ -103,7 +106,7 @@ export function Memory({ onOpenJournal, onGoSettings }: { onOpenJournal: () => v
   );
 }
 
-function Editor({ target, file, onSaved }: { target: MemoryTarget; file: { path: string; content: string; chars: number; limit: number }; onSaved: () => Promise<void> }) {
+function Editor({ agentId, target, file, onSaved }: { agentId: string; target: MemoryTarget; file: { path: string; content: string; chars: number; limit: number }; onSaved: () => Promise<void> }) {
   const [text, setText] = useState(file.content);
   const [msg, setMsg] = useState<string | null>(null);
   const dirty = text !== file.content;
@@ -113,7 +116,7 @@ function Editor({ target, file, onSaved }: { target: MemoryTarget; file: { path:
   const save = async () => {
     setMsg(null);
     try {
-      await api.saveMemory(target, text);
+      await api.saveMemory(agentId, target, text);
       await onSaved();
       setMsg('已保存，从下一次对话开始生效。');
     } catch (e) {

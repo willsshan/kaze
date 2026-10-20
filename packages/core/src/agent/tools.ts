@@ -8,7 +8,7 @@ import { sha256, unifiedDiff, type Journal } from '../vault/journal.ts';
 import { INBOX, KAZE_AREA, VaultError, type Vault } from '../vault/vault.ts';
 import { fetchPage, tavilySearch, urlPayload } from '../web/web.ts';
 import type { ApprovalRequest } from './approvals.ts';
-import { TARGET_NAMES, type MemoryService, type Op } from '../memory/memory.ts';
+import { TARGET_NAMES, blockMarks, type MemoryService, type Op } from '../memory/memory.ts';
 import { parseSkill, renderSkill, SKILLS_DIR, type Skills } from '../skills/skills.ts';
 import { parseLocal, repeatText, whenText, type Repeat, type Scheduler } from '../schedule/schedule.ts';
 import { describeWorkspaceTool } from '../workspace/tools.ts';
@@ -26,6 +26,8 @@ export type ToolContext = {
   searchChats: (query: string, limit: number) => { sessionId: string; title: string; role: string; text: string; createdAt: number }[];
   skills?: Skills;
   schedules?: Scheduler;
+  /** 这个对话属于哪个 Agent：新建的定时任务归它，查看和取消也只看它的 */
+  agentId?: string;
   /** 定时任务自己在跑（用户不在场）时为 true：不让它再建新的定时任务 */
   unattended?: () => boolean;
 };
@@ -50,6 +52,17 @@ function requireVault(ctx: ToolContext): Vault {
 }
 
 export function buildTools(ctx: ToolContext): AgentTool<any>[] {
+  // 别的 Agent 的人格、记忆和每日笔记里它的近况区块是它私有的：检索、阅读、浏览时都看不到
+  const own = ctx.memory?.agent ?? 'Kaze';
+  const othersPath = (rel: string) => {
+    const m = /^kaze\/agents\/([^/]+)(\/|$)/i.exec(rel.replace(/\\/g, '/').replace(/^\/+/, ''));
+    return !!m && m[1].toLowerCase() !== own.toLowerCase();
+  };
+  const ownHeading = blockMarks(own, ctx.memory?.name ?? own).heading.replace(/^#+\s*/, '');
+  const othersBlock = (heading: string) => / 近况$/.test(heading) && heading !== ownHeading;
+  const stripOthers = (md: string) =>
+    md.replace(/<!-- kaze(?::([^>]*?))? -->[\s\S]*?<!-- \/kaze(?::\1)? -->\n?/g, (block, folder: string | undefined) => ((folder ?? 'Kaze') === own ? block : ''));
+
   const tools: AgentTool<any>[] = [
     tool({
       name: 'search',
@@ -67,7 +80,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
         let count = 0;
         if (scope !== 'chats') {
           requireVault(ctx);
-          const hits = ctx.index()?.search(query, n) ?? [];
+          const hits = (ctx.index()?.search(query, n * 2) ?? []).filter((h) => !othersPath(h.path) && !othersBlock(h.heading)).slice(0, n);
           count += hits.length;
           paths.push(...hits.map((h) => h.path));
           if (hits.length) parts.push('【笔记】\n' + hits.map((h, i) => `${i + 1}. ${h.path} › ${h.heading}\n${h.snippet}`).join('\n\n'));
@@ -95,9 +108,10 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
         heading: Type.Optional(Type.String({ description: '只读这个标题下的内容' })),
       }),
       async execute({ path, heading }) {
+        if (othersPath(path)) throw new VaultError('这是另一个 Agent 的人格或记忆，每个 Agent 的记忆各自分开，你不能读。');
         const note = requireVault(ctx).read(path);
         if (!note) throw new VaultError(`没有这篇笔记：${path}`);
-        let body = note.text;
+        let body = stripOthers(note.text);
         if (heading) {
           const section = extractSection(body, heading);
           if (section === null) throw new VaultError(`${note.rel} 里没有标题「${heading}」`);
@@ -115,7 +129,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       parameters: Type.Object({ dir: Type.Optional(Type.String({ description: '相对路径，例如 工作' })) }),
       async execute({ dir }) {
         const { dirs, notes } = requireVault(ctx).list(dir);
-        const lines = [...dirs, ...notes];
+        const lines = [...dirs, ...notes].filter((p) => !othersPath(p));
         const shown = lines.slice(0, 200);
         return text(shown.join('\n') + (lines.length > shown.length ? `\n…还有 ${lines.length - shown.length} 项` : '') || '（空文件夹）');
       },
@@ -273,12 +287,12 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
         async execute(p) {
           if (ctx.unattended?.() && p.action !== 'list') return text('定时任务运行时不能新建或取消提醒，请在结果里告诉用户。');
           if (p.action === 'list') {
-            const all = sch.list().filter((s) => s.enabled);
+            const all = sch.list().filter((s) => s.enabled && (!ctx.agentId || s.agentId === ctx.agentId));
             if (!all.length) return text('现在没有生效中的提醒或定时任务。');
             return text(all.map((s) => `[${s.id.slice(0, 8)}] ${s.kind === 'task' ? '定时任务' : '提醒'}：${s.title}｜${repeatText(s.repeat)}${s.repeat.type !== 'once' && s.nextRun ? `｜下次 ${whenText(s.nextRun)}` : ''}`).join('\n'));
           }
           if (p.action === 'cancel') {
-            const hit = sch.list().filter((s) => p.id && s.id.startsWith(p.id.trim()));
+            const hit = sch.list().filter((s) => p.id && s.id.startsWith(p.id.trim()) && (!ctx.agentId || s.agentId === ctx.agentId));
             if (hit.length !== 1) return text(hit.length ? '编号匹配到多条，请写完整一点' : '没找到这个编号，先用 list 看看');
             sch.remove(hit[0].id);
             return text(`已取消：${hit[0].title}（${repeatText(hit[0].repeat)}）`);
@@ -291,7 +305,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
             if (!p.at) return text('缺少时间：一次性的要给 at，重复的要给 repeat 和 time。');
             repeat = { type: 'once', at: parseLocal(p.at) };
           }
-          const s = sch.add({ kind: p.kind ?? 'remind', title: p.title ?? '', prompt: p.prompt ?? null, repeat, createdIn: ctx.sessionId });
+          const s = sch.add({ kind: p.kind ?? 'remind', title: p.title ?? '', prompt: p.prompt ?? null, repeat, createdIn: ctx.sessionId, agentId: ctx.agentId });
           const what = s.kind === 'task' ? '定时任务' : '提醒';
           const when = s.repeat.type === 'once' ? whenText(s.nextRun!) : `${repeatText(s.repeat)}（第一次：${whenText(s.nextRun!)}）`;
           return text(`已设好${what}：${when}「${s.title}」。用户可以在「提醒」页面查看和取消。${s.kind === 'task' ? '到点时会自动执行，结果以通知发给用户。' : '到点会发系统通知。'}`, { id: s.id });

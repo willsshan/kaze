@@ -60,7 +60,7 @@ const structure = (k: Exclude<NoteKind, 'auto'>) =>
 const SECTION_NAMES = Object.values(SECTIONS).flatMap((s) => s.map(([h]) => h));
 
 export const NOTE_PROMPT = (kind: NoteKind, focus: string | null, related: string[]) => [
-  '你是一个笔记整理助手。下面是用户和助理 Kaze 的一段对话记录，请把它整理成一篇以后能直接复用的笔记。',
+  '你是一个笔记整理助手。下面是用户和私人助理的一段对话记录，请把它整理成一篇以后能直接复用的笔记。',
   '',
   '## 结构',
   kind === 'auto'

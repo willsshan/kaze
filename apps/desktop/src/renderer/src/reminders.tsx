@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type ParsedSchedule, type ScheduleView } from './api.ts';
+import { api, type Agent, type ParsedSchedule, type ScheduleView } from './api.ts';
+import { AgentAvatar } from './agents.tsx';
 import { Toggle } from './extensions.tsx';
 import { dayLabel, time } from './pages.tsx';
 
 // 「提醒」页：一句话新建；下面是提醒和定时任务两组列表。
 const EXAMPLES = ['明天下午三点提醒我给王老师回邮件', '每个工作日早上 9 点提醒我看日程', '每天早上 8 点帮我总结昨天的日记'];
 
-export function Reminders({ onOpenSession }: { onOpenSession: (id: string) => void }) {
+/** 所有 Agent 的提醒和任务都列在这里；新建的归当前 Agent */
+export function Reminders({ agents, agentId, onOpenSession }: { agents: Agent[]; agentId: string; onOpenSession: (id: string) => void }) {
+  const agentOf = (id: string) => agents.find((a) => a.id === id) ?? agents.find((a) => a.isDefault);
+  const current = agentOf(agentId);
   const [list, setList] = useState<ScheduleView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [login, setLogin] = useState<boolean | null>(null);
@@ -48,7 +52,10 @@ export function Reminders({ onOpenSession }: { onOpenSession: (id: string) => vo
       <div key={s.id} className={`sched ${s.enabled ? '' : 'off'} ${fresh === s.id ? 'flash' : ''}`} style={{ animationDelay: `${i * 30}ms` }}>
         <div className={`sched-icon ${s.kind}`}><SchedIcon kind={s.kind} /></div>
         <div className="sched-main">
-          <div className="sched-title">{s.title}</div>
+          <div className="sched-title">
+            {s.title}
+            {agents.length > 1 && <span className="sched-agent" title={`属于「${agentOf(s.agentId)?.name}」`}><AgentAvatar agent={agentOf(s.agentId)} size={16} />{agentOf(s.agentId)?.name}</span>}
+          </div>
           <div className="sched-when">
             <span className="sched-repeat">{s.repeatText}</span>
             {done ? <span className="muted">· {s.kind === 'task' ? '已完成' : '已提醒'}</span> : s.enabled && s.nextText && s.repeat.type !== 'once' && <span className="muted">· 下次 {s.nextText}</span>}
@@ -65,7 +72,7 @@ export function Reminders({ onOpenSession }: { onOpenSession: (id: string) => vo
               )}
               <div className="sched-actions">
                 <button className="link small" disabled={running === s.id} onClick={() => { setRunning(s.id); void act(() => api.runSchedule(s.id)).finally(() => setRunning(null)); }}>
-                  {running === s.id ? 'Kaze 正在做…' : '现在试一下'}
+                  {running === s.id ? `${agentOf(s.agentId)?.name ?? 'Kaze'} 正在做…` : '现在试一下'}
                 </button>
                 {s.sessionId && <button className="link small" onClick={() => onOpenSession(s.sessionId!)}>查看每次的记录</button>}
               </div>
@@ -86,7 +93,7 @@ export function Reminders({ onOpenSession }: { onOpenSession: (id: string) => vo
       <h1>提醒</h1>
       <p className="muted">到点提醒你，或者让 Kaze 按时帮你做事。在对话里直接说「明天下午三点提醒我……」也可以。</p>
 
-      <Composer onCreated={(id) => { setFresh(id); void reload(); }} />
+      <Composer agentId={agentId} agentName={agents.length > 1 ? current?.name : undefined} onCreated={(id) => { setFresh(id); void reload(); }} />
 
       <div className="login-row">
         <div>
@@ -108,7 +115,8 @@ export function Reminders({ onOpenSession }: { onOpenSession: (id: string) => vo
 }
 
 /** 一句话新建：停顿一下就让小模型识别时间，识别出来再确认 */
-function Composer({ onCreated }: { onCreated: (id: string) => void }) {
+/** agentName：有多个 Agent 时提示新建的归谁 */
+function Composer({ agentId, agentName, onCreated }: { agentId: string; agentName?: string; onCreated: (id: string) => void }) {
   const [text, setText] = useState('');
   const [parsed, setParsed] = useState<ParsedSchedule | null>(null);
   const [state, setState] = useState<'idle' | 'parsing' | 'none' | 'saving'>('idle');
@@ -135,7 +143,7 @@ function Composer({ onCreated }: { onCreated: (id: string) => void }) {
     if (!parsed) return;
     setState('saving');
     try {
-      const s = await api.addSchedule({ kind: parsed.kind, title: parsed.title, prompt: parsed.prompt, repeat: parsed.repeat });
+      const s = await api.addSchedule({ kind: parsed.kind, title: parsed.title, prompt: parsed.prompt, repeat: parsed.repeat, agent: agentId });
       setText('');
       setParsed(null);
       setState('idle');
@@ -167,7 +175,7 @@ function Composer({ onCreated }: { onCreated: (id: string) => void }) {
           <button className="btn-primary" disabled={state === 'saving'} onClick={() => void save()}>设好 ↩</button>
         </div>
       )}
-      {parsed?.kind === 'task' && <div className="muted small sched-hint">到点时 Kaze 会去做：{parsed.prompt}</div>}
+      {parsed?.kind === 'task' && <div className="muted small sched-hint">到点时 {agentName ?? 'Kaze'} 会去做：{parsed.prompt}</div>}
       {state === 'none' && <div className="muted small sched-hint">没认出时间。可以说得具体一点，比如「明天 9 点」「每周五下午 5 点」。</div>}
       {state === 'idle' && !text && (
         <div className="sched-examples">

@@ -145,7 +145,7 @@ function IntroStep({ onFinish }: { onFinish: () => void }) {
   const name = useRef('');
   const endRef = useRef<HTMLDivElement>(null);
   useEffect(() => { void endRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' }); }, [lines]);
-  useEffect(() => { void api.memory().then((m) => { if (m.available) setAbout(m.files.about.content); }).catch(() => {}); }, []);
+  useEffect(() => { void api.memory('kaze').then((m) => { if (m.available) setAbout(m.files.about.content); }).catch(() => {}); }, []);
 
   const send = async () => {
     const text = input.trim();

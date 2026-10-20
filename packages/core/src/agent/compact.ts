@@ -65,16 +65,16 @@ export function planCut(messages: AgentMessage[], keepTokens = COMPACT.keepToken
   return cut !== null && cut > 1 ? cut : null;
 }
 
-/** 给小模型看的原文：用户和 Kaze 的话、工具调用、截断后的工具结果 */
+/** 给小模型看的原文：用户和助理的话、工具调用、截断后的工具结果 */
 export function renderForSummary(msgs: AgentMessage[]): string {
   const lines: string[] = [];
   for (const m of msgs) {
     if (m.role === 'user') lines.push(`用户：${messageText(m)}`);
     else if (m.role === 'assistant') {
       const a = m as AssistantMessage;
-      for (const c of a.content) if (c.type === 'toolCall') lines.push(`（Kaze ${describeTool(c.name, c.arguments as Record<string, unknown>)}）`);
+      for (const c of a.content) if (c.type === 'toolCall') lines.push(`（助理 ${describeTool(c.name, c.arguments as Record<string, unknown>)}）`);
       const t = a.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('');
-      if (t.trim()) lines.push(`Kaze：${t}`);
+      if (t.trim()) lines.push(`助理：${t}`);
     } else if (m.role === 'toolResult') {
       const t = messageText(m as ToolResultMessage).replace(/\s+/g, ' ');
       lines.push(`（工具结果：${t.length > TOOL_RESULT_LIMIT ? `${t.slice(0, TOOL_RESULT_LIMIT)}…` : t}）`);

@@ -1,5 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
+import type { AgentInfo, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill };
@@ -30,6 +30,9 @@ export type ModelInfo = {
   ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; contextWindow: number; available: boolean;
   cost: { input: number; output: number; cacheRead: number };
 };
+/** 名单里的一个 Agent：带上它有几个对话、几个定时任务 */
+export type Agent = AgentInfo & { sessions: number; schedules: number; isDefault: boolean };
+export type AgentTemplate = { key: string; name: string; avatar: string; color: string; intro: string };
 export type UsageRow = { purpose: string; calls: number; input: number; cacheRead: number; output: number; costUsd: number };
 
 let conn: Promise<{ port: number; token: string }> | null = null;
@@ -68,8 +71,12 @@ async function call<T>(path: string, init: RequestInit = {}, retried = false): P
 const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path, init)).json() as Promise<T>;
 
 export const api = {
-  sessions: () => json<Session[]>('/sessions'),
-  createSession: (workspace?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify(workspace ? { workspace } : {}) }),
+  sessions: (agent: string) => json<Session[]>(`/sessions?agent=${encodeURIComponent(agent)}`),
+  createSession: (agent: string, workspace?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}) }) }),
+  agents: () => json<{ agents: Agent[]; templates: AgentTemplate[] }>('/agents'),
+  createAgent: (b: { name: string; avatar: string; color: string; template?: string }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),
+  updateAgent: (id: string, b: { name?: string; avatar?: string; color?: string }) => json<Agent>(`/agents/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  deleteAgent: (id: string) => json<{ ok: boolean; folder: string }>(`/agents/${id}`, { method: 'DELETE' }),
   deleteSession: (id: string) => json<{ ok: boolean }>(`/sessions/${id}`, { method: 'DELETE' }),
   renameSession: (id: string, title: string) => json<{ ok: boolean; title: string }>(`/sessions/${id}/title`, { method: 'PUT', body: JSON.stringify({ title }) }),
   setApproval: (id: string, mode: ApprovalMode) => json<{ ok: boolean }>(`/sessions/${id}/approval`, { method: 'PUT', body: JSON.stringify({ mode }) }),
@@ -91,12 +98,12 @@ export const api = {
   journal: () => json<JournalEntry[]>('/journal'),
   journalEntry: (id: number) => json<JournalDetail>(`/journal/${id}`),
   revert: (id: number) => json<JournalEntry>(`/journal/${id}/revert`, { method: 'POST' }),
-  memory: () => json<MemoryOverview>('/memory'),
-  saveMemory: (target: MemoryTarget, content: string) => json<{ ok: boolean }>(`/memory/${target}`, { method: 'PUT', body: JSON.stringify({ content }) }),
+  memory: (agent: string) => json<MemoryOverview>(`/memory?agent=${encodeURIComponent(agent)}`),
+  saveMemory: (agent: string, target: MemoryTarget, content: string) => json<{ ok: boolean }>(`/memory/${target}?agent=${encodeURIComponent(agent)}`, { method: 'PUT', body: JSON.stringify({ content }) }),
   reviewNow: () => json<{ ok: boolean }>('/memory/review', { method: 'POST', body: '{}' }),
   schedules: () => json<ScheduleView[]>('/schedules'),
   parseSchedule: (text: string) => json<{ parsed: ParsedSchedule | null }>('/schedules/parse', { method: 'POST', body: JSON.stringify({ text }) }),
-  addSchedule: (b: { kind: 'remind' | 'task'; title: string; prompt: string | null; repeat: Repeat }) =>
+  addSchedule: (b: { kind: 'remind' | 'task'; title: string; prompt: string | null; repeat: Repeat; agent?: string }) =>
     json<ScheduleView>('/schedules', { method: 'POST', body: JSON.stringify(b) }),
   setScheduleEnabled: (id: string, enabled: boolean) => json<{ ok: boolean }>(`/schedules/${id}`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
   deleteSchedule: (id: string) => json<{ ok: boolean }>(`/schedules/${id}`, { method: 'DELETE' }),

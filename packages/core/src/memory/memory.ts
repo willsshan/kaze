@@ -2,7 +2,7 @@
 //   Kaze/关于我.md               用户画像 + 长期情况，所有 Agent 共享
 //   Kaze/Agents/<名字>/人格.md    名字、说话风格
 //   Kaze/Agents/<名字>/记忆.md    工作约定、环境信息
-//   <日记目录>/YYYY-MM-DD.md      每日笔记里的 Kaze 区块 = 近况
+//   <日记目录>/YYYY-MM-DD.md      每日笔记里各 Agent 的区块 = 近况（Kaze 的是 <!-- kaze -->，别的 Agent 是 <!-- kaze:<目录名> -->）
 // 每类都有字数上限，写满就拒绝，让 Agent（或复盘）自己整合，常驻上下文因此有上界。
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -29,9 +29,13 @@ const TEMPLATES: Record<Target, (agent: string) => string> = {
 const DEFAULT_SECTION: Record<Target, string> = { about: '基本', memory: '约定', persona: '说话方式' };
 export const TARGET_NAMES: Record<Target | 'today', string> = { about: '关于我', memory: '记忆', persona: '人格', today: '今天的近况' };
 
-const BLOCK_START = '<!-- kaze -->';
-const BLOCK_END = '<!-- /kaze -->';
-const BLOCK_HEADING = '### Kaze 近况';
+/** 每日笔记里近况区块的标记。Kaze 自己沿用最早的写法，别的 Agent 带上目录名 */
+export type BlockMarks = { start: string; end: string; heading: string };
+const KAZE_MARKS: BlockMarks = { start: '<!-- kaze -->', end: '<!-- /kaze -->', heading: '### Kaze 近况' };
+export function blockMarks(folder = 'Kaze', name = folder): BlockMarks {
+  if (folder === 'Kaze') return KAZE_MARKS;
+  return { start: `<!-- kaze:${folder} -->`, end: `<!-- /kaze:${folder} -->`, heading: `### ${name} 近况` };
+}
 
 /** 计入上限的字数：去掉标题行和空行后的字符数 */
 export function countChars(md: string): number {
@@ -122,26 +126,26 @@ export function applyOps(md: string, ops: Op[], defaultSection: string): string 
 export type DayEntry = { day: string; summary: string | null; items: string[] };
 
 /** 解析每日笔记里的 Kaze 区块 */
-export function parseBlock(md: string | null): { summary: string | null; items: string[] } | null {
+export function parseBlock(md: string | null, marks = KAZE_MARKS): { summary: string | null; items: string[] } | null {
   if (!md) return null;
-  const s = md.indexOf(BLOCK_START);
-  const e = md.indexOf(BLOCK_END);
+  const s = md.indexOf(marks.start);
+  const e = md.indexOf(marks.end);
   if (s < 0 || e < s) return null;
-  const body = md.slice(s + BLOCK_START.length, e).split('\n').map((l) => l.trim()).filter(Boolean);
+  const body = md.slice(s + marks.start.length, e).split('\n').map((l) => l.trim()).filter(Boolean);
   const summary = body.find((l) => l.startsWith('>'))?.replace(/^>\s*/, '') ?? null;
   return { summary, items: body.filter((l) => l.startsWith('- ')).map((l) => l.slice(2)) };
 }
 
-export function renderBlock(b: { summary: string | null; items: string[] }): string {
-  return [BLOCK_START, BLOCK_HEADING, ...(b.summary ? [`> ${b.summary}`] : []), ...b.items.map((i) => `- ${i}`), BLOCK_END].join('\n');
+export function renderBlock(b: { summary: string | null; items: string[] }, marks = KAZE_MARKS): string {
+  return [marks.start, marks.heading, ...(b.summary ? [`> ${b.summary}`] : []), ...b.items.map((i) => `- ${i}`), marks.end].join('\n');
 }
 
 /** 把区块写回每日笔记：有就替换，没有就加在末尾，笔记里用户自己写的内容不动 */
-export function upsertBlock(md: string | null, day: string, block: string): string {
+export function upsertBlock(md: string | null, day: string, block: string, marks = KAZE_MARKS): string {
   if (!md) return `# ${day}\n\n${block}\n`;
-  const s = md.indexOf(BLOCK_START);
-  const e = md.indexOf(BLOCK_END);
-  if (s >= 0 && e > s) return md.slice(0, s) + block + md.slice(e + BLOCK_END.length);
+  const s = md.indexOf(marks.start);
+  const e = md.indexOf(marks.end);
+  if (s >= 0 && e > s) return md.slice(0, s) + block + md.slice(e + marks.end.length);
   return `${md.replace(/\n*$/, '')}\n\n${block}\n`;
 }
 
@@ -169,7 +173,31 @@ export function addQuickNote(md: string | null, day: string, text: string, time:
 }
 
 export class MemoryService {
-  constructor(private readonly notes: Notes, private readonly journal: Journal, readonly agent = 'Kaze') {}
+  private readonly marks: BlockMarks;
+  private readonly others = new Map<string, MemoryService>();
+
+  /**
+   * agent：记忆目录名（Kaze/Agents/<agent>/）；name：显示的名字；
+   * persona：笔记文件夹里还没有人格文件时用的人格（新建 Agent 时选的模板）
+   */
+  constructor(
+    private readonly notes: Notes, private readonly journal: Journal,
+    readonly agent = 'Kaze', readonly name = agent, readonly persona: string | null = null,
+  ) {
+    this.marks = blockMarks(agent, name);
+  }
+
+  /** 某个 Agent 的记忆：人格、记忆、近况是它自己的，「关于我」大家共享 */
+  as(a: { folder: string; name: string; persona?: string | null }): MemoryService {
+    if (a.folder === this.agent && a.name === this.name) return this;
+    const key = `${a.folder}\n${a.name}\n${a.persona ?? ''}`;
+    let m = this.others.get(key);
+    if (!m) {
+      m = new MemoryService(this.notes, this.journal, a.folder, a.name, a.persona || null);
+      this.others.set(key, m);
+    }
+    return m;
+  }
 
   private vault(): Vault {
     const v = this.notes.vault;
@@ -203,7 +231,7 @@ export class MemoryService {
 
   read(target: Target): string {
     const note = this.vault().read(this.path(target));
-    return note?.text ?? TEMPLATES[target](this.agent);
+    return note?.text ?? (target === 'persona' && this.persona ? this.persona : TEMPLATES[target](this.name));
   }
 
   /** 改常驻记忆。超过上限就整体拒绝，并把现有内容带回去，方便删旧加新。 */
@@ -234,7 +262,7 @@ export class MemoryService {
 
   day(day: string): DayEntry {
     const note = this.vault().read(this.dailyPath(day));
-    const b = parseBlock(note?.text ?? null);
+    const b = parseBlock(note?.text ?? null, this.marks);
     return { day, summary: b?.summary ?? null, items: b?.items ?? [] };
   }
 
@@ -273,7 +301,7 @@ export class MemoryService {
   private writeDay(day: string, block: { summary: string | null; items: string[] }, summary: string, meta: WriteMeta) {
     const path = this.dailyPath(day);
     const before = this.vault().read(path)?.text ?? null;
-    this.write(path, upsertBlock(before, day, renderBlock(block)), summary, meta);
+    this.write(path, upsertBlock(before, day, renderBlock(block, this.marks), this.marks), summary, meta);
   }
 
   private write(path: string, after: string, summary: string, meta: WriteMeta) {
@@ -320,7 +348,7 @@ export class MemoryService {
       memory: [
         `### 关于用户（${this.path('about')}）\n${strip(this.read('about')) || '（还是空的）'}`,
         `### 你的记忆（${this.path('memory')}）\n${strip(this.read('memory')) || '（还是空的）'}`,
-        `### 近况（每日笔记 ${this.dailyFolder()}/ 里的 Kaze 区块）\n${recentLines.join('\n')}`,
+        `### 近况（每日笔记 ${this.dailyFolder()}/ 里的「${this.marks.heading.slice(4)}」区块）\n${recentLines.join('\n')}`,
       ].join('\n\n'),
     };
   }
@@ -352,7 +380,7 @@ export class MemoryService {
 
   /** 这篇笔记是不是记忆文件（改动记录里用来归类） */
   isMemoryPath(path: string): boolean {
-    return (['about', 'memory', 'persona'] as Target[]).some((t) => this.path(t) === path) || (existsSync(this.vault().root) && path.startsWith(`${this.dailyFolder()}/`));
+    return path === this.path('about') || path.startsWith(`${KAZE_AREA}/Agents/`) || (existsSync(this.vault().root) && path.startsWith(`${this.dailyFolder()}/`));
   }
 }
 

@@ -15,6 +15,7 @@ import { Journal } from './vault/journal.ts';
 import { Notes } from './vault/notes.ts';
 import { MemoryService } from './memory/memory.ts';
 import { Background } from './memory/background.ts';
+import { Agents } from './agent/agents.ts';
 import { Skills } from './skills/skills.ts';
 import { McpManager } from './mcp/mcp.ts';
 import { Scheduler, whenText } from './schedule/schedule.ts';
@@ -37,8 +38,9 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
   journal.prune();
   const approvals = new Approvals();
   const memory = new MemoryService(notes, journal);
+  const agents = new Agents(store.db);
   // 测试时可以把空闲等待调短
-  const background = new Background({ store, gateway, memory }, process.env.KAZE_REVIEW_IDLE_MS ? { idleMs: Number(process.env.KAZE_REVIEW_IDLE_MS) } : {});
+  const background = new Background({ store, gateway, memory, agents }, process.env.KAZE_REVIEW_IDLE_MS ? { idleMs: Number(process.env.KAZE_REVIEW_IDLE_MS) } : {});
   background.start();
   const skills = new Skills(dir, config, notes, journal);
   // MCP 连上或断开后，空闲的对话下一轮换上新的工具清单
@@ -47,9 +49,10 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
   const notify = opts.notify ?? ((n: Notice) => console.log(`[kaze] 通知：${n.title} — ${n.body}`));
   // 提醒到点只发通知；定时任务交给 Kaze 跑一遍，把结论发通知
   const scheduler: Scheduler = new Scheduler(store.db, async (s, late) => {
+    const who = agents.resolve(s.agentId).name;
     if (s.kind === 'remind') {
       const body = late && s.nextRun ? `${s.title}\n（原定 ${whenText(s.nextRun)}，当时电脑没开或在睡眠）` : s.title;
-      notify({ title: 'Kaze 提醒你', body, scheduleId: s.id });
+      notify({ title: `${who} 提醒你`, body, scheduleId: s.id });
       scheduler.setResult(s.id, '已提醒');
       return;
     }
@@ -57,19 +60,19 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
       const r = await runtime!.runTask(s);
       if (r.sessionId !== s.sessionId) scheduler.setSession(s.id, r.sessionId);
       scheduler.setResult(s.id, r.text);
-      notify({ title: `Kaze · ${s.title}`, body: r.text.replace(/\s+/g, ' ').slice(0, 200) || '已完成', sessionId: r.sessionId, scheduleId: s.id });
+      notify({ title: `${who} · ${s.title}`, body: r.text.replace(/\s+/g, ' ').slice(0, 200) || '已完成', sessionId: r.sessionId, scheduleId: s.id });
     } catch (e) {
-      notify({ title: `Kaze · ${s.title} 没有完成`, body: e instanceof Error ? e.message : String(e), scheduleId: s.id });
+      notify({ title: `${who} · ${s.title} 没有完成`, body: e instanceof Error ? e.message : String(e), scheduleId: s.id });
       throw e;
     }
   });
   const changes = new Changes(store.db);
-  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, skills, mcp, schedules: scheduler, changes, dataDir: dir, onTurnEnd: (id) => background.touch(id) });
+  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, agents, skills, mcp, schedules: scheduler, changes, dataDir: dir, onTurnEnd: (id) => background.touch(id) });
   mcp.start();
   scheduler.start();
   for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => void mcp.close().finally(() => process.exit(0)));
   const token = process.env.KAZE_CORE_TOKEN ?? randomBytes(24).toString('hex');
-  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes });
+  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents });
   return new Promise((resolve) => {
     serve({ fetch: app.fetch, hostname: '127.0.0.1', port: Number(process.env.KAZE_CORE_PORT ?? 0) }, (addr) => {
       const info = { port: addr.port, token, dataDir: dir, pid: process.pid };

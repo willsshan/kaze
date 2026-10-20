@@ -18,3 +18,4 @@ export { NOTE_KINDS, type NoteDraft, type NoteKind } from './notes/session-note.
 export type { ApprovalMode } from './agent/approvals.ts';
 export type { Activity } from './workspace/tools.ts';
 export type { ChangeSummary } from './workspace/changes.ts';
+export type { AgentInfo } from './agent/agents.ts';

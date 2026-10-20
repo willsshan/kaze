@@ -21,6 +21,7 @@ import type { Schedule, Scheduler } from '../schedule/schedule.ts';
 import { Workspace, projectInstructions, sensitivePaths } from '../workspace/workspace.ts';
 import { workspaceTools, type Activity } from '../workspace/tools.ts';
 import { dangerousCommand, shellFor } from '../workspace/command.ts';
+import type { AgentInfo, Agents } from './agents.ts';
 import { reviewCommand } from './reviewer.ts';
 import type { Changes } from '../workspace/changes.ts';
 
@@ -65,6 +66,8 @@ export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron' };
 
 export type RuntimeDeps = {
   gateway: ModelGateway; store: Store; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals; memory: MemoryService;
+  /** 多个 Agent：没给就只有 Kaze */
+  agents?: Agents;
   skills?: Skills; mcp?: McpManager; schedules?: Scheduler; changes?: Changes;
   /** Kaze 自己的数据目录：Kaze 看电脑上的文件时不能碰（里面有对话库和加密的密钥） */
   dataDir?: string;
@@ -101,6 +104,9 @@ export class Runtime {
     if (comp && kept[0]?.role === 'user') history = [injectSummary(kept[0], comp.summary), ...kept.slice(1)];
     const webSearchKey = () => this.gateway.apiKey('tavily');
     const day = dayKey();
+    // 这个对话属于哪个 Agent：用它的人格、记忆和近况；「关于我」大家共享
+    const agentInfo = this.agentOf(session?.agentId);
+    const memory = this.memoryOf(agentInfo);
     const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false, referenced: new Set(), autoAllowed: new Set() };
     for (const m of stored) if (m.role === 'user') for (const p of splitRefs(stripTime(textOf(m.content))).refs) live.referenced.add(resolve(p));
     // 先按审批方式判断要不要问；定时任务没人在场，按「替我审批」的规则判断（不找小模型），要问的一律不做
@@ -146,7 +152,8 @@ export class Runtime {
       confirm,
       webSearchKey,
       onWrite: () => this.deps.notes.reindexNow(),
-      memory: this.deps.memory,
+      memory,
+      agentId: agentInfo?.id,
       searchChats: (q, n) => this.store.searchMessages(q, n, sessionId),
       skills: this.deps.skills,
       schedules: this.deps.schedules,
@@ -176,10 +183,10 @@ export class Runtime {
               : { root: session.workspace, name: session.workspace, shell: '', missing: true }
             : undefined,
           computer: !session?.workspace && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
-        }, this.snapshot(sessionId, day)),
+        }, this.snapshot(sessionId, day, memory)),
         tools,
-        model: this.gateway.resolveRef(session?.model ?? null),
-        thinkingLevel: (session?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel,
+        model: this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null),
+        thinkingLevel: (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel,
       },
       streamFn: this.gateway.streamFn,
       getApiKey: (provider) => this.gateway.apiKey(provider),
@@ -201,17 +208,28 @@ export class Runtime {
    * 常驻记忆快照：同一个会话在同一天里只取一次并存进库，Core 重启也不变，
    * 这样系统提示词前缀一直相同，能命中缓存。过了凌晨 4 点再聊，就换成新的一天的快照。
    */
-  private snapshot(sessionId: string, day: string): Snapshot | null {
+  private snapshot(sessionId: string, day: string, memory: MemoryService): Snapshot | null {
     const saved = this.store.getSnapshot(sessionId);
     if (saved.snapshot && saved.day === day) return JSON.parse(saved.snapshot) as Snapshot;
     let snap: Snapshot | null = null;
     try {
-      snap = this.deps.memory.snapshot();
+      snap = memory.snapshot();
     } catch {
       // 读不到记忆文件时先不带记忆，不影响对话
     }
     if (snap) this.store.setSnapshot(sessionId, JSON.stringify(snap), day);
+    // 没连笔记文件夹：没有记忆，但别的 Agent 也要用自己的人格
+    else if (memory.agent !== 'Kaze' && memory.persona) snap = { persona: memory.persona.replace(/^#\s.*\n+/, '').trim(), memory: '' };
     return snap;
+  }
+
+  private agentOf(id: string | null | undefined): AgentInfo | undefined {
+    return this.deps.agents?.resolve(id);
+  }
+
+  /** 某个 Agent 的记忆服务 */
+  memoryOf(agent: AgentInfo | undefined): MemoryService {
+    return agent ? this.deps.memory.as(agent) : this.deps.memory;
   }
 
   async chat(sessionId: string, text: string, emit: (e: ChatEvent) => void, opts: ChatOptions = {}): Promise<void> {
@@ -277,7 +295,7 @@ export class Runtime {
   async runTask(s: Schedule): Promise<{ sessionId: string; text: string }> {
     let sessionId = s.sessionId && this.store.getSession(s.sessionId) ? s.sessionId : null;
     if (!sessionId) {
-      sessionId = this.store.createSession().id;
+      sessionId = this.store.createSession(this.agentOf(s.agentId)?.id).id;
       this.store.renameSession(sessionId, `定时：${s.title}`.slice(0, 24));
     }
     let out = '';
@@ -329,11 +347,17 @@ export class Runtime {
     }
   }
 
-  /** 换模型或思考强度：存进会话，并作为以后新对话的默认值；正在用的 Agent 下一轮生效 */
+  /**
+   * 换模型或思考强度：存进会话，并作为这个 Agent 以后新对话的默认值；正在用的 Agent 下一轮生效。
+   * Kaze 自己的默认就是设置里的默认主模型（快速唤起等也用它）。
+   */
   setModel(sessionId: string, ref: string, thinking: ThinkingLevel) {
     const model = this.gateway.resolveRef(ref);
-    this.store.setSessionModel(sessionId, `${model.provider}/${model.id}`, thinking);
-    this.deps.config.update({ models: { ...this.deps.config.get().models, 'kaze-main': { provider: String(model.provider), model: model.id } }, thinking });
+    const id = `${model.provider}/${model.id}`;
+    this.store.setSessionModel(sessionId, id, thinking);
+    const agent = this.agentOf(this.store.getSession(sessionId)?.agentId);
+    if (agent && agent.id !== 'kaze') this.deps.agents!.update(agent.id, { model: id, thinking });
+    else this.deps.config.update({ models: { ...this.deps.config.get().models, 'kaze-main': { provider: String(model.provider), model: model.id } }, thinking });
     const live = this.live.get(sessionId);
     if (live) {
       live.agent.state.model = model;
@@ -390,10 +414,15 @@ export class Runtime {
     return this.deps.mcp?.describe(name) ?? describeTool(name, args);
   }
 
+  /** 这个对话正在回答（包括定时任务在跑） */
+  isBusy(sessionId: string): boolean {
+    return !!this.live.get(sessionId)?.agent.state.isStreaming;
+  }
+
   /** 删除对话；正在回答（包括定时任务正在跑）时不让删，返回原因 */
   deleteSession(sessionId: string): string | null {
     const l = this.live.get(sessionId);
-    if (l?.agent.state.isStreaming) return 'Kaze 正在这个对话里回答，先停止再删除';
+    if (l?.agent.state.isStreaming) return '正在这个对话里回答，先停止再删除';
     this.live.delete(sessionId);
     this.store.deleteSession(sessionId);
     return null;
