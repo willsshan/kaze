@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, formatCost, formatTokens, resetConnection, type Config, type JournalDetail, type JournalEntry, type NotesInfo } from './api.ts';
+import { api, formatCost, formatTokens, resetConnection, type BalanceRow, type Config, type JournalDetail, type JournalEntry, type NotesInfo } from './api.ts';
 import { ProviderSetup } from './providers.tsx';
 import { APPROVAL } from './workspace.tsx';
 import { AboutUpdate } from './update.tsx';
@@ -207,7 +207,8 @@ export function Usage() {
     <div className="page">
       <div className="drag page-drag" />
       <h1>用量 · 近 14 天</h1>
-      <p className="muted">费用按模型目录价格估算，以服务商账单为准。合计 {formatCost(total)}</p>
+      <Balances />
+      <p className="muted usage-note">费用按模型目录价格估算，以服务商账单为准。合计 {formatCost(total)}</p>
       <section className="box">
         <div className="row head"><span>用途</span><span>调用</span><span>输入</span><span>缓存命中</span><span>输出</span><span>费用</span></div>
         {rows.map((r) => (
@@ -223,6 +224,55 @@ export function Usage() {
         {!rows.length && <div className="row muted">还没有用量</div>}
       </section>
     </div>
+  );
+}
+
+/** 余额低于这个数就提醒一句 */
+const LOW_BALANCE = 5;
+const money = (n: number, currency: string) => `${currency === 'USD' ? '$' : '¥'}${n.toFixed(2)}`;
+
+/** 账户余额：填了 Key 且支持查询的服务商（DeepSeek、Kimi）。都不支持时不显示 */
+function Balances() {
+  const [rows, setRows] = useState<BalanceRow[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setRows(await api.balance());
+    } catch {
+      setRows([]);
+    }
+    setLoading(false);
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  if (!rows?.length) return rows === null ? <section className="box balance"><div className="row muted">正在查询余额…</div></section> : null;
+  return (
+    <section className="box balance">
+      {rows.map((b) => (
+        <div className="row" key={b.provider}>
+          <div className="balance-main">
+            <span className="muted small">{b.providerName} 账户余额</span>
+            {'error' in b ? (
+              <span className="balance-error">查不到：{b.error}</span>
+            ) : (
+              <>
+                <span className={`balance-total ${!b.available || b.total < LOW_BALANCE ? 'low' : ''}`}>{money(b.total, b.currency)}</span>
+                <span className="muted small">
+                  {b.granted !== null && b.toppedUp !== null && `赠送 ${money(b.granted, b.currency)} · 充值 ${money(b.toppedUp, b.currency)}`}
+                  {!b.available ? ' · 余额不足，现在用不了，充值后就能继续' : b.total < LOW_BALANCE ? ' · 余额不多了' : ''}
+                </span>
+              </>
+            )}
+          </div>
+          <div className="balance-actions">
+            <a className="link small" href={b.topUpUrl}>去充值 →</a>
+            <button className="btn-outline small" disabled={loading} onClick={() => void load()}>{loading ? '查询中…' : '刷新'}</button>
+          </div>
+        </div>
+      ))}
+    </section>
   );
 }
 

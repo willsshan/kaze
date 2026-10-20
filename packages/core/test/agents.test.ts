@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -11,6 +11,9 @@ import { Agents, DEFAULT_AGENT, personaText } from '../src/agent/agents.ts';
 import { Scheduler } from '../src/schedule/schedule.ts';
 import { NoteIndex } from '../src/search/note-index.ts';
 import { buildTools, type ToolContext } from '../src/agent/tools.ts';
+import { ConfigStore } from '../src/config.ts';
+import { Skills } from '../src/skills/skills.ts';
+import { buildCard, importCard, parseCard, previewCard } from '../src/agent/card.ts';
 
 function setup() {
   const root = join(mkdtempSync(join(tmpdir(), 'kaze-agents-')), 'notes');
@@ -123,5 +126,64 @@ describe('多个 Agent', () => {
     expect(await kaze('read_note', { path: diary })).not.toContain('周报初稿');
     expect(await work('read_note', { path: diary })).toContain('周报初稿');
     expect(await work('read_note', { path: diary })).not.toContain('爬山');
+  });
+
+  it('角色卡：导出人格、技能、可选的记忆；另一台电脑导入后改名、不覆盖已有技能；「关于我」不导出', () => {
+    // 这台电脑：工作搭子，带一个技能和一条记忆
+    const a = setup();
+    const notesA = { vault: a.vault, available: true, reindexSoon: () => {} } as unknown as Notes;
+    const skillsA = new Skills(join(a.root, '..', 'data'), new ConfigStore(join(a.root, '..', 'data')), notesA, a.journal);
+    skillsA.create('写周报', '写周报时用', '只写三条');
+    writeFileSync(join(skillsA.root, '写周报', '模板.md'), '# 周报模板\n');
+    const w = a.agents.create({ name: '工作搭子', avatar: '☕', color: '#a8691b', template: 'work' });
+    const wm = a.memory.as(w);
+    wm.apply('memory', [{ op: 'add', text: '周报周五下午发' }], meta);
+    wm.apply('about', [{ op: 'add', text: '我叫小明' }], meta);
+    const plain = buildCard(w, wm, skillsA, {}).card;
+    expect(plain.memory).toBeUndefined();
+    expect(plain.skills).toEqual([]);
+    const { card } = buildCard(w, wm, skillsA, { memory: true, skills: ['写周报'] });
+    const text = JSON.stringify(card);
+    expect(text).not.toContain('小明');
+    expect(card.persona).toContain('名字：工作搭子');
+    expect(card.skills[0].files['模板.md']).toBe('# 周报模板\n');
+
+    // 另一台电脑：已经有一个叫工作搭子的 Agent，也已经有「写周报」技能
+    const b = setup();
+    const notesB = { vault: b.vault, available: true, reindexSoon: () => {} } as unknown as Notes;
+    const skillsB = new Skills(join(b.root, '..', 'data'), new ConfigStore(join(b.root, '..', 'data')), notesB, b.journal);
+    b.agents.create({ name: '工作搭子' });
+    skillsB.create('写周报', '我自己的', '五条');
+    skillsB.create('别的', '无关', '无关');
+    const parsed = parseCard(text);
+    const p = previewCard(parsed, b.agents, skillsB);
+    expect(p.suggestedName).toBe('工作搭子 2');
+    expect(p.skills).toMatchObject([{ name: '写周报', exists: true, files: 2, warning: null }]);
+    const deps = { agents: b.agents, skills: skillsB, memoryOf: (x: Parameters<MemoryService['as']>[0]) => b.memory.as(x), vaultConnected: true, folderUsed: () => false };
+    const r = importCard(parsed, { name: p.suggestedName, skills: ['写周报'], memory: true }, deps);
+    expect(r.agent).toMatchObject({ name: '工作搭子 2', avatar: '☕', color: '#a8691b' });
+    expect(r.skills).toEqual([]);
+    expect(r.warnings.join()).toContain('保留了你原来的');
+    expect(skillsB.read('写周报')).toContain('五条');
+    const im = b.memory.as(r.agent);
+    expect(im.read('persona')).toContain('名字：工作搭子 2');
+    expect(im.read('persona')).toContain('主动指出风险');
+    expect(im.read('memory')).toContain('周报周五下午发');
+    expect(im.read('memory')).toMatch(/^# 工作搭子 2 的记忆/);
+    expect(readFileSync(join(b.root, 'Kaze/Agents/工作搭子 2/人格.md'), 'utf-8')).toContain('名字：工作搭子 2');
+
+    // 第三台电脑：没有这个技能，就连附带文件一起导入；不勾记忆就不带
+    const c = setup();
+    const skillsC = new Skills(join(c.root, '..', 'data'), new ConfigStore(join(c.root, '..', 'data')), { vault: c.vault, available: true, reindexSoon: () => {} } as unknown as Notes, c.journal);
+    const r2 = importCard(parsed, { name: '同事', skills: ['写周报'] }, { ...deps, agents: c.agents, skills: skillsC, memoryOf: (x) => c.memory.as(x) });
+    expect(r2.skills).toEqual(['写周报']);
+    expect(skillsC.readFile(skillsC.find('写周报')!.id, '模板.md')).toBe('# 周报模板\n');
+    expect(c.memory.as(r2.agent).read('memory')).not.toContain('周五');
+
+    expect(() => parseCard('{"a":1}')).toThrow(/不是 Kaze 的角色卡/);
+    expect(() => parseCard('not json')).toThrow(/不是 Kaze 的角色卡/);
+    expect(() => parseCard(JSON.stringify({ ...card, version: 2 }))).toThrow(/升级/);
+    // Kaze 自己的风纹头像导出后换成叶子
+    expect(previewCard(parseCard(JSON.stringify(buildCard(a.agents.resolve('kaze'), a.memory, skillsA, {}).card)), b.agents, skillsB)).toMatchObject({ suggestedName: 'Kaze 2', avatar: '🍃' });
   });
 });

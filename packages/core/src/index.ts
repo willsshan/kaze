@@ -19,3 +19,5 @@ export type { ApprovalMode } from './agent/approvals.ts';
 export type { Activity } from './workspace/tools.ts';
 export type { ChangeSummary } from './workspace/changes.ts';
 export type { AgentInfo } from './agent/agents.ts';
+export type { CardPreview } from './agent/card.ts';
+export type { Balance } from './llm/balance.ts';

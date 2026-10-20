@@ -29,6 +29,8 @@ import { APPROVAL_MODES, type ApprovalMode } from './agent/approvals.ts';
 import { Workspace, WorkspaceError } from './workspace/workspace.ts';
 import type { Changes } from './workspace/changes.ts';
 import { AGENT_TEMPLATES, AgentError, DEFAULT_AGENT, type Agents, type AgentInfo } from './agent/agents.ts';
+import { BALANCE_SOURCES, fetchBalance } from './llm/balance.ts';
+import { buildCard, cardFileName, importCard, parseCard, previewCard } from './agent/card.ts';
 import { KAZE_AREA } from './vault/vault.ts';
 
 export type AppDeps = {
@@ -249,12 +251,14 @@ export function createApp(deps: AppDeps) {
     const counts = store.db.prepare('SELECT count(*) AS n FROM sessions WHERE agent_id = ?').get(a.id) as { n: number };
     return { ...a, sessions: counts.n, schedules: scheduler.list().filter((s) => s.agentId === a.id).length, isDefault: a.id === DEFAULT_AGENT };
   };
+  /** 笔记文件夹里这个 Agent 目录是不是已经有了（删掉的 Agent 留下的） */
+  const agentFolderUsed = (folder: string) => !!notes.vault && existsSync(join(notes.vault.root, KAZE_AREA, 'Agents', folder));
   app.get('/agents', (c) => c.json({ agents: agents.list().map(agentView), templates: AGENT_TEMPLATES.map(({ key, name, avatar, color, intro }) => ({ key, name, avatar, color, intro })) }));
   app.post('/agents', async (c) => {
     const b = await c.req.json<{ name: string; avatar?: string; color?: string; template?: string }>();
     try {
       const vault = notes.vault;
-      const a = agents.create(b, (folder) => !!vault && existsSync(join(vault.root, KAZE_AREA, 'Agents', folder)));
+      const a = agents.create(b, agentFolderUsed);
       // 连着笔记文件夹就把人格写成文件，用户在记忆面板和任何编辑器里都能改
       if (vault) runtime.memoryOf(a).replace('persona', a.persona, { reason: `新建 Agent「${a.name}」`, tool: 'panel', actor: 'user', summary: `新建 Agent「${a.name}」的人格` });
       return c.json(agentView(a));
@@ -298,6 +302,37 @@ export function createApp(deps: AppDeps) {
       return c.json({ error: e instanceof AgentError ? e.message : String(e) }, 400);
     }
     return c.json({ ok: true, folder: `${KAZE_AREA}/Agents/${a.folder}` });
+  });
+
+  // ---------- 角色卡 ----------
+  /** 导出：返回角色卡内容，由桌面端弹出「存储为」保存成文件 */
+  app.post('/agents/:id/card', async (c) => {
+    const a = agents.get(c.req.param('id'));
+    if (!a) return c.json({ error: 'not found' }, 404);
+    const b = await c.req.json<{ memory?: boolean; skills?: string[] }>();
+    const { card, skipped } = buildCard(a, runtime.memoryOf(a), skills, b);
+    return c.json({ fileName: cardFileName(a.name), text: JSON.stringify(card, null, 2), skipped });
+  });
+  /** 导入前预览 */
+  app.post('/agent-cards/preview', async (c) => {
+    const b = await c.req.json<{ text: string }>();
+    try {
+      return c.json(previewCard(parseCard(b.text), agents, skills));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/agent-cards/import', async (c) => {
+    const b = await c.req.json<{ text: string; name: string; avatar?: string; color?: string; skills?: string[]; memory?: boolean }>();
+    try {
+      const r = importCard(parseCard(b.text), b, {
+        agents, skills, memoryOf: (a) => runtime.memoryOf(a), vaultConnected: !!notes.vault, folderUsed: agentFolderUsed,
+      });
+      runtime.invalidate();
+      return c.json({ agent: agentView(r.agent), skills: r.skills, warnings: r.warnings });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
   });
 
   // ---------- 记忆 ----------
@@ -543,6 +578,18 @@ export function createApp(deps: AppDeps) {
     return c.json({ ok: true });
   });
 
+  /** 填了 Key 且支持查询的服务商的账户余额（DeepSeek、Kimi） */
+  app.get('/balance', async (c) => {
+    const ids = Object.keys(BALANCE_SOURCES).filter((p) => gateway.apiKey(p));
+    const out = await Promise.all(ids.map(async (p) => {
+      try {
+        return await fetchBalance(p, gateway.apiKey(p)!);
+      } catch (e) {
+        return { provider: p, providerName: BALANCE_SOURCES[p].name, topUpUrl: BALANCE_SOURCES[p].topUpUrl, error: (e as Error).message };
+      }
+    }));
+    return c.json(out);
+  });
   app.get('/usage', (c) => {
     const days = Number(c.req.query('days') ?? 14);
     return c.json(store.usageSince(Date.now() - days * 86_400_000));

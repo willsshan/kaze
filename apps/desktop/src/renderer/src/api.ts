@@ -1,5 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { AgentInfo, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
+import type { AgentInfo, Balance, CardPreview, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill };
@@ -32,6 +32,8 @@ export type ModelInfo = {
 };
 /** 名单里的一个 Agent：带上它有几个对话、几个定时任务 */
 export type Agent = AgentInfo & { sessions: number; schedules: number; isDefault: boolean };
+export type { CardPreview };
+export type BalanceRow = Balance | { provider: string; providerName: string; topUpUrl: string; error: string };
 export type AgentTemplate = { key: string; name: string; avatar: string; color: string; intro: string };
 export type UsageRow = { purpose: string; calls: number; input: number; cacheRead: number; output: number; costUsd: number };
 
@@ -76,6 +78,11 @@ export const api = {
   agents: () => json<{ agents: Agent[]; templates: AgentTemplate[] }>('/agents'),
   createAgent: (b: { name: string; avatar: string; color: string; template?: string }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),
   updateAgent: (id: string, b: { name?: string; avatar?: string; color?: string }) => json<Agent>(`/agents/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  exportCard: (id: string, b: { memory: boolean; skills: string[] }) =>
+    json<{ fileName: string; text: string; skipped: string[] }>(`/agents/${id}/card`, { method: 'POST', body: JSON.stringify(b) }),
+  previewCard: (text: string) => json<CardPreview>('/agent-cards/preview', { method: 'POST', body: JSON.stringify({ text }) }),
+  importCard: (b: { text: string; name: string; skills: string[]; memory: boolean }) =>
+    json<{ agent: Agent; skills: string[]; warnings: string[] }>('/agent-cards/import', { method: 'POST', body: JSON.stringify(b) }),
   deleteAgent: (id: string) => json<{ ok: boolean; folder: string }>(`/agents/${id}`, { method: 'DELETE' }),
   deleteSession: (id: string) => json<{ ok: boolean }>(`/sessions/${id}`, { method: 'DELETE' }),
   renameSession: (id: string, title: string) => json<{ ok: boolean; title: string }>(`/sessions/${id}/title`, { method: 'PUT', body: JSON.stringify({ title }) }),
@@ -88,6 +95,7 @@ export const api = {
   search: (q: string, opts: { role?: 'user' | 'assistant'; days?: number } = {}, signal?: AbortSignal) =>
     json<ChatSearchResult>(`/search?${new URLSearchParams({ q, ...(opts.role ? { role: opts.role } : {}), ...(opts.days ? { days: String(opts.days) } : {}) })}`, { signal }),
   settings: () => json<Config>('/settings'),
+  balance: () => json<BalanceRow[]>('/balance'),
   usage: (days = 14) => json<UsageRow[]>(`/usage?days=${days}`),
   models: () => json<{ models: ModelInfo[]; defaultModel: string; defaultThinking: Thinking }>('/models'),
   setSessionModel: (id: string, model: string, thinking: Thinking) =>

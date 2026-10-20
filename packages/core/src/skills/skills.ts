@@ -4,7 +4,7 @@
 // 开头用 YAML frontmatter 写 name 和 description，和 Claude / Hana 的技能格式通用，可以直接拷进来用。
 // 平时提示词里只放每个技能一行说明，模型判断用得上时再用 use_skill 读全文，省 token。
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import type { ConfigStore } from '../config.ts';
 import { estimateTokens, screen } from '../memory/memory.ts';
 import type { Journal } from '../vault/journal.ts';
@@ -180,6 +180,38 @@ export class Skills {
     if (existsSync(join(dir, ENTRY))) this.writeEntry(id, null, `删除技能「${id}」`, { reason: '在「技能与工具」里删除', actor: 'user' });
     rmSync(dir, { recursive: true, force: true });
     this.setEnabled(id, true);
+  }
+
+  /** 角色卡导出用：技能文件夹里的文本文件（路径 → 内容）；图片等二进制文件跳过，放进 skipped */
+  exportFiles(id: string): { files: Record<string, string>; skipped: string[] } {
+    const dir = this.dirOf(id);
+    const files: Record<string, string> = {};
+    const skipped: string[] = [];
+    for (const f of [ENTRY, ...listFiles(dir).filter((x) => x !== ENTRY)]) {
+      const buf = readFileSync(join(dir, f));
+      if (buf.includes(0) || buf.length > 200_000) skipped.push(f);
+      else files[f] = toLf(buf.toString('utf-8'));
+    }
+    return { files, skipped };
+  }
+
+  /** 角色卡导入用：新建一个技能文件夹并写入文件。SKILL.md 经过写入日志，能在改动记录里撤销 */
+  add(name: string, files: Record<string, string>, meta: WriteMeta): Skill {
+    if (typeof files[ENTRY] !== 'string') throw new Error(`技能「${name}」缺少 ${ENTRY}`);
+    const root = this.root;
+    let id = slug(name);
+    for (let i = 2; existsSync(join(root, id)); i++) id = `${slug(name)}-${i}`;
+    const dir = join(root, id);
+    mkdirSync(dir);
+    for (const [f, text] of Object.entries(files)) {
+      if (f === ENTRY) continue;
+      const abs = resolve(dir, f);
+      if (!abs.startsWith(dir + sep) || f.split('/').some((p) => p.startsWith('.'))) continue;
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, text);
+    }
+    this.writeEntry(id, files[ENTRY], `导入技能「${name}」`, meta);
+    return this.list().find((s) => s.id === id)!;
   }
 
   /** 从一个文件夹导入：它本身是技能，或者它下面有多个技能文件夹 */

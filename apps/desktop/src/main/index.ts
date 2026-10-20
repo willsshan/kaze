@@ -389,6 +389,23 @@ if (!app.requestSingleInstanceLock()) {
     const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
     return r.canceled ? [] : r.filePaths;
   });
+  // 角色卡：导出时弹「存储为」写文件，导入时选一个 .kaze 文件读出内容
+  const CARD_FILTERS = [{ name: 'Kaze 角色卡', extensions: ['kaze'] }];
+  handle('card:save', async (_e, fileName: string, text: string) => {
+    const opts = { title: '导出角色卡', defaultPath: join(app.getPath('desktop'), fileName.replace(/[\\/]/g, '')), filters: CARD_FILTERS };
+    const r = win && !win.isDestroyed() ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+    if (r.canceled || !r.filePath) return null;
+    writeFileSync(r.filePath, String(text));
+    return r.filePath;
+  });
+  handle('card:open', async () => {
+    const opts = { title: '导入角色卡', filters: CARD_FILTERS, properties: ['openFile'] as 'openFile'[] };
+    const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    if (r.canceled || !r.filePaths[0]) return null;
+    if (statSync(r.filePaths[0]).size > 3_000_000) throw new Error('这个文件太大了，不像是角色卡');
+    return readFileSync(r.filePaths[0], 'utf-8');
+  });
+  handle('shell:showFile', (_e, path: string) => (/\.kaze$/i.test(path) && existsSync(path) ? shell.showItemInFolder(path) : undefined));
   // 只打开笔记文件（.md / .txt），交给系统默认应用（比如 Obsidian、Typora）
   handle('shell:openNote', (_e, path: string) => (/\.(md|markdown|txt)$/i.test(path) ? shell.openPath(path) : '只能打开笔记文件'));
   handle('shell:openFolder', (_e, path: string) => (existsSync(path) && statSync(path).isDirectory() ? shell.openPath(path) : '只能打开文件夹'));

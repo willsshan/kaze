@@ -76,13 +76,22 @@ export class Agents {
     return r && toAgent(r);
   }
 
+  /** 名字被占用时换一个：工作搭子 → 工作搭子 2（导入角色卡时用） */
+  freeName(raw: string): string {
+    const base = checkAgentName(raw);
+    const taken = new Set(this.list().map((a) => a.name.toLowerCase()));
+    let name = base;
+    for (let i = 2; taken.has(name.toLowerCase()); i++) name = `${Array.from(base).slice(0, 13).join('')} ${i}`;
+    return name;
+  }
+
   /** 找不到（比如被删了）就当作 Kaze */
   resolve(id: string | null | undefined): AgentInfo {
     return (id ? this.get(id) : undefined) ?? this.get(DEFAULT_AGENT)!;
   }
 
   /** folderUsed：笔记文件夹里这个目录是不是已经有东西了（删掉的 Agent 留下的记忆），有就换一个，免得新 Agent 接着用旧记忆 */
-  create(input: { name: string; avatar?: string; color?: string; template?: string }, folderUsed: (folder: string) => boolean = () => false): AgentInfo {
+  create(input: { name: string; avatar?: string; color?: string; template?: string; persona?: string }, folderUsed: (folder: string) => boolean = () => false): AgentInfo {
     const name = checkAgentName(input.name);
     const taken = this.list();
     if (taken.some((a) => a.name.toLowerCase() === name.toLowerCase())) throw new AgentError(`已经有一个叫「${name}」的 Agent 了`);
@@ -91,7 +100,7 @@ export class Agents {
     for (let i = 2; taken.some((a) => a.folder.toLowerCase() === folder.toLowerCase()) || folderUsed(folder); i++) folder = `${name} ${i}`;
     const a: AgentInfo = {
       id: randomUUID().slice(0, 8), name, avatar: (input.avatar ?? '').trim().slice(0, 8), color: (input.color ?? '').trim().slice(0, 16), folder,
-      model: null, thinking: null, persona: personaText(name, input.template), createdAt: Date.now(),
+      model: null, thinking: null, persona: input.persona?.trim() ? `${input.persona.trim()}\n` : personaText(name, input.template), createdAt: Date.now(),
     };
     this.db
       .prepare('INSERT INTO agents (id, name, avatar, color, folder, persona, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')

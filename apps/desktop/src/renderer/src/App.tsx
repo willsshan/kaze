@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api, formatCost, formatTokens, setCurrency, type Agent, type AgentTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Agent, type AgentTemplate, type CardPreview, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
@@ -15,7 +15,7 @@ import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
 import { CopyButton, RefChips, RenameInput, splitRefs, withRefs } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
-import { AgentAvatar, AgentDialog, AgentSwitcher } from './agents.tsx';
+import { AgentAvatar, AgentDialog, AgentSwitcher, CardExportDialog, CardImportDialog } from './agents.tsx';
 
 type View = 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings';
 const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', reminders: '提醒', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
@@ -43,6 +43,9 @@ export function App() {
   agentRef.current = agentId;
   /** 正在新建（agent 为 null）或编辑的 Agent */
   const [agentDialog, setAgentDialog] = useState<{ agent: Agent | null } | null>(null);
+  /** 角色卡：正在导出的 Agent、正在导入的文件 */
+  const [cardExport, setCardExport] = useState<Agent | null>(null);
+  const [cardImport, setCardImport] = useState<{ text: string; preview: CardPreview } | null>(null);
   const agent = agents.find((a) => a.id === agentId) ?? agents.find((a) => a.isDefault);
 
   const refreshAgents = useCallback(async () => {
@@ -68,6 +71,17 @@ export function App() {
       return [];
     }
   }, []);
+
+  /** 选一个 .kaze 文件，读出来先给用户预览 */
+  const importCard = async () => {
+    try {
+      const text = await window.kaze.openCard();
+      if (!text) return;
+      setCardImport({ text, preview: await api.previewCard(text) });
+    } catch (e) {
+      alert((e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+    }
+  };
 
   const switchAgent = async (id: string) => {
     setAgentId(id);
@@ -248,6 +262,7 @@ export function App() {
           onSwitch={(id) => void switchAgent(id)}
           onNew={() => setAgentDialog({ agent: null })}
           onEdit={(a) => setAgentDialog({ agent: a })}
+          onImport={() => void importCard()}
         />
         <div className="new-row">
           <button className="new-chat" onClick={() => void newChat()}>
@@ -366,6 +381,7 @@ export function App() {
             setAgentDialog(null);
           }}
           onEditPersona={() => { const a = agentDialog.agent!; setAgentDialog(null); void switchAgent(a.id).then(() => setView('memory')); }}
+          onExport={() => { setCardExport(agentDialog.agent); setAgentDialog(null); }}
           onDelete={async () => {
             const a = agentDialog.agent!;
             const what = [a.sessions && `${a.sessions} 个对话`, a.schedules && `${a.schedules} 个提醒和定时任务`].filter(Boolean).join('、');
@@ -374,6 +390,20 @@ export function App() {
             setAgentDialog(null);
             await refreshAgents();
             if (a.id === agentId) await switchAgent('kaze');
+          }}
+        />
+      )}
+      {cardExport && <CardExportDialog agent={cardExport} onClose={() => setCardExport(null)} />}
+      {cardImport && (
+        <CardImportDialog
+          text={cardImport.text}
+          preview={cardImport.preview}
+          onClose={() => setCardImport(null)}
+          onDone={async (a, warnings) => {
+            setCardImport(null);
+            await refreshAgents();
+            await switchAgent(a.id);
+            if (warnings.length) alert(`「${a.name}」导入好了，有几点要说明：\n\n${warnings.map((w) => `· ${w}`).join('\n')}`);
           }}
         />
       )}

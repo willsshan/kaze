@@ -9,6 +9,10 @@ const api = {
   setApiKey: (provider: string, key: string): Promise<CoreConnection> => ipcRenderer.invoke('secrets:set', provider, key),
   pickFolder: (title: string): Promise<string | null> => ipcRenderer.invoke('dialog:pickFolder', title),
   pickFiles: (defaultPath?: string): Promise<string[]> => ipcRenderer.invoke('dialog:pickFiles', defaultPath),
+  /** 角色卡：保存成文件（返回保存的位置，取消时为 null）、选一个文件读出内容 */
+  saveCard: (fileName: string, text: string): Promise<string | null> => ipcRenderer.invoke('card:save', fileName, text),
+  openCard: (): Promise<string | null> => ipcRenderer.invoke('card:open'),
+  showFile: (path: string): Promise<void> => ipcRenderer.invoke('shell:showFile', path),
   openNote: (path: string): Promise<string> => ipcRenderer.invoke('shell:openNote', path),
   openFolder: (path: string): Promise<string> => ipcRenderer.invoke('shell:openFolder', path),
   loginItem: (on?: boolean): Promise<boolean> => ipcRenderer.invoke('app:loginItem', on),
