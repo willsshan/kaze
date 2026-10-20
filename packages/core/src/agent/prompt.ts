@@ -12,6 +12,8 @@ export type PromptOptions = {
   workspace?: { root: string; name: string; shell: string; missing?: boolean; instructions?: { file: string; text: string } | null };
   /** 没有绑定文件夹的对话：可以直接用用户的电脑（看文件、找文件、执行命令） */
   computer?: { home: string; shell: string; os: string };
+  /** 群聊成员背后的对话：「群聊」一节（成员名单和规矩），见 group/groups.ts */
+  group?: string;
 };
 /**
  * 用户点输入框的「+」引用的文件，跟在消息末尾：
@@ -60,6 +62,7 @@ export function buildSystemPrompt(o: PromptOptions = { vaultConnected: false, we
   ];
   if (o.workspace) parts.push(workspaceSection(o.workspace));
   if (o.computer) parts.push(computerSection(o.computer));
+  if (o.group) parts.push(o.group);
   if (o.skills?.length) {
     parts.push(
       '## 技能\n用户的请求和下面某个技能对得上时，先用 use_skill 读取它的完整说明，再照着做；对不上就不用。\n' +

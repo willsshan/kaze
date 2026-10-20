@@ -16,6 +16,8 @@ import { Notes } from './vault/notes.ts';
 import { MemoryService } from './memory/memory.ts';
 import { Background } from './memory/background.ts';
 import { Agents } from './agent/agents.ts';
+import { Groups } from './group/groups.ts';
+import { GroupChat } from './group/chat.ts';
 import { Skills } from './skills/skills.ts';
 import { McpManager } from './mcp/mcp.ts';
 import { Scheduler, whenText } from './schedule/schedule.ts';
@@ -39,8 +41,9 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
   const approvals = new Approvals();
   const memory = new MemoryService(notes, journal);
   const agents = new Agents(store.db);
+  const groups = new Groups(store.db);
   // 测试时可以把空闲等待调短
-  const background = new Background({ store, gateway, memory, agents }, process.env.KAZE_REVIEW_IDLE_MS ? { idleMs: Number(process.env.KAZE_REVIEW_IDLE_MS) } : {});
+  const background = new Background({ store, gateway, memory, agents, groups }, process.env.KAZE_REVIEW_IDLE_MS ? { idleMs: Number(process.env.KAZE_REVIEW_IDLE_MS) } : {});
   background.start();
   const skills = new Skills(dir, config, notes, journal);
   // MCP 连上或断开后，空闲的对话下一轮换上新的工具清单
@@ -67,12 +70,13 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
     }
   });
   const changes = new Changes(store.db);
-  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, agents, skills, mcp, schedules: scheduler, changes, dataDir: dir, onTurnEnd: (id) => background.touch(id) });
+  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, agents, groups, skills, mcp, schedules: scheduler, changes, dataDir: dir, onTurnEnd: (id) => background.touch(id) });
   mcp.start();
   scheduler.start();
   for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => void mcp.close().finally(() => process.exit(0)));
   const token = process.env.KAZE_CORE_TOKEN ?? randomBytes(24).toString('hex');
-  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents });
+  const groupChat = new GroupChat({ store, runtime, groups, agents, gateway, notes, journal, onRoundEnd: (id) => background.touch(id) });
+  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents, groups, groupChat });
   return new Promise((resolve) => {
     serve({ fetch: app.fetch, hostname: '127.0.0.1', port: Number(process.env.KAZE_CORE_PORT ?? 0) }, (addr) => {
       const info = { port: addr.port, token, dataDir: dir, pid: process.pid };

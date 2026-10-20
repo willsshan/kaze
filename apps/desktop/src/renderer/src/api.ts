@@ -1,5 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { AgentInfo, Balance, CardPreview, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
+import type { AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill };
@@ -24,7 +24,11 @@ export type MemoryOverview =
       resident: { persona: number; about: number; memory: number; recent: number; budget: number };
       recentChanges: JournalEntry[];
     };
-export type SessionDetail = Session & { model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null } };
+export type SessionDetail = Session & { model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null }; group?: Group };
+/** 群：带上有几个话题、群公告的位置 */
+export type Group = GroupInfo & { topics: number; noticePath: string | null };
+export type { GroupMode };
+export type GroupTemplate = { key: string; name: string; intro: string; goal: string; roles: { key: string; name: string; role: string; avatar: string; color: string; intro: string }[] };
 export type Thinking = 'off' | 'low' | 'medium' | 'high';
 export type ModelInfo = {
   ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; contextWindow: number; available: boolean;
@@ -76,13 +80,22 @@ export const api = {
   sessions: (agent: string) => json<Session[]>(`/sessions?agent=${encodeURIComponent(agent)}`),
   createSession: (agent: string, workspace?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}) }) }),
   agents: () => json<{ agents: Agent[]; templates: AgentTemplate[] }>('/agents'),
-  createAgent: (b: { name: string; avatar: string; color: string; template?: string }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),
-  updateAgent: (id: string, b: { name?: string; avatar?: string; color?: string }) => json<Agent>(`/agents/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  createAgent: (b: { name: string; role?: string; avatar: string; color: string; template?: string }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),
+  updateAgent: (id: string, b: { name?: string; role?: string; avatar?: string; color?: string }) => json<Agent>(`/agents/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
   exportCard: (id: string, b: { memory: boolean; skills: string[] }) =>
     json<{ fileName: string; text: string; skipped: string[] }>(`/agents/${id}/card`, { method: 'POST', body: JSON.stringify(b) }),
   previewCard: (text: string) => json<CardPreview>('/agent-cards/preview', { method: 'POST', body: JSON.stringify({ text }) }),
   importCard: (b: { text: string; name: string; skills: string[]; memory: boolean }) =>
     json<{ agent: Agent; skills: string[]; warnings: string[] }>('/agent-cards/import', { method: 'POST', body: JSON.stringify(b) }),
+  groups: () => json<{ groups: Group[]; templates: GroupTemplate[] }>('/groups'),
+  createGroup: (b: { name: string; members: string[]; roles?: string[]; goal?: string; workspace?: string | null }) =>
+    json<{ group: Group; created: string[] }>('/groups', { method: 'POST', body: JSON.stringify(b) }),
+  updateGroup: (id: string, b: { name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number }) =>
+    json<Group>(`/groups/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  deleteGroup: (id: string) => json<{ ok: boolean; notice: string | null }>(`/groups/${id}`, { method: 'DELETE' }),
+  groupNotice: (id: string) => json<{ path: string | null; content: string }>(`/groups/${id}/notice`),
+  saveGroupNotice: (id: string, content: string) => json<{ ok: boolean }>(`/groups/${id}/notice`, { method: 'PUT', body: JSON.stringify({ content }) }),
+  endRelay: (sessionId: string, seq: number) => json<{ ok: boolean }>(`/sessions/${sessionId}/relay/${seq}/end`, { method: 'POST', body: '{}' }),
   deleteAgent: (id: string) => json<{ ok: boolean; folder: string }>(`/agents/${id}`, { method: 'DELETE' }),
   deleteSession: (id: string) => json<{ ok: boolean }>(`/sessions/${id}`, { method: 'DELETE' }),
   renameSession: (id: string, title: string) => json<{ ok: boolean; title: string }>(`/sessions/${id}/title`, { method: 'PUT', body: JSON.stringify({ title }) }),
@@ -144,6 +157,10 @@ export const api = {
   /** 流式对话：逐条回调事件，直到 done。返回的 abort 用来中途停止。 */
   chat(id: string, text: string, onEvent: (e: ChatEvent) => void): { done: Promise<void>; abort: () => void } {
     return sse(`/sessions/${id}/chat`, { text }, onEvent);
+  },
+  /** 群聊接力到上限后继续 */
+  continueRelay(id: string, seq: number, onEvent: (e: ChatEvent) => void): { done: Promise<void>; abort: () => void } {
+    return sse(`/sessions/${id}/relay/${seq}/continue`, {}, onEvent);
   },
 
   // 对话整理成笔记

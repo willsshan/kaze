@@ -21,7 +21,7 @@ type Role = 'all' | 'user' | 'assistant';
 const ROLES: { value: Role; label: string }[] = [
   { value: 'all', label: '全部' },
   { value: 'user', label: '我的提问' },
-  { value: 'assistant', label: 'Kaze 的回答' },
+  { value: 'assistant', label: 'Agent 的回答' },
 ];
 const RANGES: { days: number; label: string }[] = [
   { days: 0, label: '不限时间' },
@@ -31,7 +31,11 @@ const RANGES: { days: number; label: string }[] = [
 
 type Item = { sessionId: string; seq: number | null; key: string };
 
-export function SearchPanel({ open, onClose, onOpen }: { open: boolean; onClose: () => void; onOpen: (t: SearchTarget) => void }) {
+export function SearchPanel({ open, onClose, onOpen, ownerName = () => 'Kaze' }: {
+  open: boolean; onClose: () => void; onOpen: (t: SearchTarget) => void;
+  /** 回答是谁说的：Agent 的名字；群聊里的发言自带「名字（职位）：」，这里显示群名 */
+  ownerName?: (owner: string) => string;
+}) {
   const [q, setQ] = useState('');
   const [role, setRole] = useState<Role>('all');
   const [days, setDays] = useState(0);
@@ -135,7 +139,7 @@ export function SearchPanel({ open, onClose, onOpen }: { open: boolean; onClose:
                 const i = index++;
                 return (
                   <button key={h.seq} className={`srch-hit ${i === active ? 'active' : ''}`} tabIndex={-1} onMouseMove={() => setActive(i)} onClick={() => go(items[i])}>
-                    <span className={`srch-role ${h.role}`}>{h.role === 'user' ? '你' : 'Kaze'}</span>
+                    <span className={`srch-role ${h.role}`}>{h.role === 'user' ? '你' : ownerName(s.owner)}</span>
                     <span className="srch-snippet"><Marked segs={h.snippet} /></span>
                   </button>
                 );

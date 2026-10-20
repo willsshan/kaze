@@ -5,6 +5,8 @@ import type { DB } from '../sqlite.ts';
 
 export type AgentInfo = {
   id: string; name: string;
+  /** 职位：一两个词，群聊里显示在名字旁边，也用来判断一个问题该谁回答；空字符串表示没有 */
+  role: string;
   /** 头像：一个 emoji；空字符串是 Kaze 自己的风纹头像 */
   avatar: string;
   /** 头像底色，空字符串用默认 */
@@ -42,9 +44,43 @@ export const AGENT_TEMPLATES: { key: string; name: string; avatar: string; color
   },
 ];
 
+/** 群聊模板里的角色：每个人格刻意写得不一样，至少一个负责挑毛病，免得大家互相附和 */
+export const ROLE_TEMPLATES: { key: string; name: string; role: string; avatar: string; color: string; intro: string; style: string[] }[] = [
+  {
+    key: 'pm', name: '小产', role: '产品经理', avatar: '🧭', color: '#4f7a9a', intro: '写需求、定优先级，决定先做什么、不做什么',
+    style: ['先说结论：做不做、先做哪一步，再说理由。', '每个需求都写清楚给谁用、解决什么问题、怎么算做成了。', '敢砍范围：能放到下一版的就放到下一版。'],
+  },
+  {
+    key: 'designer', name: '小设', role: '设计师', avatar: '🎨', color: '#8a5a8c', intro: '画原型、管体验，站在第一次用的人的角度看问题',
+    style: ['从第一次打开的用户的角度想：他看到什么、点哪里、会不会卡住。', '原型写成能直接在浏览器里打开的单个 HTML 文件，放进工作文件夹。', '觉得方案不好用就直说，并给出替代方案。'],
+  },
+  {
+    key: 'engineer', name: '小工', role: '工程师', avatar: '🔧', color: '#5f8a66', intro: '评估工作量和风险，指出做不到或代价大的地方',
+    style: ['先给工作量估计（几天）和最大的风险。', '别人的方案有技术问题就直接指出来，这是你的职责，不要附和。', '能用现成的就不自己造；说清楚依赖什么。'],
+  },
+  {
+    key: 'editor', name: '小编', role: '选题编辑', avatar: '📚', color: '#9a4f5f', intro: '找选题、定角度，想清楚写给谁看',
+    style: ['先问清楚写给谁看、想让读者读完做什么。', '一次给三个角度不同的选题，各一句话说明为什么值得写。', '选题太大就拆小，一篇只讲一件事。'],
+  },
+  {
+    key: 'writer', name: '小文', role: '作者', avatar: '✍️', color: '#a8691b', intro: '写初稿、改稿，保留用户自己的文风',
+    style: ['照提纲写，开头三句话内说清楚这篇讲什么。', '保留用户的语气和用词习惯，不写套话。', '长稿写成文件放进工作文件夹，群里只说写到哪了。'],
+  },
+  {
+    key: 'proofreader', name: '小校', role: '校对', avatar: '🔍', color: '#4f7a9a', intro: '查事实、错字和逻辑漏洞，专门挑毛病',
+    style: ['逐句查事实、数字、错别字和前后矛盾，列出位置和改法。', '你的职责就是挑毛病：没找到问题时才说没问题，不要客套。', '只指出问题和建议，不替作者重写整段。'],
+  },
+];
+
+/** 群模板：一键建群，缺的成员按角色模板一起建好 */
+export const GROUP_TEMPLATES: { key: string; name: string; intro: string; goal: string; roles: string[] }[] = [
+  { key: 'product', name: '产品小组', intro: '产品经理、设计师、工程师：从一句需求到需求文档和原型', goal: '把想法变成需求文档和可以点的原型', roles: ['pm', 'designer', 'engineer'] },
+  { key: 'writing', name: '写作工作室', intro: '选题编辑、作者、校对：从选题到改好的稿子', goal: '从选题到一篇改好的稿子', roles: ['editor', 'writer', 'proofreader'] },
+];
+
 /** 按模板（或空白）生成人格文件的内容 */
 export function personaText(name: string, templateKey?: string): string {
-  const t = AGENT_TEMPLATES.find((x) => x.key === templateKey);
+  const t = [...AGENT_TEMPLATES, ...ROLE_TEMPLATES].find((x) => x.key === templateKey);
   const style = t?.style ?? ['先给结论，再展开；没被要求时保持简短。', '用用户使用的语言回答。', '不确定的事直接说不确定，不编造。'];
   return `# 人格\n\n名字：${name}\n${t ? `\n## 擅长\n- ${t.intro}\n` : ''}\n## 说话方式\n${style.map((s) => `- ${s}`).join('\n')}\n`;
 }
@@ -60,8 +96,8 @@ export function checkAgentName(raw: string): string {
   return name;
 }
 
-type Row = { id: string; name: string; avatar: string; color: string; folder: string; model: string | null; thinking: string | null; persona: string; created_at: number };
-const toAgent = (r: Row): AgentInfo => ({ id: r.id, name: r.name, avatar: r.avatar, color: r.color, folder: r.folder, model: r.model, thinking: r.thinking, persona: r.persona, createdAt: r.created_at });
+type Row = { id: string; name: string; role: string | null; avatar: string; color: string; folder: string; model: string | null; thinking: string | null; persona: string; created_at: number };
+const toAgent = (r: Row): AgentInfo => ({ id: r.id, name: r.name, role: r.role ?? '', avatar: r.avatar, color: r.color, folder: r.folder, model: r.model, thinking: r.thinking, persona: r.persona, createdAt: r.created_at });
 
 export class Agents {
   constructor(private readonly db: DB) {}
@@ -91,7 +127,7 @@ export class Agents {
   }
 
   /** folderUsed：笔记文件夹里这个目录是不是已经有东西了（删掉的 Agent 留下的记忆），有就换一个，免得新 Agent 接着用旧记忆 */
-  create(input: { name: string; avatar?: string; color?: string; template?: string; persona?: string }, folderUsed: (folder: string) => boolean = () => false): AgentInfo {
+  create(input: { name: string; role?: string; avatar?: string; color?: string; template?: string; persona?: string }, folderUsed: (folder: string) => boolean = () => false): AgentInfo {
     const name = checkAgentName(input.name);
     const taken = this.list();
     if (taken.some((a) => a.name.toLowerCase() === name.toLowerCase())) throw new AgentError(`已经有一个叫「${name}」的 Agent 了`);
@@ -99,16 +135,16 @@ export class Agents {
     let folder = name;
     for (let i = 2; taken.some((a) => a.folder.toLowerCase() === folder.toLowerCase()) || folderUsed(folder); i++) folder = `${name} ${i}`;
     const a: AgentInfo = {
-      id: randomUUID().slice(0, 8), name, avatar: (input.avatar ?? '').trim().slice(0, 8), color: (input.color ?? '').trim().slice(0, 16), folder,
+      id: randomUUID().slice(0, 8), name, role: (input.role ?? '').trim().slice(0, 12), avatar: (input.avatar ?? '').trim().slice(0, 8), color: (input.color ?? '').trim().slice(0, 16), folder,
       model: null, thinking: null, persona: input.persona?.trim() ? `${input.persona.trim()}\n` : personaText(name, input.template), createdAt: Date.now(),
     };
     this.db
-      .prepare('INSERT INTO agents (id, name, avatar, color, folder, persona, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(a.id, a.name, a.avatar, a.color, a.folder, a.persona, a.createdAt);
+      .prepare('INSERT INTO agents (id, name, role, avatar, color, folder, persona, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(a.id, a.name, a.role, a.avatar, a.color, a.folder, a.persona, a.createdAt);
     return a;
   }
 
-  update(id: string, patch: Partial<Pick<AgentInfo, 'name' | 'avatar' | 'color' | 'model' | 'thinking'>>): AgentInfo {
+  update(id: string, patch: Partial<Pick<AgentInfo, 'name' | 'role' | 'avatar' | 'color' | 'model' | 'thinking'>>): AgentInfo {
     const cur = this.get(id);
     if (!cur) throw new AgentError('没有这个 Agent');
     const next = { ...cur };
@@ -116,13 +152,14 @@ export class Agents {
       next.name = checkAgentName(patch.name);
       if (this.list().some((a) => a.id !== id && a.name.toLowerCase() === next.name.toLowerCase())) throw new AgentError(`已经有一个叫「${next.name}」的 Agent 了`);
     }
+    if (patch.role !== undefined) next.role = patch.role.trim().slice(0, 12);
     if (patch.avatar !== undefined) next.avatar = patch.avatar.trim().slice(0, 8);
     if (patch.color !== undefined) next.color = patch.color.trim().slice(0, 16);
     if (patch.model !== undefined) next.model = patch.model;
     if (patch.thinking !== undefined) next.thinking = patch.thinking;
     this.db
-      .prepare('UPDATE agents SET name = ?, avatar = ?, color = ?, model = ?, thinking = ? WHERE id = ?')
-      .run(next.name, next.avatar, next.color, next.model, next.thinking, id);
+      .prepare('UPDATE agents SET name = ?, role = ?, avatar = ?, color = ?, model = ?, thinking = ? WHERE id = ?')
+      .run(next.name, next.role, next.avatar, next.color, next.model, next.thinking, id);
     return next;
   }
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { KazeMark } from './brand.tsx';
-import { api, type Agent, type AgentTemplate, type CardPreview, type Skill } from './api.ts';
+import { api, type Agent, type AgentTemplate, type CardPreview, type Group, type Skill } from './api.ts';
+import { GroupAvatar } from './groups.tsx';
 
 // 多个 Agent：头像、侧栏顶部的切换器、新建和编辑的弹窗。
 
@@ -23,9 +24,11 @@ const EMOJIS = ['🌿', '☕', '✍️', '📚', '🧭', '🎨', '🍳', '🏃',
 const COLORS = ['#c0673e', '#7e9c82', '#a8691b', '#8a5a8c', '#4f7a9a', '#9a4f5f'];
 
 /** 侧栏顶部：当前 Agent，点开切换、新建、编辑 */
-export function AgentSwitcher({ agents, current, onSwitch, onNew, onEdit, onImport }: {
+export function AgentSwitcher({ agents, current, groups, currentGroup, onSwitch, onNew, onEdit, onImport, onNewGroup }: {
   agents: Agent[]; current: Agent | undefined;
-  onSwitch: (id: string) => void; onNew: () => void; onEdit: (a: Agent) => void; onImport: () => void;
+  /** 群聊和 Agent 放在一起切换；currentGroup：当前选中的是群 */
+  groups: Group[]; currentGroup: Group | undefined;
+  onSwitch: (id: string) => void; onNew: () => void; onEdit: (a: Agent) => void; onImport: () => void; onNewGroup: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -40,29 +43,43 @@ export function AgentSwitcher({ agents, current, onSwitch, onNew, onEdit, onImpo
       document.removeEventListener('keydown', esc);
     };
   }, [open]);
-  const isKaze = !current || current.isDefault;
+  const isKaze = !currentGroup && (!current || current.isDefault);
+  const check = <svg className="mp-check" viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>;
   return (
     <div className="agent-switch" ref={ref}>
-      <button className="agent" title="切换 Agent" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <AgentAvatar agent={current} size={34} />
+      <button className="agent" title="切换 Agent 或群聊" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {currentGroup ? <GroupAvatar group={currentGroup} agents={agents} size={34} /> : <AgentAvatar agent={current} size={34} />}
         <div className="agent-text">
-          <div className="agent-name">{current?.name ?? 'Kaze'}{isKaze && <span className="agent-kanji">風</span>}</div>
-          <div className="muted small">{agents.length > 1 ? `${agents.length} 个 Agent · 点这里切换` : '懂你的私人助理'}</div>
+          <div className="agent-name">{currentGroup?.name ?? current?.name ?? 'Kaze'}{isKaze && <span className="agent-kanji">風</span>}</div>
+          <div className="muted small">{currentGroup ? `${currentGroup.members.length} 位成员 · 点这里切换` : agents.length > 1 || groups.length ? `${agents.length} 个 Agent${groups.length ? ` · ${groups.length} 个群` : ''} · 切换` : '懂你的私人助理'}</div>
         </div>
         <svg className="agent-caret" width="10" height="10" viewBox="0 0 10 10" aria-hidden><path d="M2.5 4 5 6.5 7.5 4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </button>
       {open && (
         <div className="agent-pop" role="menu">
-          <div className="mp-section">切换 Agent · 各有各的人格、记忆和对话</div>
+          {groups.length > 0 && <div className="mp-section">群聊 · @ 谁谁就接活</div>}
+          {groups.map((g) => (
+            <div key={g.id} className={`agent-item ${g.id === currentGroup?.id ? 'on' : ''}`}>
+              <button className="agent-pick" role="menuitem" onClick={() => { onSwitch(g.id); setOpen(false); }}>
+                <GroupAvatar group={g} agents={agents} size={26} />
+                <span className="agent-item-text">
+                  <span className="agent-item-name">{g.name}</span>
+                  <span className="muted small">{g.members.flatMap((id) => agents.find((a) => a.id === id)?.name ?? []).join('、')}</span>
+                </span>
+                {g.id === currentGroup?.id && check}
+              </button>
+            </div>
+          ))}
+          <div className="mp-section">Agent · 各有各的人格、记忆和对话</div>
           {agents.map((a) => (
-            <div key={a.id} className={`agent-item ${a.id === current?.id ? 'on' : ''}`}>
+            <div key={a.id} className={`agent-item ${!currentGroup && a.id === current?.id ? 'on' : ''}`}>
               <button className="agent-pick" role="menuitem" onClick={() => { onSwitch(a.id); setOpen(false); }}>
                 <AgentAvatar agent={a} size={26} />
                 <span className="agent-item-text">
-                  <span className="agent-item-name">{a.name}</span>
+                  <span className="agent-item-name">{a.name}{a.role && <span className="role-tag">{a.role}</span>}</span>
                   <span className="muted small">{a.sessions ? `${a.sessions} 个对话` : '还没有对话'}{a.schedules ? ` · ${a.schedules} 个提醒和任务` : ''}</span>
                 </span>
-                {a.id === current?.id && <svg className="mp-check" viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+                {!currentGroup && a.id === current?.id && check}
               </button>
               <button className="agent-edit" title={`编辑「${a.name}」`} aria-label={`编辑「${a.name}」`} onClick={() => { onEdit(a); setOpen(false); }}>
                 <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M10.5 2.75 13.25 5.5 5.5 13.25H2.75V10.5Z" /></svg>
@@ -73,6 +90,10 @@ export function AgentSwitcher({ agents, current, onSwitch, onNew, onEdit, onImpo
             <button className="agent-new" onClick={() => { onNew(); setOpen(false); }}>
               <svg width="13" height="13" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
               新建 Agent
+            </button>
+            <button className="agent-import" title="把几个 Agent 拉进一个群，@ 谁谁就接活" onClick={() => { onNewGroup(); setOpen(false); }}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden><circle cx="6" cy="6" r="2.4" /><circle cx="11.2" cy="7" r="1.9" /><path d="M1.8 13.2c.6-2.2 2.2-3.4 4.2-3.4s3.6 1.2 4.2 3.4M10.6 10.1c1.8-.2 3.1.8 3.6 2.6" /></svg>
+              新建群
             </button>
             <button className="agent-import" title="从别人或另一台电脑导出的角色卡（.kaze 文件）导入" onClick={() => { onImport(); setOpen(false); }}>
               <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M8 2.5v7.5M4.75 7 8 10.25 11.25 7M3 12.5h10" /></svg>
@@ -91,7 +112,7 @@ export function AgentSwitcher({ agents, current, onSwitch, onNew, onEdit, onImpo
  */
 export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona, onExport, onClose }: {
   agent: Agent | null; templates: AgentTemplate[];
-  onSave: (b: { name: string; avatar: string; color: string; template?: string }) => Promise<void>;
+  onSave: (b: { name: string; role: string; avatar: string; color: string; template?: string }) => Promise<void>;
   onDelete?: () => Promise<void>;
   onEditPersona?: () => void;
   onExport?: () => void;
@@ -101,6 +122,7 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
   const [template, setTemplate] = useState<string>(templates[0]?.key ?? '');
   const first = templates[0];
   const [name, setName] = useState(agent?.name ?? first?.name ?? '');
+  const [role, setRole] = useState(agent?.role ?? '');
   const [avatar, setAvatar] = useState(agent ? agent.avatar : first?.avatar ?? EMOJIS[0]);
   const [color, setColor] = useState(agent ? agent.color : first?.color ?? COLORS[0]);
   const [busy, setBusy] = useState(false);
@@ -120,7 +142,7 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
     setBusy(true);
     setError(null);
     try {
-      await onSave({ name, avatar, color, ...(creating && template ? { template } : {}) });
+      await onSave({ name, role, avatar, color, ...(creating && template ? { template } : {}) });
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -158,6 +180,10 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
           <span className="agent-label">名字</span>
           <input className="input" value={name} maxLength={16} autoFocus={!creating} placeholder="比如：工作搭子" onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && name.trim()) void save(); }} />
+        </label>
+        <label className="agent-field">
+          <span className="agent-label">职位（可选：群聊里显示在名字旁边，也用来判断一个问题该谁回答）</span>
+          <input className="input" value={role} maxLength={12} placeholder="比如：产品经理、设计师" onChange={(e) => setRole(e.target.value)} />
         </label>
         {!isKaze && (
           <div className="agent-field">

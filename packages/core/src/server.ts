@@ -28,7 +28,9 @@ import type { CustomProvider } from './config.ts';
 import { APPROVAL_MODES, type ApprovalMode } from './agent/approvals.ts';
 import { Workspace, WorkspaceError } from './workspace/workspace.ts';
 import type { Changes } from './workspace/changes.ts';
-import { AGENT_TEMPLATES, AgentError, DEFAULT_AGENT, type Agents, type AgentInfo } from './agent/agents.ts';
+import { AGENT_TEMPLATES, AgentError, DEFAULT_AGENT, GROUP_TEMPLATES, ROLE_TEMPLATES, type Agents, type AgentInfo } from './agent/agents.ts';
+import { GroupError, isGroupId, noticePath, type GroupInfo, type GroupMode, type Groups } from './group/groups.ts';
+import type { GroupChat } from './group/chat.ts';
 import { BALANCE_SOURCES, fetchBalance } from './llm/balance.ts';
 import { buildCard, cardFileName, importCard, parseCard, previewCard } from './agent/card.ts';
 import { KAZE_AREA } from './vault/vault.ts';
@@ -36,11 +38,11 @@ import { KAZE_AREA } from './vault/vault.ts';
 export type AppDeps = {
   token: string; store: Store; runtime: Runtime; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals;
   memory: MemoryService; background: Background; gateway: ModelGateway; skills: Skills; mcp: McpManager; scheduler: Scheduler;
-  changes: Changes; agents: Agents;
+  changes: Changes; agents: Agents; groups: Groups; groupChat: GroupChat;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents, groups, groupChat } = deps;
   /** 请求里带的 agent（查询参数或请求体）对应的记忆；没带或找不到就是 Kaze */
   const memoryFor = (id: string | null | undefined) => runtime.memoryOf(agents.resolve(id));
   const app = new Hono();
@@ -52,7 +54,9 @@ export function createApp(deps: AppDeps) {
 
   app.get('/health', (c) => c.json({ ok: true }));
 
-  app.get('/sessions', (c) => c.json(store.listSessions(agents.resolve(c.req.query('agent')).id)));
+  /** agent 也可以是群的 id：列出这个群的话题 */
+  const ownerOf = (id: string | null | undefined) => (isGroupId(id) && groups.get(id) ? id : agents.resolve(id).id);
+  app.get('/sessions', (c) => c.json(store.listSessions(ownerOf(c.req.query('agent')))));
   // 跨会话搜索：q 搜索词；role=user|assistant 只搜提问或回答；days 只搜最近几天
   app.get('/search', (c) => {
     const q = (c.req.query('q') ?? '').slice(0, 200);
@@ -66,6 +70,17 @@ export function createApp(deps: AppDeps) {
   // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活）
   app.post('/sessions', async (c) => {
     const body = await c.req.json<{ workspace?: string; agent?: string }>().catch(() => ({}) as { workspace?: string; agent?: string });
+    // 群聊的新话题：默认绑定群的工作文件夹（文件夹不在了就不绑）
+    const group = isGroupId(body.agent) ? groups.get(body.agent) : undefined;
+    if (group) {
+      let ws: string | null = null;
+      try {
+        ws = group.workspace ? new Workspace(group.workspace).root : null;
+      } catch {
+        ws = null;
+      }
+      return c.json(store.createSession(group.id, '新话题', ws));
+    }
     const agent = agents.resolve(body.agent).id;
     if (!body.workspace) return c.json(store.createSession(agent));
     try {
@@ -77,16 +92,19 @@ export function createApp(deps: AppDeps) {
   app.get('/sessions/:id', (c) => {
     const s = store.getSession(c.req.param('id'));
     if (!s) return c.json({ error: 'not found' }, 404);
+    const group = groupChat.groupOf(s.id);
     const agent = agents.resolve(s.agentId);
     const model = gateway.resolveRef(s.model ?? agent.model);
     return c.json({
       ...s,
-      agentId: agent.id,
+      // 群聊话题属于群；普通对话的 Agent 被删了就算 Kaze 的
+      agentId: group ? s.agentId : agent.id,
       model: `${model.provider}/${model.id}`,
       thinking: s.thinking ?? agent.thinking ?? config.get().thinking,
       approval: runtime.approvalMode(s.id),
       workspaceMissing: !!s.workspace && !(() => { try { return new Workspace(s.workspace!); } catch { return null; } })(),
       usage: store.sessionUsage(s.id),
+      ...(group ? { group: groupView(group) } : {}),
     });
   });
   app.put('/sessions/:id/title', async (c) => {
@@ -101,7 +119,7 @@ export function createApp(deps: AppDeps) {
   app.delete('/sessions/:id', (c) => {
     const id = c.req.param('id');
     if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);
-    const err = runtime.deleteSession(id);
+    const err = groupChat.groupOf(id) ? groupChat.deleteTopic(id) : runtime.deleteSession(id);
     return err ? c.json({ error: err }, 409) : c.json({ ok: true });
   });
   // 这个对话的审批方式，立刻生效（包括正在等的下一次操作）
@@ -115,7 +133,12 @@ export function createApp(deps: AppDeps) {
   });
 
   // ---------- 工作文件夹里改过的文件 ----------
-  app.get('/sessions/:id/changes', (c) => c.json(changes.list(c.req.param('id'))));
+  // 群聊话题：合并每个成员改过的文件，标上是谁改的
+  app.get('/sessions/:id/changes', (c) => {
+    const id = c.req.param('id');
+    if (!groupChat.groupOf(id)) return c.json(changes.list(id));
+    return c.json(store.childSessions(id).flatMap((k) => changes.list(k.id).map((x) => ({ ...x, by: k.agentId }))).sort((a, b) => a.id - b.id));
+  });
   app.get('/changes/:id', (c) => {
     try {
       return c.json(changes.diff(Number(c.req.param('id'))));
@@ -139,7 +162,10 @@ export function createApp(deps: AppDeps) {
     return c.json({ ok: true });
   });
   app.get('/models', (c) => c.json({ models: gateway.listModels(), defaultModel: (() => { const m = gateway.resolve('kaze-main'); return `${m.provider}/${m.id}`; })(), defaultThinking: config.get().thinking }));
-  app.get('/sessions/:id/messages', (c) => c.json(runtime.displayMessages(c.req.param('id'))));
+  app.get('/sessions/:id/messages', (c) => {
+    const id = c.req.param('id');
+    return c.json(groupChat.groupOf(id) ? groupChat.display(id) : runtime.displayMessages(id));
+  });
 
   app.post('/sessions/:id/chat', async (c) => {
     const id = c.req.param('id');
@@ -151,15 +177,43 @@ export function createApp(deps: AppDeps) {
       const send = (e: unknown) => {
         queue = queue.then(() => stream.writeSSE({ data: JSON.stringify(e) }));
       };
-      stream.onAbort(() => runtime.abort(id));
+      const group = groupChat.groupOf(id);
+      stream.onAbort(() => (group ? groupChat.abort(id) : runtime.abort(id)));
       try {
-        await runtime.chat(id, text, send);
+        if (store.getSession(id)?.parentId) throw new Error('这是群聊成员背后的对话，请在群里说话');
+        if (group) await groupChat.send(id, text, send);
+        else await runtime.chat(id, text, send);
       } catch (err) {
         send({ type: 'error', message: err instanceof Error ? err.message : String(err) });
         send({ type: 'done' });
       }
       await queue;
     });
+  });
+
+  // 群聊接力到上限：继续（接着流式返回）或先到这里
+  app.post('/sessions/:id/relay/:seq/continue', async (c) => {
+    const id = c.req.param('id');
+    const seq = Number(c.req.param('seq'));
+    if (!groupChat.groupOf(id)) return c.json({ error: 'not found' }, 404);
+    return streamSSE(c, async (stream) => {
+      let queue = Promise.resolve();
+      const send = (e: unknown) => {
+        queue = queue.then(() => stream.writeSSE({ data: JSON.stringify(e) }));
+      };
+      stream.onAbort(() => groupChat.abort(id));
+      try {
+        await groupChat.resume(id, seq, send);
+      } catch (err) {
+        send({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+        send({ type: 'done' });
+      }
+      await queue;
+    });
+  });
+  app.post('/sessions/:id/relay/:seq/end', (c) => {
+    groupChat.endRelay(c.req.param('id'), Number(c.req.param('seq')));
+    return c.json({ ok: true });
   });
 
   // ---------- 对话整理成笔记 ----------
@@ -245,6 +299,65 @@ export function createApp(deps: AppDeps) {
     }
   });
 
+  // ---------- 群聊 ----------
+  const groupView = (g: GroupInfo) => ({
+    ...g,
+    topics: (store.db.prepare('SELECT count(*) AS n FROM sessions WHERE agent_id = ? AND parent_id IS NULL').get(g.id) as { n: number }).n,
+    noticePath: notes.vault ? noticePath(g.folder) : null,
+  });
+  const groupFail = (c: { json: (b: unknown, s: 400) => Response }, e: unknown) =>
+    c.json({ error: e instanceof GroupError || e instanceof AgentError || e instanceof WorkspaceError ? e.message : String((e as Error).message ?? e) }, 400);
+  app.get('/groups', (c) => c.json({
+    groups: groups.list().map(groupView),
+    templates: GROUP_TEMPLATES.map((t) => ({
+      key: t.key, name: t.name, intro: t.intro, goal: t.goal,
+      roles: t.roles.flatMap((k) => ROLE_TEMPLATES.filter((r) => r.key === k).map(({ key, name, role, avatar, color, intro }) => ({ key, name, role, avatar, color, intro }))),
+    })),
+  }));
+  app.post('/groups', async (c) => {
+    const b = await c.req.json<{ name: string; members?: string[]; roles?: string[]; goal?: string; workspace?: string | null }>();
+    try {
+      const r = groupChat.createGroup(b);
+      return c.json({ group: groupView(r.group), created: r.created.map((a) => a.id) });
+    } catch (e) {
+      return groupFail(c, e);
+    }
+  });
+  app.patch('/groups/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!groups.get(id)) return c.json({ error: 'not found' }, 404);
+    const b = await c.req.json<{ name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number }>();
+    try {
+      return c.json(groupView(groupChat.updateGroup(id, b)));
+    } catch (e) {
+      return groupFail(c, e);
+    }
+  });
+  /** 删群：话题一起删；群公告留在笔记文件夹里 */
+  app.delete('/groups/:id', (c) => {
+    const g = groups.get(c.req.param('id'));
+    if (!g) return c.json({ error: 'not found' }, 404);
+    const err = groupChat.deleteGroup(g.id);
+    return err ? c.json({ error: err }, 409) : c.json({ ok: true, notice: notes.vault ? noticePath(g.folder) : null });
+  });
+  app.get('/groups/:id/notice', (c) => {
+    const g = groups.get(c.req.param('id'));
+    if (!g) return c.json({ error: 'not found' }, 404);
+    return c.json(groupChat.readNotice(g) ?? { path: null, content: '' });
+  });
+  app.put('/groups/:id/notice', async (c) => {
+    const g = groups.get(c.req.param('id'));
+    if (!g) return c.json({ error: 'not found' }, 404);
+    if (!notes.vault) return c.json({ error: '先在设置里连接笔记文件夹，群公告存在里面' }, 400);
+    const { content } = await c.req.json<{ content: string }>();
+    try {
+      groupChat.writeNotice(g, `${(content ?? '').trimEnd()}\n`, `修改群「${g.name}」的群公告`);
+      return c.json({ ok: true });
+    } catch (e) {
+      return groupFail(c, e);
+    }
+  });
+
   // ---------- 多个 Agent ----------
   /** 名单里带上每个 Agent 有几个对话、几个定时任务 */
   const agentView = (a: AgentInfo) => {
@@ -255,7 +368,7 @@ export function createApp(deps: AppDeps) {
   const agentFolderUsed = (folder: string) => !!notes.vault && existsSync(join(notes.vault.root, KAZE_AREA, 'Agents', folder));
   app.get('/agents', (c) => c.json({ agents: agents.list().map(agentView), templates: AGENT_TEMPLATES.map(({ key, name, avatar, color, intro }) => ({ key, name, avatar, color, intro })) }));
   app.post('/agents', async (c) => {
-    const b = await c.req.json<{ name: string; avatar?: string; color?: string; template?: string }>();
+    const b = await c.req.json<{ name: string; role?: string; avatar?: string; color?: string; template?: string }>();
     try {
       const vault = notes.vault;
       const a = agents.create(b, agentFolderUsed);
@@ -270,9 +383,9 @@ export function createApp(deps: AppDeps) {
     const id = c.req.param('id');
     const before = agents.get(id);
     if (!before) return c.json({ error: 'not found' }, 404);
-    const b = await c.req.json<{ name?: string; avatar?: string; color?: string }>();
+    const b = await c.req.json<{ name?: string; role?: string; avatar?: string; color?: string }>();
     try {
-      const a = agents.update(id, { name: b.name, avatar: b.avatar, color: b.color });
+      const a = agents.update(id, { name: b.name, role: b.role, avatar: b.avatar, color: b.color });
       // 改了名字：人格文件里的「名字：」跟着改，下一个对话起就用新名字
       if (a.name !== before.name && notes.vault) {
         const persona = runtime.memoryOf(before).read('persona');
@@ -296,6 +409,7 @@ export function createApp(deps: AppDeps) {
     if (sessions.some((s) => runtime.isBusy(s.id))) return c.json({ error: `「${a.name}」正在回答，先停止再删除` }, 409);
     for (const s of sessions) runtime.deleteSession(s.id);
     for (const s of scheduler.list()) if (s.agentId === id) scheduler.remove(s.id);
+    groups.dropMember(id);
     try {
       agents.remove(id);
     } catch (e) {

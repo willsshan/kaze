@@ -12,6 +12,8 @@ export type ChatSearchOptions = {
   /** 只搜这个时间之后的消息（毫秒） */
   since?: number;
   excludeSession?: string;
+  /** 只搜这些 Agent（或群）的对话；不给就搜全部（群聊成员背后的对话从来不搜） */
+  owners?: string[];
   /** 最多返回几个会话 */
   sessions?: number;
   /** 每个会话最多带几条片段 */
@@ -24,6 +26,8 @@ export type Segment = { text: string; hit?: true };
 export type ChatHit = { seq: number; role: 'user' | 'assistant'; createdAt: number; snippet: Segment[]; score: number };
 export type ChatSearchSession = {
   id: string; title: string; titleSnippet: Segment[]; titleHit: boolean; updatedAt: number;
+  /** 属于哪个 Agent（或群）的 id */
+  owner: string;
   /** 这个会话里一共命中几条消息 */
   total: number;
   /** 所有命中消息的序号（从小到大），会话里上下翻找用 */
@@ -174,7 +178,9 @@ export function searchChats(db: DB, query: string, opts: ChatSearchOptions = {})
   }
 
   // 2. 会话标题
-  const sessions = db.prepare(`SELECT id, title, updated_at AS updatedAt FROM sessions WHERE agent_id = 'kaze'`).all() as { id: string; title: string; updatedAt: number }[];
+  const owners = opts.owners;
+  const sessions = (db.prepare(`SELECT id, agent_id AS owner, title, updated_at AS updatedAt FROM sessions WHERE parent_id IS NULL`).all() as { id: string; owner: string; title: string; updatedAt: number }[])
+    .filter((s) => !owners || owners.includes(s.owner));
   const meta = new Map(sessions.map((s) => [s.id, s]));
   const titleHits = new Set(
     role ? [] : sessions.filter((s) => s.id !== exclude && s.updatedAt >= since && tier(s.title, terms) >= 2).map((s) => s.id),
@@ -219,7 +225,7 @@ export function searchChats(db: DB, query: string, opts: ChatSearchOptions = {})
     return {
       score,
       session: {
-        id, title: s.title, titleHit, updatedAt: s.updatedAt,
+        id, title: s.title, titleHit, updatedAt: s.updatedAt, owner: s.owner,
         titleSnippet: titleHit ? snippet(s.title, highlight, 100) : [{ text: s.title }],
         total: hits.length,
         seqs: hits.map((h) => h.seq).sort((a, b) => a - b),

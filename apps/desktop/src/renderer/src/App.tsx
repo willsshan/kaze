@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api, formatCost, formatTokens, setCurrency, type Agent, type AgentTemplate, type CardPreview, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
@@ -16,6 +16,7 @@ import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
 import { CopyButton, RefChips, RenameInput, splitRefs, withRefs } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 import { AgentAvatar, AgentDialog, AgentSwitcher, CardExportDialog, CardImportDialog } from './agents.tsx';
+import { GroupAvatar, GroupDialog, GroupSettings, GroupWelcome, RelayCard, mentionHint, nameOf, useMentions, withMentions } from './groups.tsx';
 
 type View = 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings';
 const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', reminders: '提醒', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
@@ -46,15 +47,22 @@ export function App() {
   /** 角色卡：正在导出的 Agent、正在导入的文件 */
   const [cardExport, setCardExport] = useState<Agent | null>(null);
   const [cardImport, setCardImport] = useState<{ text: string; preview: CardPreview } | null>(null);
+  // 群聊：侧栏顶部的切换器里和 Agent 放在一起，选中群时 agentId 就是群的 id
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [groupTemplates, setGroupTemplates] = useState<GroupTemplate[]>([]);
+  const [groupDialog, setGroupDialog] = useState(false);
+  const group = groups.find((g) => g.id === agentId);
   const agent = agents.find((a) => a.id === agentId) ?? agents.find((a) => a.isDefault);
 
   const refreshAgents = useCallback(async () => {
     try {
-      const r = await api.agents();
+      const [r, g] = await Promise.all([api.agents(), api.groups()]);
       setAgents(r.agents);
       setTemplates(r.templates);
-      // 记住的 Agent 被删了：回到 Kaze
-      if (!r.agents.some((a) => a.id === agentRef.current)) setAgentId('kaze');
+      setGroups(g.groups);
+      setGroupTemplates(g.templates);
+      // 记住的 Agent 或群被删了：回到 Kaze
+      if (!r.agents.some((a) => a.id === agentRef.current) && !g.groups.some((x) => x.id === agentRef.current)) setAgentId('kaze');
     } catch {
       // 后台没连上时状态栏会提示
     }
@@ -181,7 +189,7 @@ export function App() {
   };
 
   const newChat = async (workspace?: string) => {
-    const s = await api.createSession(agentId, workspace);
+    const s = await api.createSession(agentRef.current, workspace);
     await refreshSessions();
     void refreshAgents();
     setCurrent(s.id);
@@ -194,11 +202,12 @@ export function App() {
   };
   // 侧边栏：绑定了文件夹的对话按项目分组，其余的放在「最近对话」
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const projects = [...sessions.reduce((m, s) => {
+  // 群聊的话题不按文件夹分组（整个群用同一个工作文件夹）
+  const projects = group ? [] : [...sessions.reduce((m, s) => {
     if (s.workspace) m.set(s.workspace, [...(m.get(s.workspace) ?? []), s]);
     return m;
   }, new Map<string, Session[]>())];
-  const plain = sessions.filter((s) => !s.workspace);
+  const plain = group ? sessions : sessions.filter((s) => !s.workspace);
   const deleteSession = async (s: Session) => {
     if (!confirm(`删除对话「${s.title}」？\n\n对话内容会彻底删掉，以后也搜不到；Kaze 在这个对话里改过的笔记不受影响。`)) return;
     try {
@@ -258,7 +267,10 @@ export function App() {
         <div className="drag" />
         <AgentSwitcher
           agents={agents}
-          current={agent}
+          current={group ? undefined : agent}
+          groups={groups}
+          currentGroup={group}
+          onNewGroup={() => setGroupDialog(true)}
           onSwitch={(id) => void switchAgent(id)}
           onNew={() => setAgentDialog({ agent: null })}
           onEdit={(a) => setAgentDialog({ agent: a })}
@@ -267,11 +279,11 @@ export function App() {
         <div className="new-row">
           <button className="new-chat" onClick={() => void newChat()}>
             <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
-            新对话
+            {group ? '新话题' : '新对话'}
           </button>
-          <button className="new-folder" title="在文件夹里干活：选一个文件夹，Kaze 可以在里面看文件、改文件、执行命令" onClick={() => void newFolderChat()}>
+          {!group && <button className="new-folder" title="在文件夹里干活：选一个文件夹，Kaze 可以在里面看文件、改文件、执行命令" onClick={() => void newFolderChat()}>
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /><path d="M8 7.4v3.6M6.2 9.2h3.6" strokeLinecap="round" /></svg>
-          </button>
+          </button>}
         </div>
         <button className="side-search" onClick={() => setSearching(true)}>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden><circle cx="7" cy="7" r="4.6" /><path d="m10.4 10.4 3.4 3.4" /></svg>
@@ -286,7 +298,7 @@ export function App() {
             </button>
           ))}
         </nav>
-        <div className="section-label">{projects.length ? '项目' : '最近对话'}</div>
+        <div className="section-label">{group ? '话题' : projects.length ? '项目' : '最近对话'}</div>
         <div className="sessions">
           {projects.map(([path, list]) => {
             const shut = collapsed.has(path);
@@ -310,7 +322,7 @@ export function App() {
               </div>
             );
           })}
-          {projects.length > 0 && plain.length > 0 && <div className="section-label inline">最近对话</div>}
+          {projects.length > 0 && plain.length > 0 && <div className="section-label inline">{group ? '其他话题' : '最近对话'}</div>}
           {plain.map((s) => sessionButton(s))}
         </div>
         {showUpdateCard && <UpdateCard s={update!} onOpen={() => setUpdateOpen(true)} onDismiss={() => setDismissed(update!.info!.version)} />}
@@ -332,7 +344,12 @@ export function App() {
               <Chat
                 key={current}
                 sessionId={current}
-                agent={agent}
+                agent={group ? undefined : agent}
+                group={group}
+                agents={agents}
+                onGroupChanged={() => void refreshAgents()}
+                onOpenMember={(id) => void switchAgent(id)}
+                onGroupDeleted={() => void refreshAgents().then(() => switchAgent('kaze'))}
                 autoSend={autoSend?.id === current ? autoSend.text : undefined}
                 onAutoSent={() => setAutoSend(null)}
                 title={sessions.find((s) => s.id === current)?.title}
@@ -340,11 +357,27 @@ export function App() {
                 focus={focus?.sessionId === current ? focus : null}
                 onFocusDone={() => setFocus(null)}
               />
+            ) : group ? (
+              <div className="empty">
+                <GroupWelcome group={group} members={group.members.flatMap((id) => agents.find((a) => a.id === id) ?? [])} onPick={() => void newChat()} />
+                <div className="empty-actions"><button className="btn-primary" onClick={() => void newChat()}>开始新话题</button></div>
+              </div>
             ) : (
               <Empty agent={agent} onNew={() => void newChat()} onFolder={() => void newFolderChat()} />
             )}
         </div>
-        {view === 'memory' && <Memory key={agentId} agent={agent} onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />}
+        {view === 'memory' && (group ? (
+          <div className="page">
+            <div className="drag page-drag" />
+            <h1>{group.name} 的记忆</h1>
+            <p className="muted">群里每个成员的记忆各归各的，在它们自己的「记忆」页里看；这个群定下的事写在群公告里（{group.noticePath ?? '连接笔记文件夹后才有'}），在群设置里能改。</p>
+            <section className="box">
+              {group.members.flatMap((id) => agents.find((a) => a.id === id) ?? []).map((a) => (
+                <div key={a.id} className="row"><span className="member-cell"><AgentAvatar agent={a} size={26} />{nameOf(a)}</span><button className="link" onClick={() => void switchAgent(a.id).then(() => setView('memory'))}>看它的记忆</button></div>
+              ))}
+            </section>
+          </div>
+        ) : <Memory key={agentId} agent={agent} onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />)}
         {view === 'reminders' && <Reminders agents={agents} agentId={agentId} onOpenSession={(id) => void openSession(id)} />}
         {view === 'extensions' && <Extensions />}
         {view === 'journal' && <Journal onOpenSession={(id) => void openSession(id)} onChanged={() => void refreshNotes()} />}
@@ -363,7 +396,7 @@ export function App() {
           />
         )}
       </main>
-      <SearchPanel open={searching} onClose={() => setSearching(false)} onOpen={openHit} />
+      <SearchPanel open={searching} onClose={() => setSearching(false)} onOpen={openHit} ownerName={(id) => agents.find((a) => a.id === id)?.name ?? groups.find((g) => g.id === id)?.name ?? 'Kaze'} />
       {agentDialog && (
         <AgentDialog
           agent={agentDialog.agent}
@@ -371,7 +404,7 @@ export function App() {
           onClose={() => setAgentDialog(null)}
           onSave={async (b) => {
             if (agentDialog.agent) {
-              await api.updateAgent(agentDialog.agent.id, { name: b.name, avatar: b.avatar, color: b.color });
+              await api.updateAgent(agentDialog.agent.id, { name: b.name, role: b.role, avatar: b.avatar, color: b.color });
               await refreshAgents();
             } else {
               const a = await api.createAgent(b);
@@ -390,6 +423,20 @@ export function App() {
             setAgentDialog(null);
             await refreshAgents();
             if (a.id === agentId) await switchAgent('kaze');
+          }}
+        />
+      )}
+      {groupDialog && (
+        <GroupDialog
+          agents={agents}
+          templates={groupTemplates}
+          onClose={() => setGroupDialog(false)}
+          onCreate={async (b) => {
+            const r = await api.createGroup(b);
+            setGroupDialog(false);
+            await refreshAgents();
+            await switchAgent(r.group.id);
+            await newChat();
           }}
         />
       )}
@@ -456,10 +503,11 @@ function Welcome({ onPick, folder, agent }: { onPick?: (text: string) => void; f
 
 type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean };
 
-function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone }: {
-  /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字） */
-  sessionId: string; agent?: Agent; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
+function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted }: {
+  /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字）；group：这是群聊话题 */
+  sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
   focus?: SearchTarget | null; onFocusDone?: () => void;
+  onGroupChanged?: () => void; onOpenMember?: (id: string) => void; onGroupDeleted?: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -486,6 +534,13 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
   const [viewing, setViewing] = useState<number | null>(null);
   const [showChanges, setShowChanges] = useState(false);
   const changeMap = new Map(changes.map((c) => [c.id, c]));
+  // 群聊：成员、正在说话的人后面排着谁、群设置
+  const members = group ? group.members.flatMap((id) => agents.find((a) => a.id === id) ?? []) : [];
+  const who = (id?: string) => agents.find((a) => a.id === id);
+  const [nextUp, setNextUp] = useState<string | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const mention = useMentions(members, input, setInput, inputRef);
+  const speaking = turns.findLast((t) => t.streaming)?.speaker;
   const loadChanges = useCallback(() => { void api.changes(sessionId).then(setChanges).catch(() => {}); }, [sessionId]);
 
   const load = useCallback(async () => {
@@ -581,41 +636,55 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSend, loaded]);
 
-  const send = async (preset?: string) => {
-    const typed = (preset ?? input).trim();
-    const text = preset ? typed : withRefs(typed, refs);
-    if (!text || busy) return;
-    if (!preset) {
-      setInput('');
-      setRefs([]);
+  /** 事件流的处理：单聊只有一个回答；群聊里每个成员轮到时（turn）开一个新的回答 */
+  const onEvent = (e: ChatEvent) => {
+    // 改的是正在生成的那一条
+    const patchLast = (f: (t: Turn) => Turn) => setTurns((ts) => {
+      const i = ts.findLastIndex((t) => t.streaming);
+      return i < 0 ? ts : [...ts.slice(0, i), f(ts[i]), ...ts.slice(i + 1)];
+    });
+    const stopStreaming = (ts: Turn[]) => ts.map((t) => (t.streaming ? { ...t, streaming: false } : t));
+    if (e.type === 'turn') {
+      setNextUp(e.next ?? null);
+      setTurns((ts) => [...stopStreaming(ts), { role: 'assistant', speaker: e.speaker, relayFrom: e.relayFrom, text: '', thinking: '', streaming: true, tools: [] }]);
     }
+    else if (e.type === 'route') setTurns((ts) => [...ts, { role: 'notice', kind: 'route', speaker: e.speaker, text: e.why }]);
+    else if (e.type === 'pass') setTurns((ts) => {
+      const i = ts.findLastIndex((t) => t.streaming);
+      return i < 0 ? ts : [...ts.slice(0, i), { role: 'notice', kind: 'pass', speaker: e.speaker, text: '没有补充' }, ...ts.slice(i + 1)];
+    });
+    else if (e.type === 'cap') setTurns((ts) => [...stopStreaming(ts), { role: 'notice', kind: 'cap', seq: e.seq, next: e.next, text: `已经接力 ${e.count} 次` }]);
+    else if (e.type === 'notice') setTurns((ts) => [...stopStreaming(ts), { role: 'notice', text: e.text }]);
+    else if (e.type === 'delta') patchLast((t) => ({ ...t, text: t.text + e.text }));
+    else if (e.type === 'thinking') patchLast((t) => ({ ...t, thinking: (t.thinking ?? '') + e.text }));
+    // 工具调用前后是两段话，中间空一行，和重新打开时的显示一致
+    else if (e.type === 'tool' && e.state === 'start')
+      patchLast((t) => ({ ...t, text: t.text && !t.text.endsWith('\n\n') ? `${t.text}\n\n` : t.text, tools: [...(t.tools ?? []), e.label], ...(e.activity ? { activity: upsert(t.activity, e.activity) } : {}) }));
+    // 命令跑完、文件改完：换成最终结果；改了文件就刷新改动列表
+    else if (e.type === 'tool' && e.state === 'end' && e.activity) {
+      const act = e.activity;
+      patchLast((t) => ({ ...t, activity: upsert(t.activity, act) }));
+      if (act.kind === 'file') loadChanges();
+    }
+    else if (e.type === 'output')
+      patchLast((t) => ({ ...t, activity: t.activity?.map((a) => (a.id === e.id && a.kind === 'command' ? { ...a, output: (a.output + e.text).slice(-20_000) } : a)) }));
+    else if (e.type === 'approval') setApproval(e);
+    else if (e.type === 'compact') patchLast((t) => ({ ...t, compacting: e.state === 'start' }));
+    else if (e.type === 'usage')
+      patchLast((t) => {
+        const u = t.usage ?? { input: 0, cacheRead: 0, output: 0, costUsd: 0 };
+        return { ...t, usage: { input: u.input + e.input, cacheRead: u.cacheRead + e.cacheRead, output: u.output + e.output, costUsd: u.costUsd + e.costUsd } };
+      });
+    else if (e.type === 'error') setError(e.message);
+  };
+
+  /** 每次开始说话加一，晚到的重新加载不会盖掉新的一轮 */
+  const runRef = useRef(0);
+  const stream = async (start: () => { done: Promise<void>; abort: () => void }) => {
+    runRef.current++;
     setError(null);
     setBusy(true);
-    setTurns((t) => [...t, { role: 'user', text }, { role: 'assistant', text: '', thinking: '', streaming: true, tools: [] }]);
-    const patchLast = (f: (t: Turn) => Turn) => setTurns((ts) => [...ts.slice(0, -1), f(ts.at(-1)!)]);
-    const { done, abort } = api.chat(sessionId, text, (e) => {
-      if (e.type === 'delta') patchLast((t) => ({ ...t, text: t.text + e.text }));
-      else if (e.type === 'thinking') patchLast((t) => ({ ...t, thinking: (t.thinking ?? '') + e.text }));
-      // 工具调用前后是两段话，中间空一行，和重新打开时的显示一致
-      else if (e.type === 'tool' && e.state === 'start')
-        patchLast((t) => ({ ...t, text: t.text && !t.text.endsWith('\n\n') ? `${t.text}\n\n` : t.text, tools: [...(t.tools ?? []), e.label], ...(e.activity ? { activity: upsert(t.activity, e.activity) } : {}) }));
-      // 命令跑完、文件改完：换成最终结果；改了文件就刷新改动列表
-      else if (e.type === 'tool' && e.state === 'end' && e.activity) {
-        const act = e.activity;
-        patchLast((t) => ({ ...t, activity: upsert(t.activity, act) }));
-        if (act.kind === 'file') loadChanges();
-      }
-      else if (e.type === 'output')
-        patchLast((t) => ({ ...t, activity: t.activity?.map((a) => (a.id === e.id && a.kind === 'command' ? { ...a, output: (a.output + e.text).slice(-20_000) } : a)) }));
-      else if (e.type === 'approval') setApproval(e);
-      else if (e.type === 'compact') patchLast((t) => ({ ...t, compacting: e.state === 'start' }));
-      else if (e.type === 'usage')
-        patchLast((t) => {
-          const u = t.usage ?? { input: 0, cacheRead: 0, output: 0, costUsd: 0 };
-          return { ...t, usage: { input: u.input + e.input, cacheRead: u.cacheRead + e.cacheRead, output: u.output + e.output, costUsd: u.costUsd + e.costUsd } };
-        });
-      else if (e.type === 'error') setError(e.message);
-    });
+    const { done, abort } = start();
     abortRef.current = abort;
     try {
       await done;
@@ -624,10 +693,41 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
     } finally {
       setBusy(false);
       setApproval(null);
-      patchLast((t) => ({ ...t, streaming: false }));
+      setNextUp(null);
+      setTurns((ts) => ts.map((t) => (t.streaming ? { ...t, streaming: false } : t)));
       void api.session(sessionId).then(setDetail);
+      if (group) {
+        loadChanges();
+        // 群聊被停止时，后台随后会记一行「已停止…」，这边已经断开收不到：稍等一下按后台记下的重新显示
+        const run = ++runRef.current;
+        setTimeout(() => { if (runRef.current === run) void api.messages(sessionId).then(setTurns).catch(() => {}); }, 800);
+      }
       onTurnDone();
     }
+  };
+
+  const send = async (preset?: string) => {
+    const typed = (preset ?? input).trim();
+    const text = preset ? typed : withRefs(typed, refs);
+    if (!text || busy) return;
+    if (!preset) {
+      setInput('');
+      setRefs([]);
+      mention.close();
+    }
+    // 群聊：先只放用户的话，谁来回答由后台决定（turn 事件）
+    setTurns((t) => [...t, { role: 'user', text }, ...(group ? [] : [{ role: 'assistant' as const, text: '', thinking: '', streaming: true, tools: [] }])]);
+    await stream(() => api.chat(sessionId, text, onEvent));
+  };
+
+  /** 群聊接力到上限：继续或先到这里 */
+  const relay = async (seq: number, go: boolean) => {
+    setTurns((ts) => ts.map((t) => (t.kind === 'cap' && t.seq === seq ? { ...t, done: go ? '你选了继续接力' : '你选了先到这里' } : t)));
+    if (!go) {
+      void api.endRelay(sessionId, seq).catch((e: Error) => setError(e.message));
+      return;
+    }
+    await stream(() => api.continueRelay(sessionId, seq, onEvent));
   };
 
   const answer = async (approve: boolean, remember: boolean) => {
@@ -657,6 +757,15 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
           <button className="chat-title" title="点一下改名" onClick={() => setEditingTitle(true)}>{title ?? detail?.title ?? ''}</button>
         )}
         <div className="chips">
+          {group && (
+            <span className="group-members">
+              {members.map((a) => (
+                <button key={a.id} className="member-face" title={`${nameOf(a)} · 点一下私聊`} aria-label={`和${a.name}私聊`} onClick={() => onOpenMember?.(a.id)}>
+                  <AgentAvatar agent={a} size={24} className={speaking === a.id ? 'live' : ''} />
+                </button>
+              ))}
+            </span>
+          )}
           {detail?.workspace && (
             <button
               className={`chip-btn folder-chip ${detail.workspaceMissing ? 'missing' : ''}`}
@@ -672,7 +781,7 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
               改了 {new Set(changes.filter((c) => !c.reverted).map((c) => c.path)).size} 个文件
             </button>
           )}
-          <button
+          {!group && <button
             className="chip-btn"
             disabled={busy || !turns.some((t) => t.role === 'user')}
             title="把这次对话整理成一篇笔记，存进笔记库"
@@ -680,8 +789,13 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
           >
             <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M5 2.75h7.5L16 6.25v11H5Z" /><path d="M12.5 2.75v3.5H16M7.75 10h5.5M7.75 13h3.5" /></svg>
             整理成笔记
-          </button>
-          <span className="chip">本会话 {formatTokens(tokens)} token · {formatCost(detail?.usage.costUsd ?? 0)}</span>
+          </button>}
+          <span className="chip">{group ? '本话题' : '本会话'} {formatTokens(tokens)} token · {formatCost(detail?.usage.costUsd ?? 0)}</span>
+          {group && (
+            <button className={`chip-btn icon-only ${showSettings ? 'on' : ''}`} title="群设置：成员和职位、群公告、没 @ 时谁回答、接力上限" aria-label="群设置" onClick={() => setShowSettings((v) => !v)}>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden><circle cx="8" cy="8" r="2.2" /><path d="M8 1.8v1.6M8 12.6v1.6M14.2 8h-1.6M3.4 8H1.8M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1M12.4 12.4l-1.1-1.1M4.7 4.7 3.6 3.6" strokeLinecap="round" /></svg>
+            </button>
+          )}
         </div>
       </header>
       {find && (
@@ -695,16 +809,37 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
         </div>
       )}
       <div className={`messages ${find ? 'finding' : ''}`} ref={listRef}>
-        {loaded && !turns.length && <Welcome agent={agent} folder={detail?.workspace} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />}
+        {loaded && !turns.length && (group
+          ? <GroupWelcome group={group} members={members} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />
+          : <Welcome agent={agent} folder={detail?.workspace} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />)}
         {turns.map((t, i) =>
           t.role === 'notice' ? (
-            <div key={i} className="notice-line"><span>{t.text}</span></div>
+            t.kind === 'route' ? (
+              <div key={i} className="route-line">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden><path d="M3 8h9M9 4.5 12.5 8 9 11.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                没有 @ 人，由 <b>{who(t.speaker)?.name ?? '成员'}</b> 回答{t.text ? ` · ${t.text}` : ''}
+              </div>
+            ) : t.kind === 'pass' ? (
+              <div key={i} className="pass-line"><AgentAvatar agent={who(t.speaker)} size={18} />{who(t.speaker)?.name ?? '成员'}：没有补充</div>
+            ) : t.kind === 'cap' ? (
+              <RelayCard key={i} count={t.text} next={who(t.next)} done={t.done} busy={busy} onContinue={() => void relay(t.seq!, true)} onEnd={() => void relay(t.seq!, false)} />
+            ) : (
+              <div key={i} className="notice-line"><span>{t.text}</span></div>
+            )
           ) : t.role === 'user' ? (
             <UserTurn key={i} text={t.text} rowRef={(el) => { rowRefs.current[i] = el; }} className={flash?.row === i ? `flash f${flash.n % 2}` : ''} />
           ) : (
             <div key={i} ref={(el) => { rowRefs.current[i] = el; }} className={`agent-row ${flash?.row === i ? `flash f${flash.n % 2}` : ''}`}>
-            <AgentAvatar agent={agent} size={26} className={t.streaming ? 'live' : ''} />
+            <AgentAvatar agent={group ? who(t.speaker) : agent} size={26} className={t.streaming ? 'live' : ''} />
             <div className="agent-turn">
+              {group && (
+                <div className="speaker-head">
+                  <b>{who(t.speaker)?.name ?? '已离开的成员'}</b>
+                  {who(t.speaker)?.role && <span className="muted small">{who(t.speaker)!.role}</span>}
+                  {t.relayFrom && <span className="relay-tag">接 {who(t.relayFrom)?.name ?? '成员'} 的话</span>}
+                  {t.streaming && nextUp && <span className="next-tag">接下来：{who(nextUp)?.name}</span>}
+                </div>
+              )}
               {t.compacting && <div className="compacting">对话比较长了，正在把前面的内容整理成摘要…</div>}
               {!!t.thinking && <ThinkingBlock text={t.thinking} live={!!t.streaming && !t.text} />}
               {!!t.tools?.length && <ToolTrail tools={t.tools} />}
@@ -712,7 +847,7 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
               <div className="answer find-scope">
                 {t.text ? (
                   <Markdown remarkPlugins={[remarkGfm]} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a> }}>
-                    {t.text}
+                    {group ? withMentions(t.text, members) : t.text}
                   </Markdown>
                 ) : t.streaming ? <span className="typing"><i /><i /><i /></span> : ''}
               </div>
@@ -733,15 +868,20 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
         <div ref={endRef} />
       </div>
       <div className="composer-wrap">
+        {group && <div className="to-hint">{mentionHint(input, group, members)}</div>}
+        {mention.popup}
         <div className="composer">
           <RefChips refs={refs} onRemove={(p) => setRefs((r) => r.filter((x) => x !== p))} />
           <textarea
             ref={inputRef}
             value={input}
-            placeholder={detail?.workspace ? `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么…` : `和 ${agent?.name ?? 'Kaze'} 说点什么…`}
+            placeholder={group ? '在群里说点什么，打 @ 点名' : detail?.workspace ? `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么…` : `和 ${agent?.name ?? 'Kaze'} 说点什么…`}
             rows={2}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => { setInput(e.target.value); if (group) requestAnimationFrame(mention.sync); }}
+            onClick={() => { if (group) mention.sync(); }}
+            onBlur={() => mention.close()}
             onKeyDown={(e) => {
+              if (group && mention.onKeyDown(e)) return;
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void send();
@@ -749,7 +889,7 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
             }}
           />
           <div className="composer-bar">
-            <button
+            {!group && <button
               className="composer-plus"
               title="引用文件：选几个文件让 Kaze 看"
               aria-label="引用文件"
@@ -759,8 +899,9 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
               })}
             >
               <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
-            </button>
-            {detail && (
+            </button>}
+            {group && <span className="chip" title="每个成员用自己的模型，在它的单聊里换">各自的模型</span>}
+            {detail && !group && (
               <ModelPicker models={models} model={detail.model} thinking={detail.thinking} disabled={busy} onChange={(m, t) => void changeModel(m, t)} />
             )}
             {detail && <ApprovalPicker mode={detail.approval} onChange={(m) => void changeApproval(m)} />}
@@ -774,8 +915,27 @@ function Chat({ sessionId, agent, title, autoSend, onAutoSent, onTurnDone, focus
         </div>
       </div>
       {approval && (approval.kind === 'file_write' || approval.kind === 'command'
-        ? <WorkspaceApproval req={approval} folder={detail?.workspace ? folderName(detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
-        : <ApprovalDialog req={approval} onAnswer={(a, r) => void answer(a, r)} />)}
+        ? <WorkspaceApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} folder={detail?.workspace ? folderName(detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
+        : <ApprovalDialog req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />)}
+      {group && showSettings && (
+        <GroupSettings
+          group={group}
+          agents={agents}
+          onChanged={() => onGroupChanged?.()}
+          onAgentsChanged={() => onGroupChanged?.()}
+          onClose={() => setShowSettings(false)}
+          onOpenMember={(id) => onOpenMember?.(id)}
+          onDelete={async () => {
+            if (!confirm(`删除群「${group.name}」？\n\n它的 ${group.topics} 个话题会一起删掉。成员本身和它们的记忆不受影响；群公告（${group.noticePath ?? '没有'}）留在笔记文件夹里。`)) return;
+            try {
+              await api.deleteGroup(group.id);
+              onGroupDeleted?.();
+            } catch (e) {
+              setError((e as Error).message);
+            }
+          }}
+        />
+      )}
       {showChanges && <ChangesDialog changes={changes} onClose={() => setShowChanges(false)} onView={setViewing} onRevert={(id) => void revertChange(id)} />}
       {viewing !== null && <DiffDialog changeId={viewing} change={changeMap.get(viewing)} onClose={() => setViewing(null)} onRevert={() => { void revertChange(viewing); setViewing(null); }} />}
       {noting && <NoteDialog sessionId={sessionId} onClose={() => setNoting(false)} onSaved={onTurnDone} />}
@@ -834,7 +994,7 @@ function upsert(list: Activity[] | undefined, a: Activity): Activity[] {
   return items.some((x) => x.id === a.id) ? items.map((x) => (x.id === a.id ? a : x)) : [...items, a];
 }
 
-function ApprovalDialog({ req, onAnswer }: { req: Extract<ApprovalEvent, { kind: 'edit_note' | 'mcp_tool' | 'fetch_url' }>; onAnswer: (approve: boolean, remember: boolean) => void }) {
+function ApprovalDialog({ req, who = 'Kaze', onAnswer }: { req: Extract<ApprovalEvent, { kind: 'edit_note' | 'mcp_tool' | 'fetch_url' }>; who?: string; onAnswer: (approve: boolean, remember: boolean) => void }) {
   const [remember, setRemember] = useState(false);
   if (req.kind === 'fetch_url') {
     let shown = req.url;
@@ -851,7 +1011,7 @@ function ApprovalDialog({ req, onAnswer }: { req: Extract<ApprovalEvent, { kind:
               <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><circle cx="10" cy="10" r="7" /><path d="M3 10h14M10 3c2 2.2 2.8 4.5 2.8 7s-.8 4.8-2.8 7c-2-2.2-2.8-4.5-2.8-7S8 5.2 10 3Z" /></svg>
             </div>
             <div>
-              <div className="dialog-title">Kaze 想打开 {req.host} 上的一个网页</div>
+              <div className="dialog-title">{who} 想打开 {req.host} 上的一个网页</div>
               <div className="muted">{req.why}，地址里的内容会发给这个网站</div>
             </div>
           </div>
@@ -881,7 +1041,7 @@ function ApprovalDialog({ req, onAnswer }: { req: Extract<ApprovalEvent, { kind:
               <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3.5a1.75 1.75 0 0 1 3.5 0V5H14a1 1 0 0 1 1 1v2.5h-1.25a1.75 1.75 0 0 0 0 3.5H15V15a1 1 0 0 1-1 1h-2.5v-1.25a1.75 1.75 0 0 0-3.5 0V16H5a1 1 0 0 1-1-1v-3h1.25a1.75 1.75 0 0 0 0-3.5H4V6a1 1 0 0 1 1-1h3Z" /></svg>
             </div>
             <div>
-              <div className="dialog-title">Kaze 想使用「{req.server}」的工具</div>
+              <div className="dialog-title">{who} 想使用「{req.server}」的工具</div>
               <div className="muted"><code>{req.tool}</code>{req.description && `　${req.description.split('\n')[0].slice(0, 80)}`}</div>
             </div>
           </div>
@@ -908,7 +1068,7 @@ function ApprovalDialog({ req, onAnswer }: { req: Extract<ApprovalEvent, { kind:
         <div className="dialog-head">
           <div className="dialog-icon">✎</div>
           <div>
-            <div className="dialog-title">{req.isNew ? 'Kaze 想在你的笔记里新建一篇' : 'Kaze 想修改你的笔记'}</div>
+            <div className="dialog-title">{req.isNew ? `${who} 想在你的笔记里新建一篇` : `${who} 想修改你的笔记`}</div>
             <div className="muted">{req.path}</div>
           </div>
         </div>

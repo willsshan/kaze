@@ -234,9 +234,9 @@ export function ChangesDialog({ changes, onClose, onView, onRevert }: {
 }
 
 /** 改文件、执行命令的确认弹窗 */
-export function WorkspaceApproval({ req, folder, onAnswer }: {
-  /** folder：对话绑定的文件夹名；null 是没有绑定文件夹（直接用电脑） */
-  req: Extract<ApprovalEvent, { kind: 'file_write' | 'command' }>; folder: string | null;
+export function WorkspaceApproval({ req, folder, who = 'Kaze', onAnswer }: {
+  /** folder：对话绑定的文件夹名；null 是没有绑定文件夹（直接用电脑）；who：谁要做（群聊里是哪个成员） */
+  req: Extract<ApprovalEvent, { kind: 'file_write' | 'command' }>; folder: string | null; who?: string;
   onAnswer: (approve: boolean, remember: boolean) => void;
 }) {
   const [remember, setRemember] = useState(false);
@@ -250,7 +250,7 @@ export function WorkspaceApproval({ req, folder, onAnswer }: {
               <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m3 4.5 3.5 3.5L3 11.5M8.5 12h4.5" /></svg>
             </div>
             <div>
-              <div className="dialog-title">Kaze 想执行一条命令</div>
+              <div className="dialog-title">{who} 想执行一条命令</div>
               <div className="muted small">在 <code>{folder === null ? req.cwd : `${folder}${req.cwd !== '.' ? `/${req.cwd}` : ''}`}</code> 里执行</div>
             </div>
           </div>
@@ -289,7 +289,7 @@ export function WorkspaceApproval({ req, folder, onAnswer }: {
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
           </div>
           <div>
-            <div className="dialog-title">{req.isNew ? `Kaze 想${req.outside ? '在你的电脑上' : ''}新建一个文件` : `Kaze 想修改${req.outside ? '你电脑上的' : '一个'}文件`}</div>
+            <div className="dialog-title">{req.isNew ? `${who} 想${req.outside ? '在你的电脑上' : ''}新建一个文件` : `${who} 想修改${req.outside ? '你电脑上的' : '一个'}文件`}</div>
             <div className="muted"><code>{req.path}</code></div>
           </div>
         </div>

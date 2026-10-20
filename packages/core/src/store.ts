@@ -7,6 +7,7 @@ import { searchChats, type ChatSearchOptions } from './search/chats.ts';
 import { stripTaskPrefix, stripTime } from './agent/prompt.ts';
 import { SCHEDULE_MIGRATION } from './schedule/schedule.ts';
 import { AGENTS_MIGRATION } from './agent/agents.ts';
+import { GROUPS_MIGRATION } from './group/groups.ts';
 
 export type Session = {
   id: string; agentId: string; title: string; createdAt: number; updatedAt: number;
@@ -17,11 +18,17 @@ export type Session = {
   workspace: string | null;
   /** 审批方式，null 表示用设置里的默认 */
   approval: string | null;
+  /** 群聊里某个成员背后的对话：属于哪个群聊话题（界面上不单独显示）；普通对话和群聊话题是 null */
+  parentId: string | null;
 };
+
+/** 群聊话题里的一条：用户的话、成员的发言，以及「由谁回答」「没有补充」「接力到上限」这类提示 */
+export type GroupMessageKind = 'user' | 'agent' | 'route' | 'pass' | 'cap' | 'notice';
+export type GroupMessage = { seq: number; speaker: string; kind: GroupMessageKind; text: string; meta: Record<string, unknown>; createdAt: number };
 
 export type UsageRecord = {
   sessionId: string | null;
-  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve';
+  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route';
   logicalModel: string;
   provider: string;
   model: string;
@@ -81,6 +88,8 @@ const MIGRATIONS = [
    CREATE INDEX workspace_changes_session ON workspace_changes(session_id);`,
   // 多个 Agent：名单；定时任务属于哪个 Agent
   AGENTS_MIGRATION,
+  // 群聊：群、话题里的发言、每个成员背后的对话；Agent 的职位
+  GROUPS_MIGRATION,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
@@ -111,11 +120,14 @@ export class Store {
 
   private indexMessage(sessionId: string, seq: number, m: AgentMessage, at: number) {
     if (m.role !== 'user' && m.role !== 'assistant') return;
-    const text = messageText(m);
+    this.indexText(sessionId, seq, m.role, messageText(m), at);
+  }
+
+  private indexText(sessionId: string, seq: number, role: 'user' | 'assistant', text: string, at: number) {
     if (!text.trim()) return;
     const { lastInsertRowid } = this.db
       .prepare('INSERT INTO message_index (session_id, seq, role, text, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(sessionId, seq, m.role, text, at);
+      .run(sessionId, seq, role, text, at);
     this.db.prepare('INSERT INTO message_fts (rowid, body) VALUES (?, ?)').run(Number(lastInsertRowid), indexText(text));
   }
 
@@ -124,9 +136,9 @@ export class Store {
     return searchChats(this.db, query, opts);
   }
 
-  /** 给 Agent 翻历史用：不分组，取最相关的几条，片段长一些 */
-  searchMessages(query: string, limit = 5, excludeSession?: string) {
-    const r = searchChats(this.db, query, { excludeSession, perSession: limit, sessions: limit * 2, radius: 100 });
+  /** 给 Agent 翻历史用：不分组，取最相关的几条，片段长一些；owners：只搜这些 Agent（或群）的对话 */
+  searchMessages(query: string, limit = 5, excludeSession?: string, owners?: string[]) {
+    const r = searchChats(this.db, query, { excludeSession, owners, perSession: limit, sessions: limit * 2, radius: 100 });
     return r.sessions
       .flatMap((s) => s.hits.map((h) => ({ sessionId: s.id, title: s.title, role: h.role, createdAt: h.createdAt, score: h.score, text: h.snippet.map((x) => x.text).join('') })))
       .sort((a, b) => b.score - a.score)
@@ -150,6 +162,7 @@ export class Store {
         `SELECT s.id, s.updated_at AS updatedAt, s.reviewed_upto AS reviewedUpto, max(m.seq) AS lastSeq,
            sum(CASE WHEN m.role = 'user' AND m.seq >= s.reviewed_upto THEN 1 ELSE 0 END) AS userTurns
          FROM sessions s JOIN messages m ON m.session_id = s.id
+         WHERE s.parent_id IS NULL
          GROUP BY s.id HAVING max(m.seq) >= s.reviewed_upto AND userTurns > 0`,
       )
       .all() as never;
@@ -181,12 +194,12 @@ export class Store {
     this.db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
   }
 
-  createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null): Session {
+  createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null, parentId: string | null = null): Session {
     const now = Date.now();
-    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null };
+    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId };
     this.db
-      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace);
+      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId);
     return s;
   }
 
@@ -197,7 +210,7 @@ export class Store {
 
   listSessions(agentId = 'kaze', limit = 50): Session[] {
     return (this.db
-      .prepare('SELECT * FROM sessions WHERE agent_id = ? ORDER BY updated_at DESC LIMIT ?')
+      .prepare('SELECT * FROM sessions WHERE agent_id = ? AND parent_id IS NULL ORDER BY updated_at DESC LIMIT ?')
       .all(agentId, limit) as Record<string, never>[]).map(toSession);
   }
 
@@ -226,6 +239,7 @@ export class Store {
         'DELETE FROM message_index WHERE session_id = ?',
         'DELETE FROM workspace_changes WHERE session_id = ?',
         'DELETE FROM messages WHERE session_id = ?',
+        'DELETE FROM group_messages WHERE session_id = ?',
         'UPDATE write_journal SET session_id = NULL WHERE session_id = ?',
         'UPDATE schedules SET session_id = NULL WHERE session_id = ?',
         'UPDATE schedules SET created_in = NULL WHERE created_in = ?',
@@ -251,14 +265,71 @@ export class Store {
   /** 追加从 fromSeq 开始的新消息（Agent 的消息记录只会在末尾增长）。 */
   appendMessages(sessionId: string, messages: AgentMessage[], fromSeq: number) {
     const now = Date.now();
+    // 群聊成员背后的对话不进检索：群聊话题本身已经按发言建了索引
+    const hidden = !!this.getSession(sessionId)?.parentId;
     tx(this.db, () => {
       const ins = this.db.prepare('INSERT INTO messages (session_id, seq, role, json, created_at) VALUES (?, ?, ?, ?, ?)');
       messages.forEach((m, i) => {
         ins.run(sessionId, fromSeq + i, m.role, JSON.stringify(m), now);
-        this.indexMessage(sessionId, fromSeq + i, m, now);
+        if (!hidden) this.indexMessage(sessionId, fromSeq + i, m, now);
       });
       this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(now, sessionId);
     });
+  }
+
+  // ---------- 群聊 ----------
+
+  /** 群聊话题里成员背后的对话 */
+  childSessions(parentId: string): Session[] {
+    return (this.db.prepare('SELECT * FROM sessions WHERE parent_id = ? ORDER BY created_at').all(parentId) as Record<string, never>[]).map(toSession);
+  }
+
+  /** 记一条群聊发言；用户的话和成员的发言进检索（成员的发言带上名字），返回序号 */
+  appendGroupMessage(sessionId: string, m: { speaker: string; kind: GroupMessageKind; text: string; meta?: Record<string, unknown>; label?: string }): number {
+    const now = Date.now();
+    let seq = 0;
+    tx(this.db, () => {
+      const last = this.db.prepare('SELECT max(seq) AS n FROM group_messages WHERE session_id = ?').get(sessionId) as { n: number | null };
+      seq = (last.n ?? -1) + 1;
+      this.db
+        .prepare('INSERT INTO group_messages (session_id, seq, speaker, kind, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(sessionId, seq, m.speaker, m.kind, m.text, JSON.stringify(m.meta ?? {}), now);
+      if (m.kind === 'user') this.indexText(sessionId, seq, 'user', m.text, now);
+      else if (m.kind === 'agent') this.indexText(sessionId, seq, 'assistant', m.label ? `${m.label}：${m.text}` : m.text, now);
+      this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(now, sessionId);
+    });
+    return seq;
+  }
+
+  loadGroupMessages(sessionId: string, fromSeq = 0): GroupMessage[] {
+    return (this.db.prepare('SELECT * FROM group_messages WHERE session_id = ? AND seq >= ? ORDER BY seq').all(sessionId, fromSeq) as Record<string, never>[])
+      .map((r) => ({ seq: r.seq, speaker: r.speaker, kind: r.kind, text: r.text, meta: JSON.parse(r.meta || '{}') as Record<string, unknown>, createdAt: r.created_at }));
+  }
+
+  /** 群聊里的一条提示改了（比如接力上限的卡片被处理了） */
+  setGroupMessageMeta(sessionId: string, seq: number, meta: Record<string, unknown>) {
+    this.db.prepare('UPDATE group_messages SET meta = ? WHERE session_id = ? AND seq = ?').run(JSON.stringify(meta), sessionId, seq);
+  }
+
+  /** 成员背后的对话已经看过群聊话题里的第几条之前的发言 */
+  getSeen(sessionId: string): number {
+    return (this.db.prepare('SELECT seen_upto FROM sessions WHERE id = ?').get(sessionId) as { seen_upto: number } | undefined)?.seen_upto ?? 0;
+  }
+
+  setSeen(sessionId: string, upto: number) {
+    this.db.prepare('UPDATE sessions SET seen_upto = ? WHERE id = ?').run(upto, sessionId);
+  }
+
+  /** 有新发言没复盘过的群聊话题 */
+  pendingGroupReviews(): { id: string; updatedAt: number; reviewedUpto: number; userTurns: number }[] {
+    return this.db
+      .prepare(
+        `SELECT s.id, s.updated_at AS updatedAt, s.reviewed_upto AS reviewedUpto,
+           sum(CASE WHEN g.kind = 'user' AND g.seq >= s.reviewed_upto THEN 1 ELSE 0 END) AS userTurns
+         FROM sessions s JOIN group_messages g ON g.session_id = s.id
+         GROUP BY s.id HAVING max(g.seq) >= s.reviewed_upto AND userTurns > 0`,
+      )
+      .all() as never;
   }
 
   recordUsage(u: UsageRecord) {
@@ -282,13 +353,14 @@ export class Store {
 
   sessionUsage(sessionId: string) {
     return this.db
-      .prepare(`SELECT sum(input + cache_read + output) AS tokens, sum(cost_usd) AS costUsd FROM usage WHERE session_id = ?`)
-      .get(sessionId) as { tokens: number | null; costUsd: number | null };
+      .prepare(`SELECT sum(input + cache_read + output) AS tokens, sum(cost_usd) AS costUsd FROM usage
+        WHERE session_id = ? OR session_id IN (SELECT id FROM sessions WHERE parent_id = ?)`)
+      .get(sessionId, sessionId) as { tokens: number | null; costUsd: number | null };
   }
 }
 
 function toSession(r: Record<string, never>): Session {
-  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null };
+  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null, parentId: r.parent_id ?? null };
 }
 
 /** 消息里给人看的文字：用户消息去掉时间标记，助手消息只取文字部分 */

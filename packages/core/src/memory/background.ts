@@ -10,6 +10,7 @@ import { describeTool } from '../agent/tools.ts';
 import { VaultError } from '../vault/vault.ts';
 import { LIMITS, TARGET_NAMES, dayKey, shiftDay, type MemoryService, type Op, type Target } from './memory.ts';
 import type { Agents } from '../agent/agents.ts';
+import { label, type Groups } from '../group/groups.ts';
 
 export type BackgroundOptions = { idleMs: number; turnThreshold: number; tickMs: number };
 const DEFAULTS: BackgroundOptions = { idleMs: 10 * 60_000, turnThreshold: 10, tickMs: 60_000 };
@@ -31,13 +32,26 @@ const REVIEW_PROMPT = (agent: string) => `你是私人 Agent「${agent}」的记
 输出格式（只输出这一个 JSON，不要解释）：
 {"about":[{"op":"add","section":"偏好","text":"…"},{"op":"replace","old":"…","text":"…"},{"op":"remove","old":"…"}],"memory":[],"today":[]}`;
 
+const GROUP_REVIEW_PROMPT = `你是用户的几个私人 Agent 的记忆整理员。阅读一段群聊：用户和几个 Agent（每个有自己的名字和职位）在一个群里一起干活。判断哪些信息值得写进长期记忆，只输出 JSON。
+
+分流规则：
+- about（关于用户，所有 Agent 共享）：用户是谁、偏好（沟通方式、格式、做事习惯）、长期关注。section 只能是「基本」「偏好」「长期情况」。
+- members.<名字>.memory（只属于这个 Agent 的工作约定）：用户对这个 Agent 本人提的要求和纠正，比如对设计师说「原型别用蓝色」。
+- members.<名字>.today（这个 Agent 那天的近况）：只给在这段群聊里发过言的成员写，一两条，写清在哪个群做了什么、还差什么，例如「在产品小组里写了记账 App 的预算需求（需求.md），还差空状态文案」。
+
+不要记：群里已经定下的结论（那些写在群公告里）、一次性的操作过程、报错、闲聊、密码和密钥、现有记忆里已经有的内容。
+宁缺毋滥：没有值得记的就输出 {"about":[],"members":{}}。
+
+输出格式（只输出这一个 JSON）：
+{"about":[{"op":"add","section":"偏好","text":"…"}],"members":{"小设":{"memory":[{"op":"add","text":"…"}],"today":[{"op":"add","text":"…"}]}}}`;
+
 export class Background {
   private timer: NodeJS.Timeout | null = null;
   private running: Promise<void> | null = null;
   private readonly opts: BackgroundOptions;
 
   constructor(
-    private readonly deps: { store: Store; gateway: ModelGateway; memory: MemoryService; agents?: Agents },
+    private readonly deps: { store: Store; gateway: ModelGateway; memory: MemoryService; agents?: Agents; groups?: Groups },
     opts: Partial<BackgroundOptions> = {},
   ) {
     this.opts = { ...DEFAULTS, ...opts };
@@ -79,6 +93,46 @@ export class Background {
     for (const s of this.deps.store.pendingReviews()) {
       if (force || now - s.updatedAt >= this.opts.idleMs || s.userTurns >= this.opts.turnThreshold) await this.review(s.id);
     }
+    for (const s of this.deps.store.pendingGroupReviews()) {
+      if (force || now - s.updatedAt >= this.opts.idleMs || s.userTurns >= this.opts.turnThreshold) await this.reviewGroup(s.id);
+    }
+  }
+
+  /** 复盘一个群聊话题：复盘一次，结果分别写给发过言的成员；「关于我」写进共享的那份 */
+  async reviewGroup(topicId: string) {
+    const { store, agents, groups } = this.deps;
+    const topic = store.getSession(topicId);
+    const group = topic && groups?.get(topic.agentId);
+    const from = store.pendingGroupReviews().find((p) => p.id === topicId)?.reviewedUpto ?? 0;
+    const msgs = store.loadGroupMessages(topicId, from);
+    if (!topic || !msgs.length) return;
+    const upto = msgs.at(-1)!.seq + 1;
+    if (!group || !agents) return store.setReviewed(topicId, upto);
+    const members = group.members.flatMap((id) => agents.get(id) ?? []);
+    const byId = new Map(members.map((m) => [m.id, m]));
+    const lines = msgs.flatMap((m) =>
+      m.kind === 'user' ? [`用户：${m.text}`] : m.kind === 'agent' && byId.has(m.speaker) ? [`${label(byId.get(m.speaker)!)}：${m.text}`] : [],
+    ).join('\n');
+    const transcript = lines.length > TRANSCRIPT_LIMIT ? `…（前面省略）\n${lines.slice(-TRANSCRIPT_LIMIT)}` : lines;
+    const day = dayKey(new Date(topic.updatedAt));
+    const spoke = members.filter((m) => msgs.some((x) => x.speaker === m.id && x.kind === 'agent'));
+    const current = [
+      `【现有 about】\n${this.deps.memory.read('about')}`,
+      ...members.map((m) => `【${m.name} 现有的 memory】\n${this.deps.memory.as(m).read('memory')}`),
+      ...spoke.map((m) => `【${m.name} 现有的 today（${day}）】\n${this.deps.memory.as(m).recent(new Date(topic.updatedAt)).today.items.map((i) => `- ${i}`).join('\n') || '（空）'}`),
+    ].join('\n\n');
+    const out = await this.ask(GROUP_REVIEW_PROMPT, `${current}\n\n【群「${group.name}」· 话题《${topic.title}》】\n成员：${members.map(label).join('、')}\n\n${transcript}`, 'review', topicId);
+    const ops = parseJson<{ about?: unknown[]; members?: Record<string, { memory?: unknown[]; today?: unknown[] }> }>(out) ?? {};
+    const meta = { reason: `后台复盘群聊「${group.name}」《${topic.title}》`, tool: 'review' as const, sessionId: topicId };
+    if (ops.about?.length) await this.applyWithConsolidate(this.deps.memory, 'about', sanitize(ops.about), meta);
+    for (const [name, o] of Object.entries(ops.members ?? {})) {
+      const m = members.find((x) => x.name === name.trim());
+      if (!m) continue;
+      const memory = this.deps.memory.as(m);
+      if (o?.memory?.length) await this.applyWithConsolidate(memory, 'memory', sanitize(o.memory), meta);
+      if (o?.today?.length && spoke.includes(m)) await this.applyDayWithConsolidate(memory, day, sanitize(o.today), meta);
+    }
+    store.setReviewed(topicId, upto);
   }
 
   /** 每个 Agent 的记忆（近况各记各的） */

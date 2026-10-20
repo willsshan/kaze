@@ -24,6 +24,7 @@ import { dangerousCommand, shellFor } from '../workspace/command.ts';
 import type { AgentInfo, Agents } from './agents.ts';
 import { reviewCommand } from './reviewer.ts';
 import type { Changes } from '../workspace/changes.ts';
+import { groupSection, introOf, noticePath, type Groups } from '../group/groups.ts';
 
 export type ChatEvent =
   | { type: 'delta'; text: string }
@@ -36,12 +37,31 @@ export type ChatEvent =
   | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
   /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
   | { type: 'compact'; state: 'start' | 'end'; ok?: boolean }
+  /** 群聊：轮到谁说话（relayFrom：接谁的话；next：后面排着谁） */
+  | { type: 'turn'; speaker: string; relayFrom?: string; next?: string }
+  /** 群聊：没 @ 人，由谁回答、为什么 */
+  | { type: 'route'; speaker: string; why: string }
+  /** 群聊：这个成员没有补充 */
+  | { type: 'pass'; speaker: string }
+  /** 群聊：接力到上限，停下来问用户要不要继续 */
+  | { type: 'cap'; seq: number; next: string; count: number }
+  /** 群聊：一行提示（已停止、没人被 @ 等） */
+  | { type: 'notice'; text: string }
   | { type: 'error'; message: string }
   | { type: 'done' };
 
 export type DisplayMessage = {
   /** notice：界面上的分隔提示，比如「以上内容已整理成摘要」 */
   role: 'user' | 'assistant' | 'notice';
+  /** 群聊：哪个成员说的（assistant），或这条提示是关于谁的（notice） */
+  speaker?: string;
+  /** 群聊：接谁的话 */
+  relayFrom?: string;
+  /** 群聊里的提示：由谁回答 / 没有补充 / 接力到上限 */
+  kind?: 'route' | 'pass' | 'cap';
+  /** 接力到上限：下一个是谁；done 表示用户已经选过继续或先到这里 */
+  next?: string;
+  done?: string;
   /** 这条在库里的消息序号（连续几条助手消息合成一条时取第一条），搜索结果据此定位 */
   seq?: number;
   text: string;
@@ -62,12 +82,15 @@ type Live = {
   autoAllowed: Set<string>;
 };
 
-export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron' };
+/** hidden：群聊成员背后的对话，不起标题、不单独复盘（群聊话题统一复盘） */
+export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron'; hidden?: boolean };
 
 export type RuntimeDeps = {
   gateway: ModelGateway; store: Store; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals; memory: MemoryService;
   /** 多个 Agent：没给就只有 Kaze */
   agents?: Agents;
+  /** 群聊：成员背后的对话要知道群里有谁、有什么规矩 */
+  groups?: Groups;
   skills?: Skills; mcp?: McpManager; schedules?: Scheduler; changes?: Changes;
   /** Kaze 自己的数据目录：Kaze 看电脑上的文件时不能碰（里面有对话库和加密的密钥） */
   dataDir?: string;
@@ -154,7 +177,8 @@ export class Runtime {
       onWrite: () => this.deps.notes.reindexNow(),
       memory,
       agentId: agentInfo?.id,
-      searchChats: (q, n) => this.store.searchMessages(q, n, sessionId),
+      // 只翻这个 Agent 自己的对话和它所在的群；群聊成员不用再搜自己正在聊的这个话题
+      searchChats: (q, n) => this.store.searchMessages(q, n, session?.parentId ?? sessionId, this.searchOwners(agentInfo?.id)),
       skills: this.deps.skills,
       schedules: this.deps.schedules,
       unattended: () => live.unattended,
@@ -183,6 +207,7 @@ export class Runtime {
               : { root: session.workspace, name: session.workspace, shell: '', missing: true }
             : undefined,
           computer: !session?.workspace && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
+          group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo) ?? undefined : undefined,
         }, this.snapshot(sessionId, day, memory)),
         tools,
         model: this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null),
@@ -221,6 +246,31 @@ export class Runtime {
     // 没连笔记文件夹：没有记忆，但别的 Agent 也要用自己的人格
     else if (memory.agent !== 'Kaze' && memory.persona) snap = { persona: memory.persona.replace(/^#\s.*\n+/, '').trim(), memory: '' };
     return snap;
+  }
+
+  /** 群聊成员背后的对话：系统提示词里的「群聊」一节 */
+  private groupPrompt(topicId: string, me: AgentInfo | undefined): string | null {
+    const topic = this.store.getSession(topicId);
+    const group = topic && this.deps.groups?.get(topic.agentId);
+    if (!group || !me || !this.deps.agents) return null;
+    const members = group.members.flatMap((id) => {
+      const a = this.deps.agents!.get(id);
+      if (!a) return [];
+      let intro = '';
+      try {
+        intro = introOf(this.memoryOf(a).read('persona'));
+      } catch {
+        // 读不到人格就不带介绍
+      }
+      return [{ id: a.id, name: a.name, role: a.role, intro }];
+    });
+    return groupSection({ group, me, members, noticePath: this.deps.notes.vault ? noticePath(group.folder) : null });
+  }
+
+  /** Agent 翻以前的对话时能翻哪些：它自己的，和它所在的群 */
+  private searchOwners(agentId: string | undefined): string[] | undefined {
+    if (!agentId || !this.deps.agents) return undefined;
+    return [agentId, ...(this.deps.groups?.of(agentId).map((g) => g.id) ?? [])];
   }
 
   private agentOf(id: string | null | undefined): AgentInfo | undefined {
@@ -283,8 +333,8 @@ export class Runtime {
       live.dbSeq += fresh.length;
     }
     emit({ type: 'done' });
-    if (opts.unattended) return;
-    if (firstTurn) void this.autoTitle(sessionId, splitRefs(text).text || text);
+    if (opts.unattended || opts.hidden) return;
+    if (firstTurn) void this.title(sessionId, splitRefs(text).text || text);
     this.deps.onTurnEnd?.(sessionId);
   }
 
@@ -401,7 +451,10 @@ export class Runtime {
   }
 
   approvalMode(sessionId: string): ApprovalMode {
-    return (this.store.getSession(sessionId)?.approval ?? this.deps.config.get().approval) as ApprovalMode;
+    const s = this.store.getSession(sessionId);
+    // 群聊成员背后的对话：跟着群聊话题的审批方式
+    if (s?.parentId) return this.approvalMode(s.parentId);
+    return (s?.approval ?? this.deps.config.get().approval) as ApprovalMode;
   }
 
   /** 换了工作文件夹相关的设置，空闲的 Agent 重建 */
@@ -433,7 +486,7 @@ export class Runtime {
   }
 
   /** 用小模型给新对话起标题，失败就保留默认标题。 */
-  private async autoTitle(sessionId: string, firstText: string) {
+  async title(sessionId: string, firstText: string, fallback = '新对话') {
     try {
       const model = this.gateway.resolve('kaze-small');
       const res = await this.gateway.models.completeSimple(
@@ -447,7 +500,7 @@ export class Runtime {
       this.gateway.record(res, 'title', 'kaze-small', sessionId);
       const title = res.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('').trim().slice(0, 24);
       // 用户在这期间自己改了名字就不覆盖
-      if (title && this.store.getSession(sessionId)?.title === '新对话') this.store.renameSession(sessionId, title);
+      if (title && this.store.getSession(sessionId)?.title === fallback) this.store.renameSession(sessionId, title);
     } catch {
       // 起标题失败不影响对话
     }
