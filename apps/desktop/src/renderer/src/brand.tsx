@@ -1,15 +1,19 @@
+import { useId } from 'react';
+
 // Kaze 的头像：暖色圆里几道风痕（風）。纯 SVG，跟着主题变色。
+// 渐变各用各的 id：设置页的主题小样里同时有好几个，颜色要取各自所在主题的
 export function KazeMark({ size = 28, className = '' }: { size?: number; className?: string }) {
+  const id = `kz-bg${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
   return (
     <svg className={`kaze-mark ${className}`} width={size} height={size} viewBox="0 0 64 64" aria-hidden>
       <defs>
-        <linearGradient id="kz-bg" x1="0" y1="0" x2="1" y2="1">
+        <linearGradient id={id} x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stopColor="var(--mark-a)" />
           <stop offset="1" stopColor="var(--mark-b)" />
         </linearGradient>
       </defs>
-      <circle cx="32" cy="32" r="31" fill="url(#kz-bg)" />
-      <g fill="none" stroke="#fffaf2" strokeLinecap="round" strokeWidth="3.6">
+      <circle cx="32" cy="32" r="31" fill={`url(#${id})`} />
+      <g fill="none" style={{ stroke: 'var(--on-accent)' }} strokeLinecap="round" strokeWidth="3.6">
         <path d="M13 24h22a7 7 0 1 0-7-7" />
         <path d="M11 33h34a8 8 0 1 1-8 8" opacity=".92" />
         <path d="M17 42h11" opacity=".7" />

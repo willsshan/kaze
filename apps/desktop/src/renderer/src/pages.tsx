@@ -3,6 +3,7 @@ import { api, formatCost, formatTokens, resetConnection, type BalanceRow, type C
 import { ProviderSetup } from './providers.tsx';
 import { APPROVAL } from './workspace.tsx';
 import { AboutUpdate } from './update.tsx';
+import { Appearance } from './theme.tsx';
 
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
 
@@ -66,6 +67,9 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
       <div className="drag page-drag" />
       <h1>设置</h1>
       {msg && <p className="muted">{msg}</p>}
+
+      <h2>外观</h2>
+      <Appearance />
 
       <h2>笔记文件夹</h2>
       <p className="muted small">Kaze 记住的事都写成普通的 Markdown 文件放在这里。Kaze 只在里面的 Kaze/ 目录自由写入，改你自己的笔记前会先问你。</p>

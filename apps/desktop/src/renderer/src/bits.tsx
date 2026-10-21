@@ -87,6 +87,26 @@ export function withRefs(text: string, refs: string[]): string {
   return `${text}${text ? '\n\n' : ''}引用的文件：\n${refs.map((p) => `- ${p}`).join('\n')}`;
 }
 
+/** 输入框里没发出去的草稿：每个对话一份，切到别的对话、别的页面或关掉 Kaze 再回来都还在 */
+export type Draft = { text: string; refs: string[] };
+const draftKey = (sessionId: string) => `kaze.draft.${sessionId}`;
+
+export function loadDraft(sessionId: string): Draft {
+  try {
+    const d = JSON.parse(localStorage.getItem(draftKey(sessionId)) ?? 'null') as Partial<Draft> | null;
+    return { text: typeof d?.text === 'string' ? d.text : '', refs: Array.isArray(d?.refs) ? d.refs.filter((p) => typeof p === 'string') : [] };
+  } catch {
+    return { text: '', refs: [] };
+  }
+}
+
+export function saveDraft(sessionId: string, d: Draft): void {
+  try {
+    if (d.text.trim() || d.refs.length) localStorage.setItem(draftKey(sessionId), JSON.stringify(d));
+    else localStorage.removeItem(draftKey(sessionId));
+  } catch { /* 记不住也没关系 */ }
+}
+
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
 /** 引用的文件：显示文件名，鼠标停上去看完整路径；给了 onRemove 就能删掉 */

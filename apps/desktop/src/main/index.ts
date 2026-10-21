@@ -39,6 +39,29 @@ let connection: Promise<Connection> | null = null;
 let quitting = false;
 let updater: Updater | null = null;
 
+// ---------- 外观：主题和深浅色 ----------
+
+/** 主题的底色和文字色（和 styles.css 一致），窗口刚打开还没画页面时、Windows 标题栏按钮都用它 */
+const THEMES = {
+  paper: { light: ['#f7f2ea', '#3a3530'], dark: ['#1f1c19', '#ebe3d7'] },
+  celadon: { light: ['#eef2ee', '#2c3833'], dark: ['#161c1a', '#e0e8e3'] },
+  indigo: { light: ['#eff1f6', '#282d3c'], dark: ['#15182a', '#e1e4f0'] },
+  ink: { light: ['#f4f4f2', '#242424'], dark: ['#141414', '#e8e8e5'] },
+} as const;
+type Ui = { theme: keyof typeof THEMES; mode: 'system' | 'light' | 'dark' };
+const uiFile = join(kazeDir, 'ui.json');
+function readUi(): Ui {
+  try {
+    const raw = JSON.parse(readFileSync(uiFile, 'utf-8')) as Partial<Ui>;
+    return { theme: raw.theme && raw.theme in THEMES ? raw.theme : 'paper', mode: raw.mode === 'light' || raw.mode === 'dark' ? raw.mode : 'system' };
+  } catch {
+    return { theme: 'paper', mode: 'system' };
+  }
+}
+let ui = readUi();
+nativeTheme.themeSource = ui.mode;
+const themeColors = () => THEMES[ui.theme][nativeTheme.shouldUseDarkColors ? 'dark' : 'light'];
+
 // ---------- API Key ----------
 
 function readSecrets(): Record<string, string> {
@@ -152,7 +175,7 @@ function createWindow(visible = true) {
     // macOS 留出红绿灯；Windows 11 隐藏系统标题栏，右上角用系统自带的最小化/最大化/关闭按钮，颜色跟着主题
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
     ...(isMac ? {} : { titleBarOverlay: overlayColors() }),
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1f1c19' : '#f7f2ea',
+    backgroundColor: themeColors()[0],
     show: false,
     webPreferences: { preload: join(import.meta.dirname, '../preload/index.cjs'), sandbox: true, contextIsolation: true },
   });
@@ -169,8 +192,16 @@ function createWindow(visible = true) {
 
 /** Windows 标题栏按钮的底色，和页面背景一致 */
 function overlayColors() {
-  const dark = nativeTheme.shouldUseDarkColors;
-  return { color: dark ? '#1f1c19' : '#f7f2ea', symbolColor: dark ? '#ebe3d7' : '#3a3530', height: TITLE_BAR_HEIGHT };
+  const [color, symbolColor] = themeColors();
+  return { color, symbolColor, height: TITLE_BAR_HEIGHT };
+}
+/** 换了主题或深浅色：窗口底色、标题栏按钮跟着变，两个窗口的页面都换主题 */
+function applyUi() {
+  if (win && !win.isDestroyed()) {
+    win.setBackgroundColor(themeColors()[0]);
+    if (!isMac) win.setTitleBarOverlay(overlayColors());
+  }
+  for (const w of [win, quick]) if (w && !w.isDestroyed()) w.webContents.send('ui:changed', ui);
 }
 const TITLE_BAR_HEIGHT = 38;
 
@@ -416,6 +447,15 @@ if (!app.requestSingleInstanceLock()) {
     if (typeof on === 'boolean') app.setLoginItemSettings({ openAtLogin: on, ...(args ? { args } : {}) });
     return app.getLoginItemSettings(args ? { args } : undefined).openAtLogin;
   });
+  // 页面一打开就要知道主题（同步取，免得先闪一下默认配色）
+  ipcMain.on('ui:get', (e) => { e.returnValue = isAppUrl(e.senderFrame?.url ?? '') ? ui : null; });
+  handle('ui:set', (_e, patch: Partial<Ui>) => {
+    ui = { theme: patch.theme && patch.theme in THEMES ? patch.theme : ui.theme, mode: patch.mode === 'system' || patch.mode === 'light' || patch.mode === 'dark' ? patch.mode : ui.mode };
+    writeFileSync(uiFile, JSON.stringify(ui, null, 2));
+    nativeTheme.themeSource = ui.mode;
+    applyUi();
+    return ui;
+  });
   handle('app:info', () => ({ platform: process.platform, quickKey, version: app.getVersion() }));
   handle('update:get', () => updater?.get() ?? null);
   handle('update:check', () => updater?.check(true) ?? null);
@@ -460,8 +500,8 @@ if (!app.requestSingleInstanceLock()) {
     // 检查更新：状态变化推给主窗口；装更新时退出 Kaze（自检时不查）
     updater = new Updater(kazeDir, (s) => { if (win && !win.isDestroyed()) win.webContents.send('update:changed', s); }, () => { quitting = true; app.quit(); });
     if (!process.env.KAZE_SMOKE_TEST) updater.start();
-    // 系统切换深浅色时，Windows 标题栏按钮跟着变
-    nativeTheme.on('updated', () => { if (!isMac && win && !win.isDestroyed()) win.setTitleBarOverlay(overlayColors()); });
+    // 系统切换深浅色时，窗口底色和 Windows 标题栏按钮跟着变
+    nativeTheme.on('updated', applyUi);
     app.on('activate', showWindow);
     if (process.env.KAZE_SMOKE_TEST) void smokeTest(process.env.KAZE_SMOKE_TEST);
   });

@@ -13,7 +13,7 @@ import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
-import { CopyButton, RefChips, RenameInput, splitRefs, withRefs } from './bits.tsx';
+import { CopyButton, RefChips, RenameInput, loadDraft, saveDraft, splitRefs, withRefs } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 import { AgentAvatar, AgentDialog, AgentSwitcher, CardExportDialog, CardImportDialog } from './agents.tsx';
 import { GroupAvatar, GroupDialog, GroupSettings, GroupWelcome, RelayCard, mentionHint, nameOf, useMentions, withMentions } from './groups.tsx';
@@ -216,6 +216,7 @@ export function App() {
       alert((e as Error).message);
       return;
     }
+    saveDraft(s.id, { text: '', refs: [] });
     if (current === s.id) setCurrent(null);
     await refreshSessions();
   };
@@ -511,9 +512,11 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
-  const [input, setInput] = useState('');
+  // 草稿：从上次没发出去的接着写（Chat 按对话 key，换对话会重新挂载）
+  const [input, setInput] = useState(() => loadDraft(sessionId).text);
   /** 输入框「+」引用的文件 */
-  const [refs, setRefs] = useState<string[]>([]);
+  const [refs, setRefs] = useState<string[]>(() => loadDraft(sessionId).refs);
+  useEffect(() => saveDraft(sessionId, { text: input, refs }), [sessionId, input, refs]);
   const [editingTitle, setEditingTitle] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

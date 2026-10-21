@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { UpdateState } from '../main/updater.ts';
 
 export type CoreConnection = { port: number; token: string };
+export type Theme = 'paper' | 'celadon' | 'indigo' | 'ink';
+export type Ui = { theme: Theme; mode: 'system' | 'light' | 'dark' };
 
 const api = {
   core: (): Promise<CoreConnection> => ipcRenderer.invoke('core:connection'),
@@ -20,6 +22,16 @@ const api = {
   /** 系统平台（快捷键显示 ⌘ 还是 Ctrl）、实际生效的快速唤起快捷键 */
   platform: process.platform,
   appInfo: (): Promise<{ platform: string; quickKey: string | null; version: string }> => ipcRenderer.invoke('app:info'),
+  /** 外观：主题、深浅色（跟随系统 / 浅色 / 深色）。initial 是页面打开时的设置，改了会推给所有窗口 */
+  ui: {
+    initial: ipcRenderer.sendSync('ui:get') as Ui | null,
+    set: (patch: Partial<Ui>): Promise<Ui> => ipcRenderer.invoke('ui:set', patch),
+    onChange: (cb: (u: Ui) => void) => {
+      const h = (_e: unknown, u: Ui) => cb(u);
+      ipcRenderer.on('ui:changed', h);
+      return () => void ipcRenderer.off('ui:changed', h);
+    },
+  },
   // 检查更新
   update: {
     get: (): Promise<UpdateState | null> => ipcRenderer.invoke('update:get'),
