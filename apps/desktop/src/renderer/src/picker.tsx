@@ -7,13 +7,31 @@ const HINTS: Record<string, string> = {
   'deepseek-v4-pro': '更聪明，适合复杂任务和写作',
   'deepseek-flash': '更快更省，适合日常闲聊和简单问题',
 };
-const LEVELS: { value: Thinking; short: string; label: string; hint: string }[] = [
+// 所有可能的档位；每个模型只显示它真正支持的那几档（来自 Core，按服务商官方的设置），
+// 比如 DeepSeek 官方是 低 / 高 / 最高 三档加上关，没有「中」
+type Level = { value: Thinking; short: string; label: string; hint: string };
+const ALL_LEVELS: Level[] = [
   { value: 'off', short: '关', label: '不思考', hint: '直接回答，最快最省' },
-  { value: 'low', short: '低', label: '思考 · 低', hint: '稍微想一下再答' },
+  { value: 'low', short: '低', label: '思考 · 低', hint: '简单的问题，稍微想一下再答' },
   { value: 'medium', short: '中', label: '思考 · 中', hint: '适合需要推理的问题' },
-  { value: 'high', short: '高', label: '思考 · 高', hint: '最仔细，也最慢、最贵' },
+  { value: 'high', short: '高', label: '思考 · 高', hint: '日常任务，想得比较仔细' },
+  { value: 'max', short: '最高', label: '思考 · 最高', hint: '很难的问题，想得最久，也最慢、最贵' },
 ];
-const LAST = LEVELS.length - 1;
+const ORDER = ALL_LEVELS.map((l) => l.value);
+const levelsOf = (m: ModelInfo | undefined): Level[] => {
+  const ls = ALL_LEVELS.filter((l) => m?.levels?.includes(l.value));
+  return ls.length ? ls : [ALL_LEVELS[0]];
+};
+/** 换模型时，新模型没有现在这一档就换成最接近的（往高找，没有再往低找），和 Core 的做法一致 */
+const clampTo = (levels: Level[], t: Thinking): Thinking =>
+  levels.find((l) => l.value === t)?.value ?? levels.find((l) => ORDER.indexOf(l.value) > ORDER.indexOf(t))?.value ?? levels.at(-1)!.value;
+/** 颜色深浅 0~3：关是 0，开着的几档从 1 排到 3 */
+const toneOf = (levels: Level[], i: number) => {
+  if (levels[i]?.value === 'off') return 0;
+  const on = levels.filter((l) => l.value !== 'off');
+  const j = on.indexOf(levels[i]);
+  return on.length === 1 ? 2 : 1 + Math.round((j / (on.length - 1)) * 2);
+};
 const shortName = (m: ModelInfo | undefined, ref: string) => m?.name.replace(/^DeepSeek\s*/, '') ?? ref.split('/').at(-1) ?? '模型';
 
 export function ModelPicker({ models, model, thinking, disabled, onChange }: {
@@ -25,7 +43,10 @@ export function ModelPicker({ models, model, thinking, disabled, onChange }: {
   const [flash, setFlash] = useState(0); // 每次改动让胶囊扫过一道光
   const ref = useRef<HTMLDivElement>(null);
   const current = models.find((m) => m.ref === model);
-  const level = Math.max(0, LEVELS.findIndex((l) => l.value === thinking));
+  const levels = levelsOf(current);
+  const level = Math.max(0, levels.findIndex((l) => l.value === clampTo(levels, thinking)));
+  const tone = toneOf(levels, level);
+  const canThink = levels.length > 1;
 
   const close = () => {
     setClosing(true);
@@ -51,18 +72,18 @@ export function ModelPicker({ models, model, thinking, disabled, onChange }: {
   };
 
   return (
-    <div className="mp" ref={ref} style={{ '--lv': level } as CSSProperties}>
+    <div className="mp" ref={ref} style={{ '--lv': tone } as CSSProperties}>
       <button
-        className={`mp-pill lv${level} ${open && !closing ? 'open' : ''}`}
+        className={`mp-pill lv${tone} ${open && !closing ? 'open' : ''}`}
         disabled={disabled}
         onClick={() => (open ? close() : setOpen(true))}
         title="选择模型和思考强度"
       >
-        <Bars level={level} />
+        <Bars level={tone} />
         <span className="mp-name">{shortName(current, model)}</span>
-        {level > 0 && <span key={level} className="mp-effort">思考·{LEVELS[level].short}</span>}
+        {tone > 0 && <span key={`effort-${level}`} className="mp-effort">思考·{levels[level].short}</span>}
         <svg className="mp-caret" width="10" height="10" viewBox="0 0 10 10"><path d="M2 6.5 5 3.5 8 6.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
-        {flash > 0 && <span key={flash} className="mp-sweep" />}
+        {flash > 0 && <span key={`sweep-${flash}`} className="mp-sweep" />}
       </button>
 
       {open && (
@@ -75,7 +96,7 @@ export function ModelPicker({ models, model, thinking, disabled, onChange }: {
                 key={m.ref}
                 className={`mp-model ${on ? 'on' : ''}`}
                 disabled={!m.available}
-                onClick={() => change(m.ref, m.reasoning ? thinking : 'off')}
+                onClick={() => change(m.ref, clampTo(levelsOf(m), thinking))}
               >
                 <span className={`mp-icon ${/pro/i.test(m.id) ? 'pro' : 'fast'}`}>
                   {/pro/i.test(m.id) ? (
@@ -101,15 +122,16 @@ export function ModelPicker({ models, model, thinking, disabled, onChange }: {
           <div className="mp-divider" />
           <div className="mp-section mp-row">
             <span>思考强度</span>
-            <span key={level} className={`mp-level lv${level}`}>{LEVELS[level].label}</span>
+            <span key={level} className={`mp-level lv${tone}`}>{levels[level].label}</span>
           </div>
           <EffortSlider
+            levels={levels}
             value={level}
-            disabled={!current?.reasoning}
-            onChange={(i) => change(model, LEVELS[i].value)}
+            disabled={!canThink}
+            onChange={(i) => change(model, levels[i].value)}
           />
-          <div key={`${level}-${!!current?.reasoning}`} className="mp-level-hint">
-            {current?.reasoning ? LEVELS[level].hint : '这个模型不支持思考'}
+          <div key={`${level}-${canThink}`} className="mp-level-hint">
+            {canThink ? levels[level].hint : '这个模型不支持思考'}
           </div>
         </div>
       )}
@@ -128,7 +150,8 @@ function Bars({ level }: { level: number }) {
   );
 }
 
-function EffortSlider({ value, disabled, onChange }: { value: number; disabled: boolean; onChange: (i: number) => void }) {
+function EffortSlider({ levels, value, disabled, onChange }: { levels: Level[]; value: number; disabled: boolean; onChange: (i: number) => void }) {
+  const LAST = Math.max(1, levels.length - 1);
   const track = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<number | null>(null); // 拖动中的位置 0..1
   const [burst, setBurst] = useState(0);
@@ -154,10 +177,10 @@ function EffortSlider({ value, disabled, onChange }: { value: number; disabled: 
       aria-valuemin={0}
       aria-valuemax={LAST}
       aria-valuenow={value}
-      aria-valuetext={LEVELS[value].label}
+      aria-valuetext={levels[value].label}
       aria-disabled={disabled}
       onKeyDown={(e) => {
-        if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); commit(Math.min(LAST, value + 1)); }
+        if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); commit(Math.min(levels.length - 1, value + 1)); }
         if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); commit(Math.max(0, value - 1)); }
       }}
     >
@@ -178,16 +201,16 @@ function EffortSlider({ value, disabled, onChange }: { value: number; disabled: 
         onPointerCancel={() => setDrag(null)}
       >
         <div className="mp-rail" />
-        <div className={`mp-fill lv${near}`} />
-        {LEVELS.map((l, i) => (
+        <div className={`mp-fill lv${toneOf(levels, near)}`} />
+        {levels.map((l, i) => (
           <span key={l.value} className={`mp-stop ${i <= near ? 'on' : ''}`} style={{ left: `${(i / LAST) * 100}%` }} />
         ))}
-        <div className={`mp-thumb lv${near}`}>
+        <div className={`mp-thumb lv${toneOf(levels, near)}`}>
           {burst > 0 && <span key={burst} className="mp-ripple" />}
         </div>
       </div>
       <div className="mp-ticks">
-        {LEVELS.map((l, i) => (
+        {levels.map((l, i) => (
           <button key={l.value} tabIndex={-1} disabled={disabled} className={i === near ? 'on' : ''} style={{ left: `${(i / LAST) * 100}%` }} onClick={() => commit(i)}>
             {l.short}
           </button>

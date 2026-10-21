@@ -29,9 +29,11 @@ export type SessionDetail = Session & { model: string; thinking: Thinking; appro
 export type Group = GroupInfo & { topics: number; noticePath: string | null };
 export type { GroupMode };
 export type GroupTemplate = { key: string; name: string; intro: string; goal: string; roles: { key: string; name: string; role: string; avatar: string; color: string; intro: string }[] };
-export type Thinking = 'off' | 'low' | 'medium' | 'high';
+export type Thinking = 'off' | 'low' | 'medium' | 'high' | 'max';
 export type ModelInfo = {
-  ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; contextWindow: number; available: boolean;
+  ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean;
+  /** 这个模型真正支持的思考强度，按服务商官方的档位（DeepSeek：关 / 低 / 高 / 最高） */
+  levels: Thinking[]; contextWindow: number; available: boolean;
   cost: { input: number; output: number; cacheRead: number };
 };
 /** 名单里的一个 Agent：带上它有几个对话、几个定时任务 */

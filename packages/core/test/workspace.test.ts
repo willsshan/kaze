@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -339,6 +340,37 @@ describe('执行命令', () => {
     const s = await runCommand({ command: slow, cwd: root, timeoutMs: 20_000, signal: ctrl.signal });
     expect(s.status).toBe('stopped');
     expect(Date.now() - t0).toBeLessThan(15_000);
+  }, 30_000);
+
+  // 开发服务器、数据库这类程序常自己另开会话脱离出去：只杀进程组杀不到，还占着输出管道让命令永远「没结束」
+  it.skipIf(WIN)('停止时连脱离出去的后台程序一起结束，不会卡住', async () => {
+    const root = tmp();
+    const tag = `kz${Date.now()}`;
+    const escaped = `python3 -c "import os,time
+if os.fork()==0:
+    os.setsid(); time.sleep(300) # ${tag}
+else:
+    time.sleep(300)"`;
+    const ctrl = new AbortController();
+    setTimeout(() => ctrl.abort(), 500);
+    const t0 = Date.now();
+    const r = await runCommand({ command: escaped, cwd: root, timeoutMs: 20_000, signal: ctrl.signal });
+    expect(r.status).toBe('stopped');
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    await new Promise((res) => setTimeout(res, 300));
+    expect(execSync('ps -A -o command').toString()).not.toContain(tag);
+  }, 30_000);
+
+  it.skipIf(WIN)('命令结束了但留下后台程序占着输出：不一直等，说明一句', async () => {
+    const root = tmp();
+    const tag = `${Date.now() % 100_000}.123`;
+    const t0 = Date.now();
+    const r = await runCommand({ command: `echo hi; sleep ${tag} &`, cwd: root, timeoutMs: 20_000 });
+    expect(r.status).toBe('done');
+    expect(r.output).toContain('hi');
+    expect(r.output).toContain('后台启动的程序还在运行');
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    execSync(`pkill -f "sleep ${tag}" || true`);
   }, 30_000);
 
   it('命令拿不到 Kaze 的 API Key', () => {

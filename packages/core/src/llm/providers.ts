@@ -6,7 +6,7 @@ import { createProvider, type Model } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
-import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
+import { DEEPSEEK_MODELS } from '@earendil-works/pi-ai/providers/deepseek.models';
 import { googleProvider } from '@earendil-works/pi-ai/providers/google';
 import { moonshotaiCnProvider } from '@earendil-works/pi-ai/providers/moonshotai-cn';
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
@@ -81,6 +81,22 @@ function envKeyAuth(name: string, provider: string) {
       },
     },
   } as never;
+}
+
+/**
+ * DeepSeek 官方的思考强度（api-docs.deepseek.com/guides/thinking_mode）：V4 Pro 和 V4 Flash 都是 low / high / max 三档，
+ * 关掉思考用 thinking: disabled。官方把 medium 当成 high，所以这里不单列「中」。
+ * Pi 自带的目录里 V4 Pro 没有 low，选「低」会被悄悄换成「高」，所以用官方的档位覆盖。
+ */
+export const DEEPSEEK_EFFORT = { minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max' } as const;
+
+function deepseekProvider() {
+  return createProvider({
+    id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com',
+    auth: envKeyAuth('DeepSeek API key', 'deepseek'),
+    models: Object.values(DEEPSEEK_MODELS).map((m) => ({ ...m, thinkingLevelMap: { ...DEEPSEEK_EFFORT } })),
+    api: openAICompletionsApi(),
+  });
 }
 
 const OPENROUTER = OPENROUTER_MODELS as unknown as Record<string, Model<any>>;

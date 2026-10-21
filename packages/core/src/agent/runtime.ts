@@ -80,6 +80,8 @@ type Live = {
   referenced: Set<string>;
   /** 「替我审批」在这个对话里放行过的命令，一模一样的再来就不用再判断 */
   autoAllowed: Set<string>;
+  /** 这一轮的停止信号：还没交给模型（比如正在压缩上下文）时点停止，也要能停下 */
+  turn?: AbortController;
 };
 
 /** hidden：群聊成员背后的对话，不起标题、不单独复盘（群聊话题统一复盘） */
@@ -193,6 +195,7 @@ export class Runtime {
         },
       }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
+    const model = this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null);
     const agent = new Agent({
       initialState: {
         messages: history,
@@ -210,8 +213,8 @@ export class Runtime {
           group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo) ?? undefined : undefined,
         }, this.snapshot(sessionId, day, memory)),
         tools,
-        model: this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null),
-        thinkingLevel: (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel,
+        model,
+        thinkingLevel: this.gateway.clampThinking(model, (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel),
       },
       streamFn: this.gateway.streamFn,
       getApiKey: (provider) => this.gateway.apiKey(provider),
@@ -289,7 +292,11 @@ export class Runtime {
     if (stale && !stale.agent.state.isStreaming && stale.day !== dayKey()) this.live.delete(sessionId);
     const live = this.get(sessionId);
     const { agent } = live;
+    // 刚点了停止马上又发：上一轮还在收尾（结束命令、保存），稍等它停下
+    if (agent.state.isStreaming && live.turn?.signal.aborted) await Promise.race([agent.waitForIdle(), new Promise((r) => setTimeout(r, 5_000))]);
     if (agent.state.isStreaming) throw new Error('上一条消息还在处理中');
+    const turn = new AbortController();
+    live.turn = turn;
     const firstTurn = !agent.state.messages.some((m) => m.role === 'user');
     live.emit = emit;
     live.unattended = !!opts.unattended;
@@ -319,10 +326,13 @@ export class Runtime {
         emit({ type: 'usage', input: m.usage.input, cacheRead: m.usage.cacheRead, output: m.usage.output, costUsd: m.usage.cost.total });
       }
     });
-    await this.maybeCompact(sessionId, live, emit);
+    await this.maybeCompact(sessionId, live, emit, turn.signal);
     try {
-      await agent.prompt(withTime(text));
-      if (agent.state.errorMessage) emit({ type: 'error', message: agent.state.errorMessage });
+      // 压缩上下文时点了停止：这句话不发给模型了
+      if (!turn.signal.aborted) {
+        await agent.prompt(withTime(text));
+        if (agent.state.errorMessage) emit({ type: 'error', message: agent.state.errorMessage });
+      }
     } finally {
       unsubscribe();
       live.emit = () => {};
@@ -333,7 +343,7 @@ export class Runtime {
       live.dbSeq += fresh.length;
     }
     emit({ type: 'done' });
-    if (opts.unattended || opts.hidden) return;
+    if (opts.unattended || opts.hidden || !agent.state.messages.some((m) => m.role === 'user')) return;
     if (firstTurn) void this.title(sessionId, splitRefs(text).text || text);
     this.deps.onTurnEnd?.(sessionId);
   }
@@ -366,7 +376,7 @@ export class Runtime {
    * 上下文太长时先压缩再发新消息。此时 Agent 里的消息都已落库，
    * 新的切点换算成库里的序号：Agent 的第 1 条对应库里的 base（没压缩过是 1）。
    */
-  private async maybeCompact(sessionId: string, live: Live, emit: (e: ChatEvent) => void) {
+  private async maybeCompact(sessionId: string, live: Live, emit: (e: ChatEvent) => void, signal?: AbortSignal) {
     const { agent } = live;
     const msgs = agent.state.messages;
     const window = agent.state.model.contextWindow || 128_000;
@@ -381,7 +391,7 @@ export class Runtime {
       const res = await this.gateway.models.completeSimple(
         model,
         { systemPrompt: SUMMARY_PROMPT, messages: [{ role: 'user', content: renderForSummary(msgs.slice(1, cut)), timestamp: Date.now() }] },
-        { apiKey: this.gateway.apiKey(model.provider) },
+        { apiKey: this.gateway.apiKey(model.provider), signal },
       );
       this.gateway.record(res, 'compact', 'kaze-small', sessionId);
       const summary = res.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('').trim();
@@ -401,8 +411,9 @@ export class Runtime {
    * 换模型或思考强度：存进会话，并作为这个 Agent 以后新对话的默认值；正在用的 Agent 下一轮生效。
    * Kaze 自己的默认就是设置里的默认主模型（快速唤起等也用它）。
    */
-  setModel(sessionId: string, ref: string, thinking: ThinkingLevel) {
+  setModel(sessionId: string, ref: string, level: ThinkingLevel) {
     const model = this.gateway.resolveRef(ref);
+    const thinking = this.gateway.clampThinking(model, level);
     const id = `${model.provider}/${model.id}`;
     this.store.setSessionModel(sessionId, id, thinking);
     const agent = this.agentOf(this.store.getSession(sessionId)?.agentId);
@@ -482,7 +493,9 @@ export class Runtime {
   }
 
   abort(sessionId: string) {
-    this.live.get(sessionId)?.agent.abort();
+    const l = this.live.get(sessionId);
+    l?.turn?.abort();
+    l?.agent.abort();
   }
 
   /** 用小模型给新对话起标题，失败就保留默认标题。 */

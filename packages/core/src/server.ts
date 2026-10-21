@@ -100,7 +100,8 @@ export function createApp(deps: AppDeps) {
       // 群聊话题属于群；普通对话的 Agent 被删了就算 Kaze 的
       agentId: group ? s.agentId : agent.id,
       model: `${model.provider}/${model.id}`,
-      thinking: s.thinking ?? agent.thinking ?? config.get().thinking,
+      // 存的强度这个模型没有时（比如 DeepSeek 没有「中」），显示实际用的那一档
+      thinking: gateway.clampThinking(model, (s.thinking ?? agent.thinking ?? config.get().thinking) as ThinkingLevel),
       approval: runtime.approvalMode(s.id),
       workspaceMissing: !!s.workspace && !(() => { try { return new Workspace(s.workspace!); } catch { return null; } })(),
       usage: store.sessionUsage(s.id),
@@ -161,7 +162,7 @@ export function createApp(deps: AppDeps) {
     runtime.setModel(id, model, thinking);
     return c.json({ ok: true });
   });
-  app.get('/models', (c) => c.json({ models: gateway.listModels(), defaultModel: (() => { const m = gateway.resolve('kaze-main'); return `${m.provider}/${m.id}`; })(), defaultThinking: config.get().thinking }));
+  app.get('/models', (c) => c.json({ models: gateway.listModels(), defaultModel: (() => { const m = gateway.resolve('kaze-main'); return `${m.provider}/${m.id}`; })(), defaultThinking: gateway.clampThinking(gateway.resolve('kaze-main'), config.get().thinking) }));
   app.get('/sessions/:id/messages', (c) => {
     const id = c.req.param('id');
     return c.json(groupChat.groupOf(id) ? groupChat.display(id) : runtime.displayMessages(id));

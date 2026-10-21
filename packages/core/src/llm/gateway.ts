@@ -1,7 +1,7 @@
 // Model Gateway：Kaze 只认 kaze-main / kaze-small 两个逻辑模型名，这里把它们解析成具体模型，
 // 并且是唯一和 Pi 的模型层打交道的地方。以后要换掉 Pi，只改这个文件和 agent/runtime.ts。
-import { createModels, type AssistantMessage, type Model } from '@earendil-works/pi-ai';
-import { apiKeyFor, type ConfigStore, type LogicalModel } from '../config.ts';
+import { clampThinkingLevel, createModels, getSupportedThinkingLevels, type AssistantMessage, type Model } from '@earendil-works/pi-ai';
+import { apiKeyFor, THINKING_LEVELS, type ConfigStore, type LogicalModel, type ThinkingLevel } from '../config.ts';
 import type { Store, UsageRecord } from '../store.ts';
 import { compatProvider, customProvider, PRESETS } from './providers.ts';
 
@@ -45,14 +45,29 @@ export class ModelGateway {
     return this.resolve('kaze-main');
   }
 
+  /** 这个模型真正支持的思考强度（按服务商官方的档位），不支持思考的只有「关」 */
+  thinkingLevels(model: Model<any>): ThinkingLevel[] {
+    const supported = getSupportedThinkingLevels(model) as string[];
+    const levels = THINKING_LEVELS.filter((l) => supported.includes(l));
+    return levels.length ? levels : ['off'];
+  }
+
+  /** 选的强度这个模型没有时，换成它支持的最接近的一档（往高找，没有再往低找），和实际发出去的请求一致 */
+  clampThinking(model: Model<any>, level: ThinkingLevel): ThinkingLevel {
+    const levels = this.thinkingLevels(model);
+    if (levels.includes(level)) return level;
+    const c = clampThinkingLevel(model, level) as ThinkingLevel;
+    return levels.includes(c) ? c : levels.find((l) => THINKING_LEVELS.indexOf(l) > THINKING_LEVELS.indexOf(level)) ?? levels.at(-1)!;
+  }
+
   /** 输入框里可选的模型：每家推荐的几个；没填 Key 的标成不可用 */
   listModels() {
-    const out: { ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; contextWindow: number; cost: Model<any>['cost']; available: boolean }[] = [];
+    const out: { ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; levels: ThinkingLevel[]; contextWindow: number; cost: Model<any>['cost']; available: boolean }[] = [];
     const push = (provider: string, providerName: string, ids: string[]) => {
       const available = !!this.apiKey(provider);
       for (const id of ids) {
         const m = this.models.getModel(provider, id);
-        if (m) out.push({ ref: `${provider}/${m.id}`, provider, providerName, id: m.id, name: m.name, reasoning: !!m.reasoning, contextWindow: m.contextWindow, cost: m.cost, available });
+        if (m) out.push({ ref: `${provider}/${m.id}`, provider, providerName, id: m.id, name: m.name, reasoning: !!m.reasoning, levels: this.thinkingLevels(m), contextWindow: m.contextWindow, cost: m.cost, available });
       }
     };
     for (const p of PRESETS) if (this.apiKey(p.id)) push(p.id, p.name, p.models);

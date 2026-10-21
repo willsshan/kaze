@@ -1,6 +1,6 @@
 // 在工作文件夹里执行命令：macOS 用用户的 shell，Windows 用 PowerShell。
 // 不能交互（没有输入）、有超时、点停止会连子进程一起结束；输出边跑边推给界面，交给模型的部分掐头去尾控制长度。
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { shellPath } from '../shell-env.ts';
 
 const WIN = process.platform === 'win32';
@@ -38,14 +38,40 @@ export function shellFor(command: string): { file: string; args: string[]; name:
   return { file: shell, args: ['-c', command], name: shell.split('/').pop() ?? 'sh' };
 }
 
-function killTree(pid: number) {
+/** 这个进程派生出来的所有后代（按父进程号往下找），包括自己另开了进程组、脱离了 Kaze 的那些 */
+function descendants(pid: number): number[] {
   try {
-    if (WIN) spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    else process.kill(-pid, 'SIGKILL');
+    const children = new Map<number, number[]>();
+    for (const line of execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf-8', timeout: 3_000 }).split('\n')) {
+      const [c, p] = line.trim().split(/\s+/).map(Number);
+      if (c && p) children.set(p, [...(children.get(p) ?? []), c]);
+    }
+    const out: number[] = [];
+    const queue = [pid];
+    while (queue.length) for (const c of children.get(queue.shift()!) ?? []) { out.push(c); queue.push(c); }
+    return out;
   } catch {
-    // 已经退出了
+    return [];
   }
 }
+
+/**
+ * 结束命令和它派生的所有程序。只杀进程组不够：开发服务器、数据库之类常会自己另开会话脱离出去，
+ * 杀不到就会一直跑着，还占着输出管道让命令永远「没结束」。
+ */
+function killTree(pid: number) {
+  if (WIN) {
+    try { spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { /* 已经退出了 */ }
+    return;
+  }
+  const kids = descendants(pid);
+  for (const target of [-pid, pid, ...kids.flatMap((k) => [-k, k])]) {
+    try { process.kill(target, 'SIGKILL'); } catch { /* 已经退出了，或不是进程组 */ }
+  }
+}
+
+/** 命令本身退出、或被停止之后，最多再等这么久输出管道关闭：后台程序占着管道时不能一直等下去 */
+const DRAIN_MS = 1_500;
 
 export function runCommand(opts: {
   command: string; cwd: string; timeoutMs: number; signal?: AbortSignal;
@@ -59,6 +85,7 @@ export function runCommand(opts: {
     let tail = '';
     let dropped = 0;
     const take = (text: string) => {
+      if (closed) return;
       opts.onOutput?.(text);
       if (head.length < HEAD) {
         const room = HEAD - head.length;
@@ -76,23 +103,42 @@ export function runCommand(opts: {
     const decoders = [new TextDecoder('utf-8'), new TextDecoder('utf-8')];
     child.stdout.on('data', (d: Buffer) => take(decoders[0].decode(d, { stream: true })));
     child.stderr.on('data', (d: Buffer) => take(decoders[1].decode(d, { stream: true })));
+    let finished = false;
+    /** 结果交出去之后，后台程序再有输出也不要了 */
+    let closed = false;
+    let drain: NodeJS.Timeout | undefined;
+    // 退出了（或被停止了）但管道迟迟不关：多半是留下的后台程序占着，不再等它
+    const waitDrain = (code: number | null) => {
+      if (!drain) drain = setTimeout(() => finish(code, undefined, true), DRAIN_MS);
+    };
     const stop = (why: 'timeout' | 'stopped') => {
       if (status) return;
       status = why;
       if (child.pid) killTree(child.pid);
+      waitDrain(null);
     };
     const timer = setTimeout(() => stop('timeout'), opts.timeoutMs);
     const onAbort = () => stop('stopped');
     opts.signal?.addEventListener('abort', onAbort, { once: true });
     if (opts.signal?.aborted) onAbort();
-    const finish = (code: number | null, err?: Error) => {
+    function finish(code: number | null, err?: Error, lingering = false) {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
+      clearTimeout(drain);
       opts.signal?.removeEventListener('abort', onAbort);
       if (err) take(`\n${err.message}\n`);
+      if (lingering) {
+        if (status === null) take('\n（命令已经结束，但它在后台启动的程序还在运行，之后的输出不再显示）\n');
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }
+      closed = true;
       const output = dropped ? `${head}\n…（中间省略了 ${dropped} 个字符）…\n${tail}` : head + tail;
       resolve({ exitCode: code, output, status: status ?? (code === 0 ? 'done' : 'failed'), durationMs: Date.now() - started });
-    };
+    }
     child.on('error', (e) => finish(null, e));
+    child.on('exit', (code) => waitDrain(code));
     child.on('close', (code) => finish(code));
   });
 }

@@ -634,7 +634,7 @@ code { font-size: 12px; background: var(--surface); padding: 3px 8px; border-rad
 .mp-thumb.lv2 .mp-ripple { border-color: var(--lv2); }
 .mp-thumb.lv3 .mp-ripple { border-color: var(--lv3); }
 .mp-ticks { position: relative; height: 20px; margin-top: 4px; }
-.mp-ticks button { position: absolute; transform: translateX(-50%); font-size: 11px; color: var(--muted); padding: 2px 6px; border-radius: 4px; transition: color .2s, transform .25s cubic-bezier(.34, 1.56, .64, 1); }
+.mp-ticks button { position: absolute; transform: translateX(-50%); font-size: 11px; white-space: nowrap; color: var(--muted); padding: 2px 6px; border-radius: 4px; transition: color .2s, transform .25s cubic-bezier(.34, 1.56, .64, 1); }
 .mp-ticks button.on { color: var(--text); font-weight: 600; transform: translateX(-50%) scale(1.12); }
 .mp-slider.disabled { opacity: .4; }
 .mp-slider.disabled .mp-track, .mp-slider.disabled .mp-ticks button { cursor: not-allowed; }

@@ -48,4 +48,31 @@ describe('服务商预设', () => {
       process.env = saved;
     }
   });
+
+  it('DeepSeek 的思考强度按官方：关 / 低 / 高 / 最高，选哪档请求里就是哪档', async () => {
+    const { gw } = setup();
+    const pro = gw.models.getModel('deepseek', 'deepseek-v4-pro')!;
+    const flash = gw.models.getModel('deepseek', 'deepseek-flash')!;
+    expect(gw.thinkingLevels(pro)).toEqual(['off', 'low', 'high', 'max']);
+    expect(gw.thinkingLevels(flash)).toEqual(['off', 'low', 'high', 'max']);
+    // 以前存的「中」：官方把 medium 当 high
+    expect(gw.clampThinking(pro, 'medium')).toBe('high');
+    // 拦下请求，只看和思考有关的参数（关 = 不传 reasoning，和 Agent 一样）
+    const realFetch = globalThis.fetch;
+    let body: Record<string, unknown> = {};
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => { body = JSON.parse(init?.body ?? '{}'); throw new Error('stop'); }) as typeof fetch;
+    try {
+      const sent = async (level: string) => {
+        const s = gw.models.streamSimple(pro, { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] }, { apiKey: 'x', reasoning: level === 'off' ? undefined : (level as 'low') });
+        await s.result().catch(() => {});
+        return { thinking: body.thinking, effort: body.reasoning_effort };
+      };
+      expect(await sent('off')).toEqual({ thinking: { type: 'disabled' }, effort: undefined });
+      expect(await sent('low')).toEqual({ thinking: { type: 'enabled' }, effort: 'low' });
+      expect(await sent('high')).toEqual({ thinking: { type: 'enabled' }, effort: 'high' });
+      expect(await sent('max')).toEqual({ thinking: { type: 'enabled' }, effort: 'max' });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
 });
