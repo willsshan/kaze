@@ -1,0 +1,69 @@
+import { useSyncExternalStore } from 'react';
+import type { ApprovalEvent, DisplayMessage } from './api.ts';
+
+export type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean };
+
+/**
+ * 每个对话正在进行的那一轮：消息、是否在回答、出错、等确认的操作、怎么停下。
+ * 放在对话页外面，切到别的对话时这一轮在后台接着跑，切回来接着看；以前对话页一关就把它停掉了。
+ */
+export type LiveState = {
+  turns: Turn[];
+  busy: boolean;
+  error: string | null;
+  approval: ApprovalEvent | null;
+  nextUp: string | null;
+  abort: () => void;
+  /** 正开着这个对话的页面数；没人看、也没在回答时就丢掉，下次打开从后台重新读 */
+  mounted: number;
+};
+
+const EMPTY: LiveState = { turns: [], busy: false, error: null, approval: null, nextUp: null, abort: () => {}, mounted: 0 };
+const states = new Map<string, LiveState>();
+const listeners = new Set<() => void>();
+
+const subscribe = (f: () => void) => {
+  listeners.add(f);
+  return () => listeners.delete(f);
+};
+export const getLive = (id: string): LiveState => states.get(id) ?? EMPTY;
+
+export function updateLive(id: string, patch: Partial<LiveState> | ((s: LiveState) => Partial<LiveState>)) {
+  const s = getLive(id);
+  states.set(id, { ...s, ...(typeof patch === 'function' ? patch(s) : patch) });
+  for (const f of listeners) f();
+}
+
+type SetStateArg<T> = T | ((prev: T) => T);
+const field = <K extends keyof LiveState>(id: string, k: K) => (v: SetStateArg<LiveState[K]>) =>
+  updateLive(id, (s) => ({ [k]: typeof v === 'function' ? (v as (p: LiveState[K]) => LiveState[K])(s[k]) : v }));
+
+/** 和 useState 的 setter 用法一样，只是改的是这个对话的共享状态 */
+export const liveSetters = (id: string) => ({
+  setTurns: field(id, 'turns'),
+  setBusy: field(id, 'busy'),
+  setError: field(id, 'error'),
+  setApproval: field(id, 'approval'),
+  setNextUp: field(id, 'nextUp'),
+});
+
+export const useLive = (id: string) => useSyncExternalStore(subscribe, () => getLive(id));
+
+/** 对话页打开时调用，返回关掉时调用的函数 */
+export function retainLive(id: string): () => void {
+  updateLive(id, (s) => ({ mounted: s.mounted + 1 }));
+  return () => {
+    const s = getLive(id);
+    if (s.mounted <= 1 && !s.busy) states.delete(id);
+    else states.set(id, { ...s, mounted: s.mounted - 1 });
+    for (const f of listeners) f();
+  };
+}
+
+/** 侧边栏用：这个对话是不是在后台回答、是不是在等你确认 */
+export function useLiveStatus(id: string): 'approval' | 'busy' | null {
+  return useSyncExternalStore(subscribe, () => {
+    const s = states.get(id);
+    return s?.approval ? 'approval' : s?.busy ? 'busy' : null;
+  });
+}

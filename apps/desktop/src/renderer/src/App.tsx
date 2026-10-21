@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api, formatCost, formatTokens, setCurrency, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type DisplayMessage, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
@@ -13,10 +13,17 @@ import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
+import { getLive, liveSetters, retainLive, updateLive, useLive, useLiveStatus, type Turn } from './live.ts';
 import { CopyButton, RefChips, RenameInput, loadDraft, saveDraft, splitRefs, withRefs } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 import { AgentAvatar, AgentDialog, AgentSwitcher, CardExportDialog, CardImportDialog } from './agents.tsx';
 import { GroupAvatar, GroupDialog, GroupSettings, GroupWelcome, RelayCard, mentionHint, nameOf, useMentions, withMentions } from './groups.tsx';
+
+/** 侧边栏对话名后面的小点：在后台回答时一闪一闪，等你确认操作时变成强调色 */
+function LiveDot({ id }: { id: string }) {
+  const status = useLiveStatus(id);
+  return status && <span className={`live-dot ${status}`} title={status === 'approval' ? '等你确认一个操作' : '正在回答'} />;
+}
 
 type View = 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings';
 const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', reminders: '提醒', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
@@ -239,6 +246,7 @@ export function App() {
       ) : (
         <button className="session-title" title="双击改名" onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>{s.title}</button>
       )}
+      <LiveDot id={s.id} />
       <button className="session-act" title="改名" aria-label={`给对话「${s.title}」改名`} onClick={() => setRenaming(s.id)}>
         <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M10.5 2.75 13.25 5.5 5.5 13.25H2.75V10.5Z" /></svg>
       </button>
@@ -502,8 +510,6 @@ function Welcome({ onPick, folder, agent }: { onPick?: (text: string) => void; f
   );
 }
 
-type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean };
-
 function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted }: {
   /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字）；group：这是群聊话题 */
   sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
@@ -511,20 +517,19 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
   onGroupChanged?: () => void; onOpenMember?: (id: string) => void; onGroupDeleted?: () => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
-  const [turns, setTurns] = useState<Turn[]>([]);
+  // 消息、是否在回答、出错、待确认的操作放在对话页外面：切走时这一轮在后台接着跑
+  const { turns, busy, error, approval, nextUp } = useLive(sessionId);
+  const { setTurns, setBusy, setError, setApproval, setNextUp } = useMemo(() => liveSetters(sessionId), [sessionId]);
+  useEffect(() => retainLive(sessionId), [sessionId]);
   // 草稿：从上次没发出去的接着写（Chat 按对话 key，换对话会重新挂载）
   const [input, setInput] = useState(() => loadDraft(sessionId).text);
   /** 输入框「+」引用的文件 */
   const [refs, setRefs] = useState<string[]>(() => loadDraft(sessionId).refs);
   useEffect(() => saveDraft(sessionId, { text: input, refs }), [sessionId, input, refs]);
   const [editingTitle, setEditingTitle] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [approval, setApproval] = useState<ApprovalEvent | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const abortRef = useRef<() => void>(() => {});
   const endRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
@@ -540,7 +545,6 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
   // 群聊：成员、正在说话的人后面排着谁、群设置
   const members = group ? group.members.flatMap((id) => agents.find((a) => a.id === id) ?? []) : [];
   const who = (id?: string) => agents.find((a) => a.id === id);
-  const [nextUp, setNextUp] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const mention = useMentions(members, input, setInput, inputRef);
   const speaking = turns.findLast((t) => t.streaming)?.speaker;
@@ -549,10 +553,11 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
   const load = useCallback(async () => {
     const [d, m] = await Promise.all([api.session(sessionId), api.messages(sessionId)]);
     setDetail(d);
-    setTurns(m);
+    // 还在后台回答的话，接着显示正在生成的内容
+    if (!getLive(sessionId).busy) setTurns(m);
     setLoaded(true);
     loadChanges();
-  }, [sessionId, loadChanges]);
+  }, [sessionId, loadChanges, setTurns]);
 
   useEffect(() => {
     void load();
@@ -586,8 +591,6 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
     loadChanges();
   };
 
-  // 换到别的对话时停掉这里还没完成的回复
-  useEffect(() => () => abortRef.current(), []);
   useEffect(() => {
     // 新版 Chromium 的 scrollIntoView 会返回 Promise，不能直接作为副作用的返回值
     void endRef.current?.scrollIntoView({ block: 'end' });
@@ -688,7 +691,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
     setError(null);
     setBusy(true);
     const { done, abort } = start();
-    abortRef.current = abort;
+    updateLive(sessionId, { abort });
     try {
       await done;
     } catch (e) {
@@ -910,7 +913,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
             {detail && <ApprovalPicker mode={detail.approval} onChange={(m) => void changeApproval(m)} />}
             <span className="spacer" />
             {busy ? (
-              <button className="send stop" title="停止" onClick={() => abortRef.current()}><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden><rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" /></svg></button>
+              <button className="send stop" title="停止" onClick={() => void api.stop(sessionId).catch(() => getLive(sessionId).abort())}><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden><rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" /></svg></button>
             ) : (
               <button className="send" title="发送（Enter）" disabled={!input.trim() && !refs.length} onClick={() => void send()}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden><path d="M8 13V3.5M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
             )}

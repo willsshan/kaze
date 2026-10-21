@@ -160,6 +160,8 @@ export const api = {
   chat(id: string, text: string, onEvent: (e: ChatEvent) => void): { done: Promise<void>; abort: () => void } {
     return sse(`/sessions/${id}/chat`, { text }, onEvent);
   },
+  /** 停止这个对话正在回答的一轮 */
+  stop: (id: string) => json<{ ok: boolean }>(`/sessions/${id}/stop`, { method: 'POST' }),
   /** 群聊接力到上限后继续 */
   continueRelay(id: string, seq: number, onEvent: (e: ChatEvent) => void): { done: Promise<void>; abort: () => void } {
     return sse(`/sessions/${id}/relay/${seq}/continue`, {}, onEvent);

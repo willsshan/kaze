@@ -331,7 +331,8 @@ export class Runtime {
       // 压缩上下文时点了停止：这句话不发给模型了
       if (!turn.signal.aborted) {
         await agent.prompt(withTime(text));
-        if (agent.state.errorMessage) emit({ type: 'error', message: agent.state.errorMessage });
+        // 点了停止不算出错
+        if (agent.state.errorMessage && !turn.signal.aborted) emit({ type: 'error', message: agent.state.errorMessage });
       }
     } finally {
       unsubscribe();
@@ -541,7 +542,7 @@ export class Runtime {
           if (thinking) last.thinking = last.thinking ? `${last.thinking}\n\n${thinking}` : thinking;
         } else {
           // 只调用了工具、没有文字的回合也要占位，后面的回答会并进来，用量才不会漏算
-          out.push({ role: 'assistant', seq, text: text || (a.errorMessage ? `（出错了：${a.errorMessage}）` : ''), usage, ...(tools.length ? { tools } : {}), ...(thinking ? { thinking } : {}) });
+          out.push({ role: 'assistant', seq, text: text || (a.errorMessage && a.stopReason !== 'aborted' ? `（出错了：${a.errorMessage}）` : ''), usage, ...(tools.length ? { tools } : {}), ...(thinking ? { thinking } : {}) });
         }
       } else if (m.role === 'toolResult') {
         // 执行过的命令、改过的文件，挂到这一轮的回答上

@@ -192,6 +192,14 @@ export function createApp(deps: AppDeps) {
     });
   });
 
+  // 停止正在回答的这一轮。回答的事件流不断开，停下来的命令、最后的用量照常发回去
+  app.post('/sessions/:id/stop', (c) => {
+    const id = c.req.param('id');
+    if (groupChat.groupOf(id)) groupChat.abort(id);
+    else runtime.abort(id);
+    return c.json({ ok: true });
+  });
+
   // 群聊接力到上限：继续（接着流式返回）或先到这里
   app.post('/sessions/:id/relay/:seq/continue', async (c) => {
     const id = c.req.param('id');

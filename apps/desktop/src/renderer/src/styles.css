@@ -367,6 +367,10 @@ nav { display: flex; flex-direction: column; gap: 1px; }
 .session:hover .session-act, .session-act:focus-visible { display: grid; }
 .session.renaming .session-act { display: none; }
 .session-act:hover { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
+.live-dot { flex-shrink: 0; width: 6px; height: 6px; margin: 0 8px 0 2px; border-radius: 50%; background: var(--muted); animation: live-pulse 1.4s ease-in-out infinite; }
+.live-dot.approval { background: var(--accent); animation: none; box-shadow: 0 0 0 3px var(--accent-soft); }
+.session:hover .live-dot { display: none; }
+@keyframes live-pulse { 50% { opacity: .3; } }
 .rename-input { min-width: 0; font: inherit; color: var(--text); background: var(--card); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); border-radius: 7px; outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent); }
 .session-rename { flex: 1; margin: 2px 4px; padding: 4px 7px; font-size: 13.5px; }
 .chat-title-input { width: min(420px, 50%); padding: 3px 8px; font-family: var(--serif); font-weight: 600; font-size: 16px; }
