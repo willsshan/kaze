@@ -128,3 +128,19 @@ export function RefChips({ refs, onRemove }: { refs: string[]; onRemove?: (path:
     </div>
   );
 }
+
+/** 发过的话（所有对话），输入框里按 ↑ 翻出来用；只留最近 100 条，存在这台电脑上 */
+const SENT_KEY = 'kaze.sent';
+export function loadSent(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(SENT_KEY) ?? '[]') as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+export function rememberSent(text: string): void {
+  try {
+    localStorage.setItem(SENT_KEY, JSON.stringify([text, ...loadSent().filter((t) => t !== text)].slice(0, 100)));
+  } catch { /* 记不住也没关系 */ }
+}

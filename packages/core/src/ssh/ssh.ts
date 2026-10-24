@@ -1,0 +1,307 @@
+// 用电脑自带的 ssh 连服务器：读电脑上的 SSH 配置（~/.ssh/config）列出能连的服务器，
+// 第一次连接先取服务器的身份指纹给用户核对，之后只认核对过的那一个；执行命令、读写文件、停止。
+// 连接时关掉所有转发（钥匙转发、端口转发、X11），也不复用别的连接；Kaze 不读用户的私钥文件，登录交给 ssh 自己。
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { commandEnv, runCommand, type CommandResult } from '../workspace/command.ts';
+import { ServerError, type Servers, type ServerInfo } from './servers.ts';
+
+const WIN = process.platform === 'win32';
+
+/** 怎么连：电脑 SSH 配置里的 Host 名，或者手填的地址 */
+export type SshTarget = { alias: string | null; host: string; user: string; port: number };
+
+/** 单引号括起来给 shell 用 */
+export const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** 服务器上的路径给 shell 用：~/ 开头的要让 shell 展开成主目录 */
+export const rq = (p: string) => (p === '~' ? '"$HOME"' : p.startsWith('~/') ? `"$HOME"/${shq(p.slice(2))}` : shq(p));
+
+/** 测试时用别的 SSH 配置文件；平时就是 ssh 默认读的 ~/.ssh/config */
+const configFile = () => process.env.KAZE_SSH_CONFIG ?? null;
+const configArgs = () => (configFile() ? ['-F', configFile()!] : []);
+
+function run(file: string, args: string[], opts: { timeout?: number; env?: NodeJS.ProcessEnv } = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout: opts.timeout ?? 20_000, env: opts.env ?? commandEnv(), windowsHide: true, maxBuffer: 4_000_000 }, (err, stdout, stderr) => {
+      const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : null) : 0;
+      resolve({ code, stdout: String(stdout), stderr: String(stderr) || (err && code === null ? err.message : '') });
+    });
+  });
+}
+
+/** ssh 自己出错时（不是命令的输出）换成用户看得懂的话；看不出是什么就返回 null */
+export function explainSshError(text: string): string | null {
+  if (/REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|host key for .* has changed|No .* host key is known/i.test(text)) {
+    return '服务器的身份指纹和添加时核对的不一样，Kaze 已经拦下，没有连接。如果你刚重装过服务器，到「服务器」里删掉它重新添加；如果没有，可能有人在冒充这台服务器，先别连。';
+  }
+  if (/Permission denied|Authentication failed|Too many authentication failures/i.test(text)) return '登录被服务器拒绝：用户名、密码或钥匙不对，或者服务器不允许这种登录方式。';
+  if (/Could not resolve hostname|Name or service not known|nodename nor servname/i.test(text)) return '找不到这个服务器地址，检查一下地址有没有写错。';
+  if (/Connection timed out|Operation timed out|No route to host|Network is unreachable|timed out during banner/i.test(text)) return '连不上服务器（超时）：检查网络、服务器是否开着、防火墙有没有放行 SSH 端口。';
+  if (/Connection refused/i.test(text)) return '服务器拒绝连接：SSH 服务可能没开，或者端口不对。';
+  if (/Connection (closed|reset)|kex_exchange_identification|Broken pipe/i.test(text)) return '连接被服务器断开了，稍后再试。';
+  if (/is not recognized|command not found|ENOENT/i.test(text)) return '这台电脑上没有找到 ssh 程序。Windows 在「设置 → 系统 → 可选功能」里添加「OpenSSH 客户端」。';
+  return null;
+}
+
+// ---------- 电脑上的 SSH 配置 ----------
+
+/** ~/.ssh/config 里写了的服务器（Host 名里没有通配符的），解析出实际的地址、用户、端口 */
+export async function sshConfigHosts(): Promise<SshTarget[]> {
+  const file = configFile() ?? join(homedir(), '.ssh', 'config');
+  if (!existsSync(file)) return [];
+  const names = new Set<string>();
+  for (const line of readFileSync(file, 'utf-8').split(/\r?\n/)) {
+    const m = /^\s*Host\s+(.+)$/i.exec(line);
+    if (!m) continue;
+    for (const n of m[1].split(/\s+/)) if (n && !/[*?!]/.test(n)) names.add(n);
+  }
+  const out: SshTarget[] = [];
+  for (const alias of [...names].slice(0, 50)) {
+    const r = await resolveAlias(alias);
+    if (r) out.push(r);
+  }
+  return out;
+}
+
+/** 用 ssh -G 算出某个 Host 名最终连到哪里 */
+export async function resolveAlias(alias: string): Promise<SshTarget | null> {
+  if (!/^[\w.@:-]+$/.test(alias) || alias.startsWith('-')) return null;
+  const r = await run('ssh', [...configArgs(), '-G', alias], { timeout: 5_000 });
+  if (r.code !== 0) return null;
+  const get = (k: string) => new RegExp(`^${k} (.+)$`, 'mi').exec(r.stdout)?.[1]?.trim();
+  return { alias, host: get('hostname') ?? alias, user: get('user') ?? '', port: Number(get('port') ?? 22) || 22 };
+}
+
+// ---------- 连接参数 ----------
+
+/** 每次连接都带的安全设置：只认 Kaze 核对过的指纹，关掉一切转发，不复用别的连接 */
+function baseOptions(knownHosts: string, keyAlias: string): string[] {
+  const o = {
+    StrictHostKeyChecking: 'yes', UserKnownHostsFile: knownHosts, GlobalKnownHostsFile: knownHosts, HostKeyAlias: keyAlias, CheckHostIP: 'no', UpdateHostKeys: 'no',
+    ForwardAgent: 'no', ForwardX11: 'no', ClearAllForwardings: 'yes', PermitLocalCommand: 'no', RemoteCommand: 'none', RequestTTY: 'no',
+    ControlMaster: 'no', ControlPath: 'none', ConnectTimeout: '15', ServerAliveInterval: '15', ServerAliveCountMax: '3', LogLevel: 'ERROR',
+    // 不把本地的环境变量（里面有密码）带到服务器上，哪怕用户的 SSH 配置里写了 SendEnv
+    SendEnv: '-*',
+  };
+  return ['-T', ...configArgs(), ...Object.entries(o).flatMap(([k, v]) => ['-o', `${k}=${v}`])];
+}
+
+const destination = (t: SshTarget) => (t.alias ? [t.alias] : ['-p', String(t.port), '-l', t.user, t.host]);
+
+/** 输密码用的小脚本：ssh 问密码时运行它，它把环境变量里的密码交给 ssh。密码不落盘 */
+function askpass(dir: string): string {
+  const file = join(dir, WIN ? 'askpass.cmd' : 'askpass.sh');
+  const body = WIN ? '@echo off\r\nsetlocal EnableDelayedExpansion\r\necho(!KAZE_SSH_PASSWORD!\r\n' : '#!/bin/sh\nprintf \'%s\\n\' "$KAZE_SSH_PASSWORD"\n';
+  if (!existsSync(file) || readFileSync(file, 'utf-8') !== body) writeFileSync(file, body, { mode: 0o700 });
+  if (!WIN) chmodSync(file, 0o700);
+  return file;
+}
+
+/** 有密码就用密码（经过 askpass），没有就只用钥匙，绝不弹出输入提示 */
+function authOptions(dir: string, password: string | null): { args: string[]; env: NodeJS.ProcessEnv } {
+  const env = commandEnv();
+  if (!password) return { args: ['-o', 'BatchMode=yes'], env };
+  return {
+    args: ['-o', 'BatchMode=no', '-o', 'NumberOfPasswordPrompts=1', '-o', 'PreferredAuthentications=publickey,keyboard-interactive,password'],
+    env: { ...env, SSH_ASKPASS: askpass(dir), SSH_ASKPASS_REQUIRE: 'force', DISPLAY: env.DISPLAY ?? 'kaze:0', KAZE_SSH_PASSWORD: password },
+  };
+}
+
+// ---------- 第一次连接：取身份指纹 ----------
+
+export type HostKeyScan = {
+  /** 「类型 公钥」，核对通过后存下来 */
+  hostKey: string;
+  keyType: string;
+  fingerprint: string;
+  /** 和这台电脑以前连接时记下的比：一样 / 不一样 / 以前没连过 */
+  known: 'match' | 'mismatch' | 'unknown';
+};
+
+/** 公钥的 SHA256 指纹，和 ssh-keygen -l 显示的一样 */
+export function fingerprintOf(keyBase64: string): string {
+  return `SHA256:${createHash('sha256').update(Buffer.from(keyBase64, 'base64')).digest('base64').replace(/=+$/, '')}`;
+}
+
+/**
+ * 只做到交换身份为止，不登录（不发密码、不用钥匙），所以连到冒充的服务器也不会泄露什么。
+ * 跳板机之类的设置照常生效。
+ */
+export async function scanHostKey(t: SshTarget): Promise<HostKeyScan> {
+  const tmp = mkdtempSync(join(tmpdir(), 'kaze-scan-'));
+  const kh = join(tmp, 'known_hosts');
+  try {
+    const o = {
+      StrictHostKeyChecking: 'accept-new', UserKnownHostsFile: kh, GlobalKnownHostsFile: kh, HostKeyAlias: 'kaze-scan', CheckHostIP: 'no', UpdateHostKeys: 'no',
+      BatchMode: 'yes', PubkeyAuthentication: 'no', PasswordAuthentication: 'no', KbdInteractiveAuthentication: 'no', GSSAPIAuthentication: 'no',
+      HostbasedAuthentication: 'no', ForwardAgent: 'no', ClearAllForwardings: 'yes', RemoteCommand: 'none', RequestTTY: 'no',
+      ControlMaster: 'no', ControlPath: 'none', ConnectTimeout: '15', LogLevel: 'ERROR',
+    };
+    const r = await run('ssh', ['-T', ...configArgs(), ...Object.entries(o).flatMap(([k, v]) => ['-o', `${k}=${v}`]), ...destination(t), 'true'], { timeout: 30_000 });
+    const line = existsSync(kh) ? readFileSync(kh, 'utf-8').split('\n').find((l) => l.startsWith('kaze-scan ')) : undefined;
+    if (!line) throw new ServerError(explainSshError(r.stderr) ?? `连不上服务器：${r.stderr.trim().split('\n').pop() || '没有回应'}`);
+    const [, keyType, key] = line.trim().split(/\s+/);
+    return { hostKey: `${keyType} ${key}`, keyType, fingerprint: fingerprintOf(key), known: await knownLocally(t, keyType, key) };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/** 这台电脑以前（用终端）连过这台服务器的话，对一下指纹 */
+async function knownLocally(t: SshTarget, keyType: string, key: string): Promise<HostKeyScan['known']> {
+  const file = join(homedir(), '.ssh', 'known_hosts');
+  if (!existsSync(file)) return 'unknown';
+  const name = t.port === 22 ? t.host : `[${t.host}]:${t.port}`;
+  const r = await run('ssh-keygen', ['-F', name, '-f', file], { timeout: 5_000 });
+  const keys = r.stdout.split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.trim().split(/\s+/)).filter((p) => p.length >= 3);
+  if (!keys.length) return 'unknown';
+  const same = keys.filter((p) => p[1] === keyType);
+  if (!same.length) return 'unknown';
+  return same.some((p) => p[2] === key) ? 'match' : 'mismatch';
+}
+
+// ---------- 执行命令 ----------
+
+/** 命令开头先报一下自己的进程号（会话号），停止时按它把整组程序一起结束 */
+const PID_MARK = /\x1eKZ:(\d+)\x1e\r?\n?/;
+
+/**
+ * 包一层：用 bash（没有就 sh）执行，开头报进程号。sshd 不分配终端时会给命令开一个新会话，
+ * 所以这个进程号也是整组程序的组号。
+ */
+function wrap(command: string): string {
+  const inner = `printf '\\036KZ:%s\\036\\n' "$$"; export PAGER=cat SYSTEMD_PAGER=cat GIT_PAGER=cat TERM=dumb; ${command}`;
+  return `if command -v bash >/dev/null 2>&1; then exec bash -c ${shq(inner)}; else exec sh -c ${shq(inner)}; fi`;
+}
+
+export type RemoteResult = CommandResult & {
+  /** 没连上服务器（命令没有执行）：原因 */
+  connectError?: string;
+};
+
+export class Ssh {
+  constructor(private readonly servers: Servers) {}
+
+  private connection(s: ServerInfo): { args: string[]; env: NodeJS.ProcessEnv } {
+    const auth = authOptions(this.servers.dir, s.hasPassword ? this.servers.password(s.id) : null);
+    if (s.hasPassword && !auth.args.includes('BatchMode=no')) throw new ServerError('存的密码解不开了（系统钥匙串换过），到「服务器」里重新填一下密码');
+    return { args: [...baseOptions(this.servers.knownHosts, `kaze-${s.id}`), ...auth.args, ...destination(s)], env: auth.env };
+  }
+
+  /** 试连一次：添加服务器时检查能不能登录 */
+  async test(s: ServerInfo): Promise<string | null> {
+    const r = await this.exec(s, 'echo kaze-ok', { timeoutMs: 30_000 });
+    if (r.connectError) return r.connectError;
+    return r.output.includes('kaze-ok') ? null : `连上了，但命令没有正常执行：${r.output.trim().slice(0, 200)}`;
+  }
+
+  /**
+   * 在服务器上执行一条命令。输出边跑边交给 onOutput（去掉了开头的进程号）。
+   * 超时或点停止：结束本地的 ssh，再另外连一次把服务器上那一组程序结束掉。
+   */
+  async exec(s: ServerInfo, command: string, opts: { timeoutMs: number; signal?: AbortSignal; onOutput?: (t: string) => void; input?: string }): Promise<RemoteResult> {
+    const { args, env } = this.connection(s);
+    let pid: number | null = null;
+    let head = '';
+    let seen = false;
+    const r = await runCommand({
+      command, cwd: homedir(), timeoutMs: opts.timeoutMs, signal: opts.signal, input: opts.input,
+      program: { file: 'ssh', args: [...args, wrap(command)], env },
+      onOutput: (t) => {
+        if (seen) { opts.onOutput?.(t); return; }
+        // 进程号那一行可能被拆成几块到达，攒齐了再往外交
+        head += t;
+        const m = PID_MARK.exec(head);
+        if (m) {
+          seen = true;
+          pid = Number(m[1]);
+          const rest = head.slice(0, m.index) + head.slice(m.index + m[0].length);
+          head = '';
+          if (rest) opts.onOutput?.(rest);
+        } else if (head.length > 4_000) {
+          seen = true;
+          opts.onOutput?.(head);
+        }
+      },
+      onStop: () => { if (pid) this.kill(s, pid); },
+    });
+    const output = r.output.replace(PID_MARK, '');
+    // 没看到进程号又是 255：ssh 自己没连上，命令没有执行
+    if (!PID_MARK.test(r.output) && (r.exitCode === 255 || r.exitCode === null) && r.status !== 'stopped' && r.status !== 'timeout') {
+      return { ...r, output, connectError: explainSshError(output) ?? `连不上服务器：${output.trim().split('\n').pop() || '没有回应'}` };
+    }
+    return { ...r, output };
+  }
+
+  /** 结束服务器上那一组程序（命令用 sudo 跑的也试着结束） */
+  private kill(s: ServerInfo, pid: number) {
+    try {
+      const { args, env } = this.connection(s);
+      const script = `for sig in TERM KILL; do kill -$sig -- -${pid} 2>/dev/null; sudo -n kill -$sig -- -${pid} 2>/dev/null; pkill -$sig -s ${pid} 2>/dev/null; sleep 1; done; true`;
+      const child = spawn('ssh', [...args, script], { env, stdio: 'ignore', windowsHide: true });
+      const t = setTimeout(() => child.kill('SIGKILL'), 20_000);
+      child.on('exit', () => clearTimeout(t));
+      child.on('error', () => clearTimeout(t));
+    } catch {
+      // 连不上就算了：本地的 ssh 已经结束，服务器那边命令写输出时也会自己停
+    }
+  }
+
+  // ---------- 文件 ----------
+
+  /** 读服务器上的文本文件。不存在返回 null */
+  async readFile(s: ServerInfo, path: string, sudo: boolean, signal?: AbortSignal): Promise<string | null> {
+    const S = sudo ? 'sudo -n ' : '';
+    const p = rq(path);
+    const script =
+      `if ! ${S}test -e ${p}; then echo __KZ_NOFILE__; exit 0; fi; ` +
+      `if ! ${S}test -f ${p}; then echo __KZ_NOTFILE__; exit 0; fi; ` +
+      `n=$(${S}stat -c %s -- ${p} 2>/dev/null || ${S}wc -c < ${p}); ` +
+      `if [ "\${n:-0}" -gt 1048576 ]; then echo "__KZ_TOOBIG__ $n"; exit 0; fi; ` +
+      `${S}cat -- ${p} > /dev/null || exit 3; echo __KZ_BEGIN__; ${S}cat -- ${p} | base64; echo __KZ_END__`;
+    const r = await this.exec(s, script, { timeoutMs: 60_000, signal });
+    if (r.connectError) throw new ServerError(r.connectError);
+    if (r.status === 'stopped' || r.status === 'timeout') throw new ServerError(r.status === 'stopped' ? '已停止' : '读文件超时了');
+    if (r.output.includes('__KZ_NOFILE__')) return null;
+    if (r.output.includes('__KZ_NOTFILE__')) throw new ServerError(`${path} 不是文件（可能是文件夹），用 ls 看里面有什么`);
+    const big = /__KZ_TOOBIG__ (\d+)/.exec(r.output);
+    if (big) throw new ServerError(`${path} 有 ${(Number(big[1]) / 1024 / 1024).toFixed(1)} MB，太大了。用 tail、grep 之类的命令看需要的部分`);
+    const m = /__KZ_BEGIN__\r?\n([\s\S]*?)__KZ_END__/.exec(r.output);
+    if (!m) throw new ServerError(`读不了 ${path}：${r.output.trim().slice(0, 300) || `退出码 ${r.exitCode}`}${sudo ? '' : '（没有权限的话可以设 sudo: true）'}`);
+    const buf = Buffer.from(m[1].replace(/\s+/g, ''), 'base64');
+    if (buf.includes(0)) throw new ServerError(`${path} 是二进制文件，不能当文字读`);
+    return buf.toString('utf-8');
+  }
+
+  /**
+   * 写服务器上的文件；原来有这个文件就先备份到 ~/.kaze-backup/<时间>/，返回备份的位置。
+   * content 为 null 表示删掉这个文件（撤销「新建」时用）。内容从标准输入传过去，不受命令长度限制。
+   */
+  async writeFile(s: ServerInfo, path: string, content: string | null, sudo: boolean, signal?: AbortSignal): Promise<{ backup: string | null }> {
+    const S = sudo ? 'sudo -n ' : '';
+    const p = rq(path);
+    const dir = rq(path.includes('/') ? path.replace(/\/[^/]*$/, '') || '/' : '.');
+    const name = shq(path.split('/').pop() || 'file');
+    // 同一秒里改两次也不能互相覆盖备份：带上毫秒和一小段随机字符
+    const stamp = `${new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').replace('.', '_').slice(0, 19)}_${Math.random().toString(36).slice(2, 6)}`;
+    const backup =
+      `if ${S}test -e ${p}; then b="$HOME/.kaze-backup/${stamp}"; mkdir -p "$b" 2>/dev/null || ${S}mkdir -p "$b"; ` +
+      `${S}cp -p -- ${p} "$b/"${name} || exit 4; echo "__KZ_BACKUP__ $b/"${name}; fi; `;
+    const write = content === null
+      ? `${S}rm -f -- ${p} || exit 5; echo __KZ_WROTE__`
+      : `${S}mkdir -p -- ${dir} || exit 5; base64 -d | ${S}tee -- ${p} > /dev/null || exit 5; echo __KZ_WROTE__`;
+    const r = await this.exec(s, `set -e; ${backup}${write}`, {
+      timeoutMs: 60_000, signal, input: content === null ? undefined : `${Buffer.from(content, 'utf-8').toString('base64')}\n`,
+    });
+    if (r.connectError) throw new ServerError(r.connectError);
+    if (!r.output.includes('__KZ_WROTE__')) {
+      const why = r.output.replace(/__KZ_BACKUP__.*\n?/g, '').trim().slice(0, 300);
+      throw new ServerError(`没有写成：${why || `退出码 ${r.exitCode}`}${sudo ? '' : '（没有权限的话可以设 sudo: true）'}`);
+    }
+    return { backup: /__KZ_BACKUP__ (.+)/.exec(r.output)?.[1]?.trim() ?? null };
+  }
+}

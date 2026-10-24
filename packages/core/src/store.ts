@@ -8,6 +8,8 @@ import { stripTaskPrefix, stripTime } from './agent/prompt.ts';
 import { SCHEDULE_MIGRATION } from './schedule/schedule.ts';
 import { AGENTS_MIGRATION } from './agent/agents.ts';
 import { GROUPS_MIGRATION } from './group/groups.ts';
+import { SERVERS_MIGRATION } from './ssh/servers.ts';
+import { VISION_MIGRATION } from './vision/vision.ts';
 
 export type Session = {
   id: string; agentId: string; title: string; createdAt: number; updatedAt: number;
@@ -20,6 +22,10 @@ export type Session = {
   approval: string | null;
   /** 群聊里某个成员背后的对话：属于哪个群聊话题（界面上不单独显示）；普通对话和群聊话题是 null */
   parentId: string | null;
+  /** 连着哪台服务器（服务器 id），null 是普通对话 */
+  server: string | null;
+  /** 这个对话单独改过的服务器权限（read / ask / auto），null 跟着服务器的设置 */
+  serverPerm: string | null;
 };
 
 /** 群聊话题里的一条：用户的话、成员的发言，以及「由谁回答」「没有补充」「接力到上限」这类提示 */
@@ -28,7 +34,7 @@ export type GroupMessage = { seq: number; speaker: string; kind: GroupMessageKin
 
 export type UsageRecord = {
   sessionId: string | null;
-  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route';
+  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route' | 'vision';
   logicalModel: string;
   provider: string;
   model: string;
@@ -90,6 +96,10 @@ const MIGRATIONS = [
   AGENTS_MIGRATION,
   // 群聊：群、话题里的发言、每个成员背后的对话；Agent 的职位
   GROUPS_MIGRATION,
+  // 连服务器：服务器名单、操作记录；对话连着哪台服务器、这个对话单独设的权限
+  SERVERS_MIGRATION,
+  // 看图：替看不了图的模型看过的图片，按内容记下转述
+  VISION_MIGRATION,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
@@ -194,12 +204,12 @@ export class Store {
     this.db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
   }
 
-  createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null, parentId: string | null = null): Session {
+  createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null, parentId: string | null = null, server: string | null = null): Session {
     const now = Date.now();
-    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId };
+    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId, server, serverPerm: null };
     this.db
-      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId);
+      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id, server) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId, server);
     return s;
   }
 
@@ -216,6 +226,10 @@ export class Store {
 
   setSessionModel(id: string, model: string | null, thinking: string | null) {
     this.db.prepare('UPDATE sessions SET model = ?, thinking = ? WHERE id = ?').run(model, thinking, id);
+  }
+
+  setSessionServerPerm(id: string, perm: string | null) {
+    this.db.prepare('UPDATE sessions SET server_perm = ? WHERE id = ?').run(perm, id);
   }
 
   setSessionApproval(id: string, approval: string | null) {
@@ -244,6 +258,8 @@ export class Store {
         'UPDATE schedules SET session_id = NULL WHERE session_id = ?',
         'UPDATE schedules SET created_in = NULL WHERE created_in = ?',
         'UPDATE usage SET session_id = NULL WHERE session_id = ?',
+        // 服务器的操作记录留着（是服务器的记录），只是不再指向这个对话
+        'UPDATE server_log SET session_id = NULL WHERE session_id = ?',
         'DELETE FROM sessions WHERE id = ?',
       ]) this.db.prepare(sql).run(id);
     });
@@ -360,7 +376,7 @@ export class Store {
 }
 
 function toSession(r: Record<string, never>): Session {
-  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null, parentId: r.parent_id ?? null };
+  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null, parentId: r.parent_id ?? null, server: r.server ?? null, serverPerm: r.server_perm ?? null };
 }
 
 /** 消息里给人看的文字：用户消息去掉时间标记，助手消息只取文字部分 */

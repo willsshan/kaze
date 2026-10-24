@@ -123,15 +123,15 @@ describe('工作文件夹：读写和撤销', () => {
     const created = await run('write_file', { path: 'docs/notes.md', content: '# 笔记\n' });
     const newId = (created.details!.activity as { changeId: number }).changeId;
     expect(existsSync(join(root, 'docs', 'notes.md'))).toBe(true);
-    changes.revert(newId);
+    await changes.revert(newId);
     expect(existsSync(join(root, 'docs', 'notes.md'))).toBe(false);
-    expect(() => changes.revert(newId)).toThrow('已经撤销');
+    await expect(changes.revert(newId)).rejects.toThrow('已经撤销');
 
     // 之后又被改过的，不能直接撤销
     const firstId = (r.details!.activity as { changeId: number }).changeId;
     writeFileSync(join(root, 'src', 'app.ts'), 'changed by user\n');
     expect(changes.list('s1').find((c) => c.id === firstId)?.canRevert).toBe(false);
-    expect(() => changes.revert(firstId)).toThrow('又被改过');
+    await expect(changes.revert(firstId)).rejects.toThrow('又被改过');
   });
 
   it('多处相同要么带上下文，要么 replace_all', async () => {
@@ -214,7 +214,7 @@ describe('整台电脑模式（没有绑定文件夹的对话）', () => {
     expect(needsApproval('full', req)).toBe(false);
     const [c] = changes.list('s1');
     expect(c.canRevert).toBe(true);
-    changes.revert(c.id);
+    await changes.revert(c.id);
     expect(readFileSync(join(home, 'Downloads', 'notes.md'), 'utf-8')).toContain('发票在文稿里');
   });
 

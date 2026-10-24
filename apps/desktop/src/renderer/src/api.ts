@@ -1,7 +1,17 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
+import type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
+export type { ServerEnv, ServerPerm, SshTarget };
+/** 服务器：busy 表示有对话正在改它 */
+export type Server = ServerInfo & { busy: boolean };
+export type ServerLog = ServerLogEntry & { sessionTitle: string | null };
+/** 第一次连接取回的身份指纹；known：和这台电脑以前连接时记下的比 */
+export type ServerScan = { scanId: string; target: SshTarget; keyType: string; fingerprint: string; known: 'match' | 'mismatch' | 'unknown' };
+/** 对话连着的服务器；perm 是这个对话现在的权限，serverPerm 是服务器本身的设置 */
+export type SessionServer =
+  | { id: string; missing: true }
+  | { id: string; missing?: undefined; name: string; env: ServerEnv; host: string; user: string; port: number; alias: string | null; perm: ServerPerm; serverPerm: ServerPerm };
 export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill };
 export type NoteInfo = { vault: boolean; existing: string | null; folder: string; folders: string[]; kinds: Record<NoteKind, string> };
 export type NoteEvent = { type: 'delta'; text: string } | { type: 'draft'; draft: NoteDraft } | { type: 'error'; message: string } | { type: 'done' };
@@ -24,7 +34,7 @@ export type MemoryOverview =
       resident: { persona: number; about: number; memory: number; recent: number; budget: number };
       recentChanges: JournalEntry[];
     };
-export type SessionDetail = Session & { model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null }; group?: Group };
+export type SessionDetail = Omit<Session, 'server'> & { server: SessionServer | null; model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null }; group?: Group };
 /** 群：带上有几个话题、群公告的位置 */
 export type Group = GroupInfo & { topics: number; noticePath: string | null };
 export type { GroupMode };
@@ -80,7 +90,18 @@ const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path
 
 export const api = {
   sessions: (agent: string) => json<Session[]>(`/sessions?agent=${encodeURIComponent(agent)}`),
-  createSession: (agent: string, workspace?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}) }) }),
+  createSession: (agent: string, workspace?: string, server?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}), ...(server ? { server } : {}) }) }),
+  // 服务器
+  servers: () => json<Server[]>('/servers'),
+  sshHosts: () => json<SshTarget[]>('/servers/ssh-hosts'),
+  scanServer: (b: { alias: string } | { host: string; user: string; port: number }) => json<ServerScan>('/servers/scan', { method: 'POST', body: JSON.stringify(b) }),
+  addServer: (b: { scanId: string; name: string; env: ServerEnv; perm: ServerPerm; password?: string }) => json<ServerInfo>('/servers', { method: 'POST', body: JSON.stringify(b) }),
+  updateServer: (id: string, b: { name?: string; env?: ServerEnv; perm?: ServerPerm; password?: string | null }) => json<ServerInfo>(`/servers/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  deleteServer: (id: string) => json<{ ok: boolean }>(`/servers/${id}`, { method: 'DELETE' }),
+  testServer: (id: string) => json<{ ok: boolean; error?: string }>(`/servers/${id}/test`, { method: 'POST' }),
+  serverLog: (id: string, before?: number) => json<ServerLog[]>(`/servers/${id}/log${before ? `?before=${before}` : ''}`),
+  serverLogOutput: (logId: number) => json<{ output: string }>(`/server-log/${logId}`),
+  setServerPerm: (sessionId: string, perm: ServerPerm) => json<{ perm: ServerPerm }>(`/sessions/${sessionId}/server-perm`, { method: 'PUT', body: JSON.stringify({ perm }) }),
   agents: () => json<{ agents: Agent[]; templates: AgentTemplate[] }>('/agents'),
   createAgent: (b: { name: string; role?: string; avatar: string; color: string; template?: string }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),
   updateAgent: (id: string, b: { name?: string; role?: string; avatar?: string; color?: string }) => json<Agent>(`/agents/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
@@ -153,12 +174,13 @@ export const api = {
   updateMcp: (id: string, patch: Partial<McpServerConfig>) => json<{ ok: boolean }>(`/mcp/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
   restartMcp: (id: string) => json<{ ok: boolean }>(`/mcp/${id}/restart`, { method: 'POST' }),
   deleteMcp: (id: string) => json<{ ok: boolean }>(`/mcp/${id}`, { method: 'DELETE' }),
-  answerApproval: (id: string, approve: boolean, remember: boolean) =>
-    json<{ ok: boolean }>(`/approvals/${id}`, { method: 'POST', body: JSON.stringify({ approve, remember }) }),
+  /** confirm：红线操作时用户输入的服务器名 */
+  answerApproval: (id: string, approve: boolean, remember: boolean, confirm?: string) =>
+    json<{ ok: boolean }>(`/approvals/${id}`, { method: 'POST', body: JSON.stringify({ approve, remember, ...(confirm !== undefined ? { confirm } : {}) }) }),
 
   /** 流式对话：逐条回调事件，直到 done。返回的 abort 用来中途停止。 */
-  chat(id: string, text: string, onEvent: (e: ChatEvent) => void): { done: Promise<void>; abort: () => void } {
-    return sse(`/sessions/${id}/chat`, { text }, onEvent);
+  chat(id: string, text: string, onEvent: (e: ChatEvent) => void, images: { data: string; mimeType: string }[] = []): { done: Promise<void>; abort: () => void } {
+    return sse(`/sessions/${id}/chat`, { text, ...(images.length ? { images } : {}) }, onEvent);
   },
   /** 停止这个对话正在回答的一轮 */
   stop: (id: string) => json<{ ok: boolean }>(`/sessions/${id}/stop`, { method: 'POST' }),

@@ -34,15 +34,20 @@ import type { GroupChat } from './group/chat.ts';
 import { BALANCE_SOURCES, fetchBalance } from './llm/balance.ts';
 import { buildCard, cardFileName, importCard, parseCard, previewCard } from './agent/card.ts';
 import { KAZE_AREA } from './vault/vault.ts';
+import type { Servers, ServerPerm } from './ssh/servers.ts';
+import { SERVER_PERMS } from './ssh/servers.ts';
+import type { Ssh } from './ssh/ssh.ts';
+import { serverRoutes } from './ssh/routes.ts';
 
 export type AppDeps = {
   token: string; store: Store; runtime: Runtime; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals;
   memory: MemoryService; background: Background; gateway: ModelGateway; skills: Skills; mcp: McpManager; scheduler: Scheduler;
   changes: Changes; agents: Agents; groups: Groups; groupChat: GroupChat;
+  servers: Servers; ssh: Ssh;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents, groups, groupChat } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents, groups, groupChat, servers, ssh } = deps;
   /** 请求里带的 agent（查询参数或请求体）对应的记忆；没带或找不到就是 Kaze */
   const memoryFor = (id: string | null | undefined) => runtime.memoryOf(agents.resolve(id));
   const app = new Hono();
@@ -67,9 +72,9 @@ export function createApp(deps: AppDeps) {
       since: days > 0 ? Date.now() - days * 86_400_000 : undefined,
     }));
   });
-  // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活）
+  // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活），带 server 就连着这台服务器
   app.post('/sessions', async (c) => {
-    const body = await c.req.json<{ workspace?: string; agent?: string }>().catch(() => ({}) as { workspace?: string; agent?: string });
+    const body = await c.req.json<{ workspace?: string; agent?: string; server?: string }>().catch(() => ({}) as { workspace?: string; agent?: string; server?: string });
     // 群聊的新话题：默认绑定群的工作文件夹（文件夹不在了就不绑）
     const group = isGroupId(body.agent) ? groups.get(body.agent) : undefined;
     if (group) {
@@ -82,6 +87,10 @@ export function createApp(deps: AppDeps) {
       return c.json(store.createSession(group.id, '新话题', ws));
     }
     const agent = agents.resolve(body.agent).id;
+    if (body.server) {
+      if (!servers.get(body.server)) return c.json({ error: '没有这台服务器' }, 400);
+      return c.json(store.createSession(agent, '新对话', null, null, body.server));
+    }
     if (!body.workspace) return c.json(store.createSession(agent));
     try {
       return c.json(store.createSession(agent, '新对话', new Workspace(body.workspace).root));
@@ -104,6 +113,7 @@ export function createApp(deps: AppDeps) {
       thinking: gateway.clampThinking(model, (s.thinking ?? agent.thinking ?? config.get().thinking) as ThinkingLevel),
       approval: runtime.approvalMode(s.id),
       workspaceMissing: !!s.workspace && !(() => { try { return new Workspace(s.workspace!); } catch { return null; } })(),
+      server: s.server ? serverView(s.id, s.server) : null,
       usage: store.sessionUsage(s.id),
       ...(group ? { group: groupView(group) } : {}),
     });
@@ -123,6 +133,27 @@ export function createApp(deps: AppDeps) {
     const err = groupChat.groupOf(id) ? groupChat.deleteTopic(id) : runtime.deleteSession(id);
     return err ? c.json({ error: err }, 409) : c.json({ ok: true });
   });
+  /** 对话连着的服务器：名字、用途、这个对话现在的权限；服务器被删了就是 missing */
+  const serverView = (sessionId: string, serverId: string) => {
+    const srv = servers.get(serverId);
+    if (!srv) return { id: serverId, missing: true };
+    const { id, name, env, host, user, port, alias } = srv;
+    return { id, name, env, host, user, port, alias, perm: runtime.serverPerm(sessionId), serverPerm: srv.perm };
+  };
+  // 这个对话对服务器的权限（只看 / 每步问我 / 替我审批），立刻生效
+  app.put('/sessions/:id/server-perm', async (c) => {
+    const id = c.req.param('id');
+    const s = store.getSession(id);
+    const srv = s?.server ? servers.get(s.server) : undefined;
+    if (!s || !srv) return c.json({ error: 'not found' }, 404);
+    const { perm } = await c.req.json<{ perm: ServerPerm }>();
+    if (!SERVER_PERMS.includes(perm)) return c.json({ error: 'bad perm' }, 400);
+    if (perm === 'auto' && srv.env === 'prod') return c.json({ error: '生产服务器不能「替我审批」，最多「每步问我」' }, 400);
+    store.setSessionServerPerm(id, perm);
+    return c.json({ perm: runtime.serverPerm(id) });
+  });
+  serverRoutes(app, { servers, ssh, onChanged: () => runtime.invalidate() });
+
   // 这个对话的审批方式，立刻生效（包括正在等的下一次操作）
   app.put('/sessions/:id/approval', async (c) => {
     const id = c.req.param('id');
@@ -147,9 +178,9 @@ export function createApp(deps: AppDeps) {
       return c.json({ error: (e as Error).message }, 404);
     }
   });
-  app.post('/changes/:id/revert', (c) => {
+  app.post('/changes/:id/revert', async (c) => {
     try {
-      return c.json(changes.revert(Number(c.req.param('id'))));
+      return c.json(await changes.revert(Number(c.req.param('id'))));
     } catch (e) {
       return c.json({ error: e instanceof WorkspaceError ? e.message : `撤销失败：${(e as Error).message}` }, 400);
     }
@@ -170,8 +201,13 @@ export function createApp(deps: AppDeps) {
 
   app.post('/sessions/:id/chat', async (c) => {
     const id = c.req.param('id');
-    const { text } = await c.req.json<{ text: string }>();
-    if (!text?.trim()) return c.json({ error: 'empty' }, 400);
+    const body = await c.req.json<{ text: string; images?: { data: string; mimeType: string }[] }>();
+    const text = body.text ?? '';
+    // 图片：最多 10 张，常见格式，每张不超过 10 MB（界面上已经压缩过，一般几百 KB）
+    const images = (Array.isArray(body.images) ? body.images : []).slice(0, 10)
+      .filter((i) => typeof i?.data === 'string' && /^image\/(jpeg|png|webp|gif)$/.test(i.mimeType) && i.data.length < 14_000_000 && /^[A-Za-z0-9+/=]+$/.test(i.data.slice(0, 200)))
+      .map((i) => ({ type: 'image' as const, data: i.data, mimeType: i.mimeType }));
+    if (!text.trim() && !images.length) return c.json({ error: 'empty' }, 400);
     return streamSSE(c, async (stream) => {
       // 按顺序写出，并在结束前等全部写完，避免最后的 done 丢失
       let queue = Promise.resolve();
@@ -182,8 +218,8 @@ export function createApp(deps: AppDeps) {
       stream.onAbort(() => (group ? groupChat.abort(id) : runtime.abort(id)));
       try {
         if (store.getSession(id)?.parentId) throw new Error('这是群聊成员背后的对话，请在群里说话');
-        if (group) await groupChat.send(id, text, send);
-        else await runtime.chat(id, text, send);
+        if (group) await groupChat.send(id, text, send, images);
+        else await runtime.chat(id, text, send, { images });
       } catch (err) {
         send({ type: 'error', message: err instanceof Error ? err.message : String(err) });
         send({ type: 'done' });
@@ -493,8 +529,10 @@ export function createApp(deps: AppDeps) {
 
   // ---------- 工具审批 ----------
   app.post('/approvals/:id', async (c) => {
-    const { approve, remember } = await c.req.json<{ approve: boolean; remember?: boolean }>();
-    if (!approvals.answer(c.req.param('id'), approve, remember)) return c.json({ error: '这个请求已经失效' }, 404);
+    const { approve, remember, confirm } = await c.req.json<{ approve: boolean; remember?: boolean; confirm?: string }>();
+    const r = approvals.answer(c.req.param('id'), approve, remember, confirm);
+    if (r === 'mismatch') return c.json({ error: '服务器名不对，没有执行。照着提示一字不差地输入' }, 400);
+    if (!r) return c.json({ error: '这个请求已经失效' }, 404);
     return c.json({ ok: true });
   });
 

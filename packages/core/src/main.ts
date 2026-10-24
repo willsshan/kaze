@@ -11,6 +11,10 @@ import { Runtime } from './agent/runtime.ts';
 import { createApp } from './server.ts';
 import { Approvals } from './agent/approvals.ts';
 import { Changes } from './workspace/changes.ts';
+import { Servers } from './ssh/servers.ts';
+import { Ssh } from './ssh/ssh.ts';
+import { remoteFiles } from './ssh/tools.ts';
+import { Vision } from './vision/vision.ts';
 import { Journal } from './vault/journal.ts';
 import { Notes } from './vault/notes.ts';
 import { MemoryService } from './memory/memory.ts';
@@ -70,13 +74,16 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
     }
   });
   const changes = new Changes(store.db);
-  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, agents, groups, skills, mcp, schedules: scheduler, changes, dataDir: dir, onTurnEnd: (id) => background.touch(id) });
+  const servers = new Servers(store.db, join(dir, 'ssh'));
+  const ssh = new Ssh(servers);
+  changes.remote = remoteFiles(servers, ssh);
+  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, agents, groups, skills, mcp, schedules: scheduler, changes, servers, ssh, vision: new Vision(store.db, gateway), dataDir: dir, onTurnEnd: (id) => background.touch(id) });
   mcp.start();
   scheduler.start();
   for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => void mcp.close().finally(() => process.exit(0)));
   const token = process.env.KAZE_CORE_TOKEN ?? randomBytes(24).toString('hex');
   const groupChat = new GroupChat({ store, runtime, groups, agents, gateway, notes, journal, onRoundEnd: (id) => background.touch(id) });
-  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents, groups, groupChat });
+  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents, groups, groupChat, servers, ssh });
   return new Promise((resolve) => {
     serve({ fetch: app.fetch, hostname: '127.0.0.1', port: Number(process.env.KAZE_CORE_PORT ?? 0) }, (addr) => {
       const info = { port: addr.port, token, dataDir: dir, pid: process.pid };

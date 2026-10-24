@@ -11,6 +11,8 @@ const api = {
   setApiKey: (provider: string, key: string): Promise<CoreConnection> => ipcRenderer.invoke('secrets:set', provider, key),
   pickFolder: (title: string): Promise<string | null> => ipcRenderer.invoke('dialog:pickFolder', title),
   pickFiles: (defaultPath?: string): Promise<string[]> => ipcRenderer.invoke('dialog:pickFiles', defaultPath),
+  /** 「+」选的图片文件：读出内容（base64） */
+  readImage: (path: string): Promise<{ data: string; mimeType: string } | null> => ipcRenderer.invoke('file:readImage', path),
   /** 角色卡：保存成文件（返回保存的位置，取消时为 null）、选一个文件读出内容 */
   saveCard: (fileName: string, text: string): Promise<string | null> => ipcRenderer.invoke('card:save', fileName, text),
   openCard: (): Promise<string | null> => ipcRenderer.invoke('card:open'),

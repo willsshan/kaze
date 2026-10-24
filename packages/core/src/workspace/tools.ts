@@ -13,10 +13,22 @@ import { commandPrefix, runCommand, shellFor } from './command.ts';
 
 /** 界面上显示的一步：执行的命令（带输出），或者改过的文件（能查看、撤销） */
 export type Activity =
-  | { kind: 'command'; id: string; command: string; output: string; exitCode: number | null; status: 'running' | 'done' | 'failed' | 'timeout' | 'stopped' | 'denied'; cwd?: string; durationMs?: number;
+  | { kind: 'command'; id: string; command: string; output: string; exitCode: number | null;
+      /** blocked：Kaze 按规则拦下，没有执行（服务器「只看」、碰私钥之类） */
+      status: 'running' | 'done' | 'failed' | 'timeout' | 'stopped' | 'denied' | 'blocked'; cwd?: string; durationMs?: number;
       /** 「替我审批」没问用户就放行了：理由 */
-      auto?: string }
-  | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean };
+      auto?: string;
+      /** 在哪台服务器上执行的（服务器名）；电脑上的命令没有 */
+      server?: string;
+      /** 只看的命令，没问用户直接执行 */
+      readOnly?: boolean;
+      /** 拦下的原因，或者其他要显示的一句话（比如输出里打了几处码） */
+      note?: string;
+      /** 为什么拦下：服务器是「只看」/ 碰了私钥、密码文件 / 别的对话正在改这台服务器 */
+      blocked?: 'readonly' | 'secret' | 'busy' }
+  | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean;
+      /** 改的是哪台服务器上的文件（服务器名）；backup：改之前备份到了哪里 */
+      server?: string; backup?: string };
 
 export type WorkspaceToolContext = {
   sessionId: string;

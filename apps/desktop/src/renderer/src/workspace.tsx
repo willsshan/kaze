@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CopyButton } from './bits.tsx';
 import { api, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary } from './api.ts';
 import { Diff } from './pages.tsx';
+import { Masked, ServerIcon } from './servers.tsx';
 
 // 在文件夹里干活：审批方式选择、执行过的命令、改过的文件（能查看、撤销）、改文件和执行命令的确认弹窗。
 
@@ -68,7 +69,7 @@ export function ApprovalPicker({ mode, disabled, onChange }: { mode: ApprovalMod
 }
 
 const STATUS: Record<Extract<Activity, { kind: 'command' }>['status'], string> = {
-  running: '运行中…', done: '完成', failed: '失败', timeout: '超时，已停止', stopped: '已停止', denied: '你没有同意，没有执行',
+  running: '运行中…', done: '完成', failed: '失败', timeout: '超时，已停止', stopped: '已停止', denied: '你没有同意，没有执行', blocked: '已拦下，没有执行',
 };
 
 const seconds = (ms?: number) => (ms == null ? '' : ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} 秒`);
@@ -77,7 +78,7 @@ const seconds = (ms?: number) => (ms == null ? '' : ms < 1000 ? `${ms} 毫秒` :
  * 一条命令，像 Codex 那样：收起时一行（命令 + 状态），点开看完整的命令和全部输出，都能复制。
  * 正在跑的命令自动展开、输出滚到底；跑完自动收起（用户自己点开过就不动）。
  */
-function CommandBlock({ a }: { a: Extract<Activity, { kind: 'command' }> }) {
+function CommandBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'command' }>; onAllowWrite?: () => void }) {
   const running = a.status === 'running';
   const [open, setOpen] = useState(running);
   const [touched, setTouched] = useState(false);
@@ -97,7 +98,8 @@ function CommandBlock({ a }: { a: Extract<Activity, { kind: 'command' }> }) {
     <div className={`cmd ${a.status} ${open ? 'open' : ''}`}>
       <button className="cmd-head" aria-expanded={open} onClick={() => { setOpen(!open); setTouched(true); }}>
         <svg className="cmd-caret" width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
-        <span className="cmd-verb">{running ? '正在执行' : a.status === 'denied' ? '没有执行' : '执行了'}</span>
+        {a.server && <span className="cmd-server" title={`在服务器 ${a.server} 上`}><ServerIcon size={12} />{a.server}</span>}
+        <span className="cmd-verb">{running ? '正在执行' : a.status === 'blocked' ? '拦下了' : a.status === 'denied' ? '没有执行' : '执行了'}</span>
         <code className="cmd-text">{firstLine}{a.command.includes('\n') ? ' …' : ''}</code>
         <span className={`cmd-status ${a.status}`}>
           {running && <span className="cmd-spin" />}
@@ -105,24 +107,32 @@ function CommandBlock({ a }: { a: Extract<Activity, { kind: 'command' }> }) {
           {!running && a.durationMs != null && a.status !== 'denied' && <span className="cmd-time"> · {seconds(a.durationMs)}</span>}
         </span>
         {a.auto && <span className="cmd-auto" title={`Kaze 替你批准了：${a.auto}`}>已替你批准</span>}
+        {a.readOnly && <span className="cmd-ro" title="只是查看，不改东西，没问你直接执行">只看</span>}
       </button>
+      {a.status === 'blocked' && (
+        <div className="cmd-blocked">
+          <span>{a.note}</span>
+          {a.blocked === 'readonly' && onAllowWrite && <button className="link" onClick={onAllowWrite}>这个对话改成「每步问我」</button>}
+        </div>
+      )}
       {open && (
         <div className="cmd-body">
           <div className="cmd-section">
             <div className="cmd-label">
-              <span>命令{a.cwd ? <span className="muted">　在 <code>{a.cwd}</code></span> : null}</span>
+              <span>命令{a.server ? <span className="muted">　在服务器 <code>{a.server}</code> 上</span> : a.cwd ? <span className="muted">　在 <code>{a.cwd}</code></span> : null}</span>
               <CopyButton text={a.command} label="复制命令" />
             </div>
             <pre className="cmd-input"><span className="cmd-prompt">$ </span>{a.command}</pre>
             {a.auto && <div className="cmd-auto-why">没有问你，Kaze 替你批准了：{a.auto}</div>}
           </div>
-          {a.status !== 'denied' && (
+          {a.status !== 'denied' && a.status !== 'blocked' && (
             <div className="cmd-section">
               <div className="cmd-label">
                 <span>输出{lineCount ? `（${lineCount} 行${a.output.length >= 20_000 ? '，只保留了最后一部分' : ''}）` : ''}</span>
                 {!!output && <CopyButton text={output} label="复制输出" />}
               </div>
-              <pre className="cmd-out" ref={outRef}>{output || (running ? '等待输出…' : '（没有输出）')}</pre>
+              <pre className="cmd-out" ref={outRef}>{output ? <Masked text={output} /> : running ? '等待输出…' : '（没有输出）'}</pre>
+              {a.note && <div className="cmd-note">{a.note}</div>}
             </div>
           )}
         </div>
@@ -141,7 +151,8 @@ function FileRow({ a, change, onView, onRevert }: {
     <div className={`file-row ${reverted ? 'reverted' : ''}`}>
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
       <span className="file-verb">{a.isNew ? '新建' : '修改'}</span>
-      <code className="file-path" title={a.path}>{a.path}</code>
+      {a.server && <span className="cmd-server" title={`服务器 ${a.server} 上的文件${a.backup ? `；改之前备份在 ${a.backup}` : ''}`}><ServerIcon size={12} />{a.server}</span>}
+      <code className="file-path" title={a.backup ? `${a.path}\n改之前备份在 ${a.backup}` : a.path}>{a.path}</code>
       <span className="file-stat"><span className="add">+{a.added}</span> <span className="del">−{a.removed}</span></span>
       <span className="spacer" />
       <button className="link" onClick={onView}>查看</button>
@@ -151,14 +162,16 @@ function FileRow({ a, change, onView, onRevert }: {
 }
 
 /** 一轮回答里执行的命令和改过的文件 */
-export function ActivityList({ items, changes, onView, onRevert }: {
+export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }: {
   items: Activity[]; changes: Map<number, ChangeSummary>;
   onView: (changeId: number) => void; onRevert: (changeId: number) => void;
+  /** 服务器「只看」拦下了命令：把这个对话改成「每步问我」（已经不是只看就不给） */
+  onAllowWrite?: () => void;
 }) {
   return (
     <div className="activity">
       {items.map((a) => a.kind === 'command'
-        ? <CommandBlock key={a.id} a={a} />
+        ? <CommandBlock key={a.id} a={a} onAllowWrite={onAllowWrite} />
         : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
     </div>
   );
@@ -215,6 +228,7 @@ export function ChangesDialog({ changes, onClose, onView, onRevert }: {
           {changes.map((c) => (
             <div key={c.id} className={`file-row ${c.reverted ? 'reverted' : ''}`}>
               <span className="file-verb">{c.isNew ? '新建' : '修改'}</span>
+              {c.server && <span className="cmd-server" title="服务器上的文件"><ServerIcon size={12} />服务器</span>}
               <code className="file-path" title={c.path}>{c.path}</code>
               <span className="file-stat"><span className="add">+{c.added}</span> <span className="del">−{c.removed}</span></span>
               <span className="muted small">{new Date(c.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</span>

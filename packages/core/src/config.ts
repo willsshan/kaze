@@ -152,3 +152,27 @@ function mapSecrets(m: McpServerConfig, f: (v: string) => string): McpServerConf
 export function apiKeyFor(provider: string): string | undefined {
   return process.env[`${provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`];
 }
+
+/** 单独加密一个值（服务器密码用）。没有密钥时返回 null：宁可不存，也不明文存 */
+export function sealSecret(v: string): string | null {
+  const key = configKey();
+  if (!key) return null;
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', key, iv);
+  const body = Buffer.concat([c.update(v, 'utf8'), c.final()]);
+  return SEALED + Buffer.concat([iv, c.getAuthTag(), body]).toString('base64');
+}
+
+/** 解开 sealSecret 加密的值；解不开返回 null */
+export function openSecret(v: string): string | null {
+  const key = configKey();
+  if (!key || !v.startsWith(SEALED)) return null;
+  try {
+    const raw = Buffer.from(v.slice(SEALED.length), 'base64');
+    const d = createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12));
+    d.setAuthTag(raw.subarray(12, 28));
+    return Buffer.concat([d.update(raw.subarray(28)), d.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}

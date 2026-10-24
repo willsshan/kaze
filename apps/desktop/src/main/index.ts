@@ -255,6 +255,9 @@ function lockDown(w: BrowserWindow) {
 }
 
 /** 只接受 Kaze 自己页面发来的请求 */
+/** 用户在「+」里选过的文件：只有这些能当图片读出来 */
+const picked = new Set<string>();
+
 function handle(channel: string, fn: (e: IpcMainInvokeEvent, ...args: any[]) => unknown) {
   ipcMain.handle(channel, (e, ...args) => {
     if (!isAppUrl(e.senderFrame?.url ?? '')) throw new Error('拒绝来自外部页面的请求');
@@ -418,7 +421,15 @@ if (!app.requestSingleInstanceLock()) {
       properties: ['openFile', 'multiSelections'] as ('openFile' | 'multiSelections')[],
     };
     const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    for (const p of r.filePaths) picked.add(p);
     return r.canceled ? [] : r.filePaths;
+  });
+  // 「+」选的是图片：读出来当图片发（只读用户刚在对话框里选过的文件）
+  const IMAGE_TYPES: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' };
+  handle('file:readImage', (_e, path: string) => {
+    const type = IMAGE_TYPES[path.split('.').pop()?.toLowerCase() ?? ''];
+    if (!type || !picked.has(path) || !existsSync(path) || statSync(path).size > 40_000_000) return null;
+    return { data: readFileSync(path).toString('base64'), mimeType: type };
   });
   // 角色卡：导出时弹「存储为」写文件，导入时选一个 .kaze 文件读出内容
   const CARD_FILTERS = [{ name: 'Kaze 角色卡', extensions: ['kaze'] }];

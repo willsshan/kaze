@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Agent, type AgentEvent, type AgentMessage } from '@earendil-works/pi-agent-core';
-import type { AssistantMessage } from '@earendil-works/pi-ai';
+import type { AssistantMessage, ImageContent, Message } from '@earendil-works/pi-ai';
 import type { ModelGateway } from '../llm/gateway.ts';
 import type { Store } from '../store.ts';
 import type { ConfigStore, ThinkingLevel } from '../config.ts';
@@ -25,6 +25,10 @@ import type { AgentInfo, Agents } from './agents.ts';
 import { reviewCommand } from './reviewer.ts';
 import type { Changes } from '../workspace/changes.ts';
 import { groupSection, introOf, noticePath, type Groups } from '../group/groups.ts';
+import { clampPerm, SERVER_PERMS, type ServerInfo, type ServerPerm, type Servers } from '../ssh/servers.ts';
+import type { Ssh } from '../ssh/ssh.ts';
+import { serverTools } from '../ssh/tools.ts';
+import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
 
 export type ChatEvent =
   | { type: 'delta'; text: string }
@@ -37,6 +41,8 @@ export type ChatEvent =
   | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
   /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
   | { type: 'compact'; state: 'start' | 'end'; ok?: boolean }
+  /** 当前模型看不了图：model 正在替它看 count 张图 */
+  | { type: 'vision'; state: 'start' | 'end'; model: string; count: number }
   /** 群聊：轮到谁说话（relayFrom：接谁的话；next：后面排着谁） */
   | { type: 'turn'; speaker: string; relayFrom?: string; next?: string }
   /** 群聊：没 @ 人，由谁回答、为什么 */
@@ -65,6 +71,10 @@ export type DisplayMessage = {
   /** 这条在库里的消息序号（连续几条助手消息合成一条时取第一条），搜索结果据此定位 */
   seq?: number;
   text: string;
+  /** 用户发的图片（data: 地址） */
+  images?: string[];
+  /** 图片是谁替主模型看的（主模型看不了图时） */
+  seenBy?: string;
   thinking?: string;
   tools?: string[];
   activity?: Activity[];
@@ -85,7 +95,9 @@ type Live = {
 };
 
 /** hidden：群聊成员背后的对话，不起标题、不单独复盘（群聊话题统一复盘） */
-export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron'; hidden?: boolean };
+export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron'; hidden?: boolean;
+  /** 这句话带的图片 */
+  images?: ImageContent[] };
 
 export type RuntimeDeps = {
   gateway: ModelGateway; store: Store; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals; memory: MemoryService;
@@ -94,6 +106,10 @@ export type RuntimeDeps = {
   /** 群聊：成员背后的对话要知道群里有谁、有什么规矩 */
   groups?: Groups;
   skills?: Skills; mcp?: McpManager; schedules?: Scheduler; changes?: Changes;
+  /** 连服务器：服务器名单和操作记录、ssh 连接 */
+  servers?: Servers; ssh?: Ssh;
+  /** 看图：当前模型看不了图时，找一个能看图的模型替它看 */
+  vision?: Vision;
   /** Kaze 自己的数据目录：Kaze 看电脑上的文件时不能碰（里面有对话库和加密的密钥） */
   dataDir?: string;
   /** 每轮对话结束后调用（后台复盘据此排队） */
@@ -154,8 +170,12 @@ export class Runtime {
     // 绑定了工作文件夹：多一组看文件、改文件、执行命令的工具；文件夹不在了就只在提示词里说明
     // 没有绑定文件夹：整台电脑模式，从主目录开始，存密码、密钥的地方不碰
     const deny = sensitivePaths(homedir(), this.deps.dataDir ? [this.deps.dataDir] : []);
+    // 连着服务器的对话：只操作服务器，不碰用户的电脑
+    const server = session?.server ? this.deps.servers?.get(session.server) : undefined;
     let workspace: Workspace | null = null;
-    if (session?.workspace) {
+    if (session?.server) {
+      workspace = null;
+    } else if (session?.workspace) {
       try {
         workspace = new Workspace(session.workspace, { deny });
       } catch {
@@ -194,6 +214,14 @@ export class Runtime {
           return live.referenced.has(abs) ? new Workspace(homedir(), { computer: true, deny }).resolve(abs) : null;
         },
       }) : [])
+      .concat(server && this.deps.servers && this.deps.ssh && this.deps.changes ? serverTools({
+        sessionId, serverId: server.id, servers: this.deps.servers, ssh: this.deps.ssh, changes: this.deps.changes,
+        perm: () => this.serverPerm(sessionId),
+        confirm,
+        remembered: (req) => this.deps.approvals.isRemembered(sessionId, req),
+        review: (input, signal) => this.reviewServer(sessionId, live, input, signal),
+        unattended: () => live.unattended,
+      }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
     const model = this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null);
     const agent = new Agent({
@@ -209,7 +237,10 @@ export class Runtime {
               ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace) }
               : { root: session.workspace, name: session.workspace, shell: '', missing: true }
             : undefined,
-          computer: !session?.workspace && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
+          computer: !session?.workspace && !session?.server && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
+          server: session?.server
+            ? server ? { name: server.name, address: `${server.user ? `${server.user}@` : ''}${server.host}${server.port !== 22 ? `:${server.port}` : ''}`, env: server.env } : { name: '已删除的服务器', address: '', env: 'prod', missing: true }
+            : undefined,
           group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo) ?? undefined : undefined,
         }, this.snapshot(sessionId, day, memory)),
         tools,
@@ -217,6 +248,14 @@ export class Runtime {
         thinkingLevel: this.gateway.clampThinking(model, (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel),
       },
       streamFn: this.gateway.streamFn,
+      // 当前模型看不了图：每张图换成能看图的模型写的转述再发过去
+      convertToLlm: async (msgs) => {
+        const base = msgs.filter((m) => m.role === 'system' || m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult') as Message[];
+        const model = live.agent.state.model;
+        const vision = this.deps.vision;
+        if (!vision || canSeeImages(model) || !base.some((m) => Array.isArray(m.content) && m.content.some((c) => c.type === 'image'))) return base;
+        return vision.replaceImages(base, model, sessionId, live.turn?.signal, (state, by, count) => live.emit({ type: 'vision', state, model: by, count }));
+      },
       getApiKey: (provider) => this.gateway.apiKey(provider),
       sessionId,
       toolExecution: 'sequential',
@@ -295,6 +334,10 @@ export class Runtime {
     // 刚点了停止马上又发：上一轮还在收尾（结束命令、保存），稍等它停下
     if (agent.state.isStreaming && live.turn?.signal.aborted) await Promise.race([agent.waitForIdle(), new Promise((r) => setTimeout(r, 5_000))]);
     if (agent.state.isStreaming) throw new Error('上一条消息还在处理中');
+    // 带了图片，当前模型又看不了图：先确认有能替它看的模型，没有就直接说，不把图发出去
+    if (opts.images?.length && !canSeeImages(agent.state.model) && !this.deps.vision?.helperFor(agent.state.model)) {
+      throw new Error(`${agent.state.model.name} 看不了图片，连接的模型服务里也没有能看图的模型。可以换一个能看图的模型（比如 DeepSeek V4.1 Flash、Kimi），或者用文字描述图里的内容`);
+    }
     const turn = new AbortController();
     live.turn = turn;
     const firstTurn = !agent.state.messages.some((m) => m.role === 'user');
@@ -330,12 +373,14 @@ export class Runtime {
     try {
       // 压缩上下文时点了停止：这句话不发给模型了
       if (!turn.signal.aborted) {
-        await agent.prompt(withTime(text));
+        await agent.prompt(withTime(text), opts.images?.length ? opts.images : undefined);
         // 点了停止不算出错
         if (agent.state.errorMessage && !turn.signal.aborted) emit({ type: 'error', message: agent.state.errorMessage });
       }
     } finally {
       unsubscribe();
+      // 这一轮占着的服务器放开，别的对话可以接着改
+      this.deps.servers?.release(sessionId);
       live.emit = () => {};
       live.unattended = false;
       const fresh = agent.state.messages.slice(live.persisted);
@@ -462,6 +507,33 @@ export class Runtime {
     }
   }
 
+  /** 「替我审批」（测试服务器）：小模型对照用户的原话判断服务器上的命令 */
+  private async reviewServer(sessionId: string, live: Live, input: { command: string; reason: string; server: ServerInfo }, signal?: AbortSignal) {
+    const key = `${input.server.id}\n${input.command}`;
+    if (live.autoAllowed.has(key)) return { allow: true, why: '刚才判断过不危险' };
+    const userText = live.agent.state.messages
+      .filter((m) => m.role === 'user')
+      .slice(-3)
+      .map((m) => stripTaskPrefix(stripTime(textOf(m.content))))
+      .join('\n---\n');
+    try {
+      const v = await reviewCommand(this.gateway, { command: input.command, cwd: '~', reason: input.reason, os: `Linux 服务器「${input.server.name}」（测试服务器，不是用户的电脑）`, userText }, sessionId, signal);
+      if (v.allow) live.autoAllowed.add(key);
+      return v;
+    } catch {
+      return { allow: false, why: '' };
+    }
+  }
+
+  /** 这个对话对它连着的服务器的权限：对话单独改过的，没改过就跟着服务器；生产服务器最多「每步问我」 */
+  serverPerm(sessionId: string): ServerPerm {
+    const s = this.store.getSession(sessionId);
+    const server = s?.server ? this.deps.servers?.get(s.server) : undefined;
+    if (!server) return 'read';
+    const own = SERVER_PERMS.includes(s!.serverPerm as ServerPerm) ? (s!.serverPerm as ServerPerm) : server.perm;
+    return clampPerm(server.env, own);
+  }
+
   approvalMode(sessionId: string): ApprovalMode {
     const s = this.store.getSession(sessionId);
     // 群聊成员背后的对话：跟着群聊话题的审批方式
@@ -527,7 +599,12 @@ export class Runtime {
     for (const { seq, message: m } of this.store.loadMessagesWithSeq(sessionId)) {
       if (seq === comp?.upto) out.push({ role: 'notice', text: '以上较早的内容已整理成摘要，Kaze 仍然记得要点' });
       if (m.role === 'user') {
-        out.push({ role: 'user', seq, text: stripTaskPrefix(stripTime(textOf(m.content))) });
+        const imgs = imagesOf(m);
+        const seenBy = imgs.map((i) => this.deps.vision?.cached(imageHash(i))?.model).find(Boolean);
+        out.push({
+          role: 'user', seq, text: stripTaskPrefix(stripTime(textOf(m.content))),
+          ...(imgs.length ? { images: imgs.map((i) => `data:${i.mimeType};base64,${i.data}`) } : {}), ...(seenBy ? { seenBy } : {}),
+        });
       } else if (m.role === 'assistant') {
         const a = m as AssistantMessage;
         const text = textOf(a.content);

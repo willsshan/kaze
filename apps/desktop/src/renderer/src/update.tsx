@@ -3,6 +3,7 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { UpdateState } from '../../preload/index.ts';
 import { isMac } from './platform.ts';
+import { RELEASES, WhatsNew, compareVersions } from './whatsnew.tsx';
 
 // 检查更新：侧边栏底部的提示卡片、更新弹窗、设置里的「关于与更新」。状态都在主进程，这里只负责显示。
 
@@ -109,6 +110,7 @@ export function UpdateDialog({ s, onClose }: { s: UpdateState; onClose: () => vo
 export function AboutUpdate({ onOpen }: { onOpen: () => void }) {
   const s = useUpdate();
   const [asked, setAsked] = useState(false);
+  const [log, setLog] = useState(false);
   if (!s) return null;
   const checking = s.status === 'checking';
   const line =
@@ -125,6 +127,7 @@ export function AboutUpdate({ onOpen }: { onOpen: () => void }) {
         </div>
         <div className="choices">
           {(s.status === 'available' || s.status === 'downloading' || s.status === 'ready') && <button className="btn-primary" onClick={onOpen}>查看更新</button>}
+          <button className="btn-outline" onClick={() => setLog(true)}>更新记录</button>
           <button className="btn-outline" disabled={checking} onClick={() => { setAsked(true); void window.kaze.update.check(); }}>{checking ? '检查中…' : '检查更新'}</button>
         </div>
       </div>
@@ -135,6 +138,7 @@ export function AboutUpdate({ onOpen }: { onOpen: () => void }) {
         </div>
         <input type="checkbox" checked={s.auto} onChange={(e) => void window.kaze.update.setAuto(e.target.checked)} />
       </label>
+      {log && <WhatsNew all releases={RELEASES.filter((r) => compareVersions(r.version, s.current) <= 0)} current={s.current} onClose={() => setLog(false)} />}
     </section>
   );
 }

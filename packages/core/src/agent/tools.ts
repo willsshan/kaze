@@ -12,6 +12,7 @@ import { TARGET_NAMES, blockMarks, type MemoryService, type Op } from '../memory
 import { parseSkill, renderSkill, SKILLS_DIR, type Skills } from '../skills/skills.ts';
 import { parseLocal, repeatText, whenText, type Repeat, type Scheduler } from '../schedule/schedule.ts';
 import { describeWorkspaceTool } from '../workspace/tools.ts';
+import { describeServerTool } from '../ssh/tools.ts';
 
 export type ToolContext = {
   sessionId: string;
@@ -462,7 +463,7 @@ export function describeTool(name: string, args: Record<string, unknown>): strin
     case 'skill': return `${args?.action === 'create' ? '新建' : '修改'}技能「${a('name')}」`;
     case 'use_skill': return args?.file ? `读技能「${a('name')}」的 ${a('file')}` : `使用技能「${a('name')}」`;
     default: {
-      const w = describeWorkspaceTool(name, args);
+      const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args);
       if (w) return w;
       const m = /^mcp__(.+?)__(.+)$/.exec(name);
       return m ? `调用 ${m[1]} 的 ${m[2]}` : name;

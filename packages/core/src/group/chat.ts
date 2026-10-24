@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { Runtime, ChatEvent, DisplayMessage } from '../agent/runtime.ts';
 import { personaText, ROLE_TEMPLATES, type AgentInfo, type Agents } from '../agent/agents.ts';
 import type { ModelGateway } from '../llm/gateway.ts';
+import type { ImageContent } from '@earendil-works/pi-ai';
 import { parseJson } from '../memory/background.ts';
 import type { Store } from '../store.ts';
 import type { Notes } from '../vault/notes.ts';
@@ -55,13 +56,14 @@ export class GroupChat {
   }
 
   /** 用户在群里发了一条消息 */
-  async send(topicId: string, text: string, emit: (e: ChatEvent) => void): Promise<void> {
+  async send(topicId: string, text: string, emit: (e: ChatEvent) => void, images: ImageContent[] = []): Promise<void> {
     const { store, runtime } = this.deps;
     const group = this.groupOf(topicId);
     if (!group) throw new GroupError('这不是群聊话题');
     if (this.running.has(topicId)) throw new GroupError('群里还有人在说话，先停止或等一下');
     const first = !store.loadGroupMessages(topicId).some((m) => m.kind === 'user');
-    store.appendGroupMessage(topicId, { speaker: 'user', kind: 'user', text });
+    // 图片存在这条发言的附加信息里：显示用，也交给轮到的成员（各自按自己的模型决定直接看还是先转述）
+    store.appendGroupMessage(topicId, { speaker: 'user', kind: 'user', text, ...(images.length ? { meta: { images } } : {}) });
     if (first) void runtime.title(topicId, text, '新话题');
     const members = this.members(group);
     const note = (t: string) => {
@@ -128,7 +130,9 @@ export class GroupChat {
         emit({ type: 'turn', speaker: id, ...(reason.kind === 'relay' ? { relayFrom: reason.from } : {}), ...(queue[0] ? { next: queue[0].id } : {}) });
         const hidden = this.memberSession(topicId, agent, group, topic.workspace);
         const seen = store.getSeen(hidden);
-        const delta = renderDelta({ me: agent, members, messages: store.loadGroupMessages(topicId, seen), reason, notice: this.noticeFor(group, hidden) });
+        const fresh = store.loadGroupMessages(topicId, seen);
+        const delta = renderDelta({ me: agent, members, messages: fresh, reason, notice: this.noticeFor(group, hidden) });
+        const images = fresh.flatMap((m) => (m.kind === 'user' && Array.isArray(m.meta.images) ? (m.meta.images as ImageContent[]) : []));
         state.current = hidden;
         let error: string | null = null;
         try {
@@ -136,7 +140,7 @@ export class GroupChat {
             if (e.type === 'done') return;
             if (e.type === 'error') error = e.message;
             emit(e);
-          }, { hidden: true });
+          }, { hidden: true, ...(images.length ? { images } : {}) });
         } catch (e) {
           error = (e as Error).message;
           emit({ type: 'error', message: error });
@@ -252,7 +256,7 @@ export class GroupChat {
     return this.deps.store.loadGroupMessages(topicId).map((m): DisplayMessage => {
       const meta = m.meta as { relayFrom?: string; activity?: DisplayMessage['activity']; tools?: string[]; usage?: DisplayMessage['usage']; thinking?: string; queue?: { id: string }[]; count?: number; done?: string };
       switch (m.kind) {
-        case 'user': return { role: 'user', seq: m.seq, text: m.text };
+        case 'user': return { role: 'user', seq: m.seq, text: m.text, ...(Array.isArray(m.meta.images) ? { images: (m.meta.images as ImageContent[]).map((i) => `data:${i.mimeType};base64,${i.data}`) } : {}) };
         case 'agent': return {
           role: 'assistant', seq: m.seq, speaker: m.speaker, text: m.text,
           ...(meta.relayFrom ? { relayFrom: meta.relayFrom } : {}), ...(meta.activity ? { activity: meta.activity } : {}),

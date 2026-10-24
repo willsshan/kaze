@@ -41,7 +41,7 @@ export const SUGGESTIONS = [
 ];
 
 /** 侧栏导航的线条小图标 */
-export function NavIcon({ name }: { name: 'chat' | 'memory' | 'reminders' | 'extensions' | 'journal' | 'usage' | 'settings' }) {
+export function NavIcon({ name }: { name: 'chat' | 'memory' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings' }) {
   const p = {
     chat: <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.5 3v-3A2.5 2.5 0 0 1 4 10.5Z" />,
     memory: <><path d="M5 3.5h8.5A1.5 1.5 0 0 1 15 5v11.5H6.5A1.5 1.5 0 0 1 5 15Z" /><path d="M5 15a1.5 1.5 0 0 1 1.5-1.5H15M8 7h4" /></>,
@@ -49,6 +49,7 @@ export function NavIcon({ name }: { name: 'chat' | 'memory' | 'reminders' | 'ext
     extensions: <path d="M8 3.5a1.75 1.75 0 0 1 3.5 0V5H14a1 1 0 0 1 1 1v2.5h-1.25a1.75 1.75 0 0 0 0 3.5H15V15a1 1 0 0 1-1 1h-2.5v-1.25a1.75 1.75 0 0 0-3.5 0V16H5a1 1 0 0 1-1-1v-3h1.25a1.75 1.75 0 0 0 0-3.5H4V6a1 1 0 0 1 1-1h3Z" />,
     journal: <><circle cx="10" cy="10" r="6.5" /><path d="M10 6.5V10l2.5 1.5" /></>,
     usage: <path d="M4 16V9m4 7V5m4 11v-5m4 5V7" />,
+    servers: <><rect x="3.5" y="3.5" width="13" height="5.5" rx="1.5" /><rect x="3.5" y="11" width="13" height="5.5" rx="1.5" /><path d="M6.5 6.25h.01M6.5 13.75h.01M9.5 6.25h4M9.5 13.75h4" /></>,
     settings: <><circle cx="10" cy="10" r="2.3" /><path d="M10 3v1.8m0 10.4V17m7-7h-1.8M4.8 10H3m11.95-4.95-1.27 1.27M6.32 13.68l-1.27 1.27m9.9 0-1.27-1.27M6.32 6.32 5.05 5.05" /></>,
   }[name];
   return (

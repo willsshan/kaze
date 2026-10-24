@@ -2,6 +2,7 @@
 // 用户点「允许 / 不要改」后经 POST /approvals/:id 回传。
 import { randomUUID } from 'node:crypto';
 import { commandPrefix, isSafeCommand } from '../workspace/command.ts';
+import type { ServerEnv } from '../ssh/servers.ts';
 
 export type ApprovalRequest =
   | { kind: 'edit_note'; path: string; summary: string; reason: string; diff: string; isNew: boolean }
@@ -15,7 +16,14 @@ export type ApprovalRequest =
    */
   | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string; why?: string; auto?: string }
   /** 打开一个地址里夹带了大段内容的网页；path 是「fetch:域名」，记住时按域名；why 是为什么要问 */
-  | { kind: 'fetch_url'; url: string; host: string; path: string; why: string };
+  | { kind: 'fetch_url'; url: string; host: string; path: string; why: string }
+  /**
+   * 在服务器上执行会改东西的命令。effect / impact / undo 是 Kaze 自己的说明（做什么、影响什么、能不能撤销）；
+   * redline：红线的原因，要用户输入服务器名才执行；why：替我审批时为什么还是要问用户
+   */
+  | { kind: 'server_command'; server: string; serverName: string; env: ServerEnv; command: string; reason: string; effect?: string; impact?: string; undo?: string; prefix: string; redline?: string; why?: string }
+  /** 改服务器上的文件；check 是改完用来检查的命令（比如 nginx -t），检查不过自动改回去 */
+  | { kind: 'server_file'; server: string; serverName: string; env: ServerEnv; path: string; summary: string; reason: string; diff: string; isNew: boolean; check?: string; redline?: string };
 
 /**
  * 审批方式：ask 每次问我（只有读不问）；
@@ -28,6 +36,8 @@ export const APPROVAL_MODES: ApprovalMode[] = ['ask', 'auto', 'full'];
 
 /** 这个操作在这种审批方式下要不要问用户 */
 export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean {
+  // 服务器上的操作由服务器自己的权限决定（工具里已经判断过），电脑上的审批方式管不到，「完全放行」也不例外
+  if (req.kind === 'server_command' || req.kind === 'server_file') return true;
   if (mode === 'full') return false;
   switch (req.kind) {
     case 'edit_note': return true;
@@ -36,6 +46,7 @@ export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean
     case 'command': return mode === 'ask' || !isSafeCommand(req.command);
     case 'fetch_url': return true;
   }
+  return true;
 }
 
 /** 「本次对话内不再询问」记住什么：笔记按路径，MCP 按工具，改文件是整个文件夹（文件夹以外按文件），命令按开头；连在一起的复合命令不记 */
@@ -46,10 +57,14 @@ function rememberKey(req: ApprovalRequest): string | null {
     case 'fetch_url': return `${req.kind}:${req.path}`;
     case 'file_write': return req.outside ? `file_write:${req.path}` : 'file_write:*';
     case 'command': return /[;&|<>`$\n\r]/.test(req.command) ? null : `command:${commandPrefix(req.command)}`;
+    // 红线、连着好几步的命令、改服务器上的文件，每次都问
+    case 'server_command': return req.redline || /[;&|<>`$\n\r]/.test(req.command) ? null : `server_command:${req.server}:${req.prefix}`;
+    case 'server_file': return null;
   }
 }
 
-type Pending = { sessionId: string; key: string | null; resolve: (ok: boolean) => void };
+/** confirm：红线操作要用户输入的服务器名，输对了才算同意 */
+type Pending = { sessionId: string; key: string | null; confirm?: string; resolve: (ok: boolean) => void };
 
 export class Approvals {
   private readonly pending = new Map<string, Pending>();
@@ -70,7 +85,8 @@ export class Approvals {
       };
       const onAbort = () => done(false);
       signal?.addEventListener('abort', onAbort, { once: true });
-      this.pending.set(id, { sessionId, key, resolve: done });
+      const confirm = (req.kind === 'server_command' || req.kind === 'server_file') && req.redline ? req.serverName : undefined;
+      this.pending.set(id, { sessionId, key, confirm, resolve: done });
       emit({ type: 'approval', id, ...req });
     });
   }
@@ -81,9 +97,11 @@ export class Approvals {
     return !!key && !!this.remembered.get(sessionId)?.has(key);
   }
 
-  answer(id: string, approve: boolean, remember = false): boolean {
+  /** typed：红线操作时用户输入的服务器名；不对就不算同意（返回 mismatch，等用户重输） */
+  answer(id: string, approve: boolean, remember = false, typed?: string): boolean | 'mismatch' {
     const p = this.pending.get(id);
     if (!p) return false;
+    if (approve && p.confirm && typed?.trim() !== p.confirm) return 'mismatch';
     if (approve && remember && p.key) {
       const set = this.remembered.get(p.sessionId) ?? new Set();
       set.add(p.key);

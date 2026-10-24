@@ -77,9 +77,15 @@ export function runCommand(opts: {
   command: string; cwd: string; timeoutMs: number; signal?: AbortSignal;
   /** 新输出（已解码的文字），界面实时显示 */
   onOutput?: (text: string) => void;
+  /** 不用 shell，直接跑这个程序（连服务器时是 ssh） */
+  program?: { file: string; args: string[]; env?: NodeJS.ProcessEnv };
+  /** 从标准输入喂给程序的内容；不给就没有输入 */
+  input?: string;
+  /** 超时或被停止时，除了结束本地进程还要做的事（连服务器时：把服务器上的那条命令也结束掉） */
+  onStop?: () => void;
 }): Promise<CommandResult> {
   const started = Date.now();
-  const { file, args } = shellFor(opts.command);
+  const { file, args } = opts.program ?? shellFor(opts.command);
   return new Promise((resolve) => {
     let head = '';
     let tail = '';
@@ -99,10 +105,14 @@ export function runCommand(opts: {
       }
     };
     let status: CommandResult['status'] | null = null;
-    const child = spawn(file, args, { cwd: opts.cwd, env: commandEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: !WIN, windowsHide: true });
+    const child = spawn(file, args, { cwd: opts.cwd, env: opts.program?.env ?? commandEnv(), stdio: [opts.input == null ? 'ignore' : 'pipe', 'pipe', 'pipe'], detached: !WIN, windowsHide: true });
+    if (opts.input != null) {
+      child.stdin!.on('error', () => { /* 对方提前退出，没读完 */ });
+      child.stdin!.end(opts.input);
+    }
     const decoders = [new TextDecoder('utf-8'), new TextDecoder('utf-8')];
-    child.stdout.on('data', (d: Buffer) => take(decoders[0].decode(d, { stream: true })));
-    child.stderr.on('data', (d: Buffer) => take(decoders[1].decode(d, { stream: true })));
+    child.stdout!.on('data', (d: Buffer) => take(decoders[0].decode(d, { stream: true })));
+    child.stderr!.on('data', (d: Buffer) => take(decoders[1].decode(d, { stream: true })));
     let finished = false;
     /** 结果交出去之后，后台程序再有输出也不要了 */
     let closed = false;
@@ -114,6 +124,7 @@ export function runCommand(opts: {
     const stop = (why: 'timeout' | 'stopped') => {
       if (status) return;
       status = why;
+      opts.onStop?.();
       if (child.pid) killTree(child.pid);
       waitDrain(null);
     };
@@ -130,8 +141,8 @@ export function runCommand(opts: {
       if (err) take(`\n${err.message}\n`);
       if (lingering) {
         if (status === null) take('\n（命令已经结束，但它在后台启动的程序还在运行，之后的输出不再显示）\n');
-        child.stdout.destroy();
-        child.stderr.destroy();
+        child.stdout!.destroy();
+        child.stderr!.destroy();
       }
       closed = true;
       const output = dropped ? `${head}\n…（中间省略了 ${dropped} 个字符）…\n${tail}` : head + tail;
