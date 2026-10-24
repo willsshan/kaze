@@ -286,7 +286,9 @@ function createQuick() {
     ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
     webPreferences: { preload: join(import.meta.dirname, '../preload/index.cjs'), sandbox: true, contextIsolation: true },
   });
-  quick.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  // skipTransformProcessType：不然 macOS 上 Electron 会把整个 Kaze 变成「后台小工具」类型，
+  // Dock 里的图标就没了（主窗口最小化后找不回来）。快速唤起本身是浮动面板，不靠这个也能盖在全屏应用上
+  quick.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   quick.on('blur', () => quick?.hide());
   lockDown(quick);
   loadRenderer(quick, 'quick');
