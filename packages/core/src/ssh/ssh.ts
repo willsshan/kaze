@@ -35,8 +35,11 @@ function run(file: string, args: string[], opts: { timeout?: number; env?: NodeJ
 
 /** ssh 自己出错时（不是命令的输出）换成用户看得懂的话；看不出是什么就返回 null */
 export function explainSshError(text: string): string | null {
-  if (/REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|host key for .* has changed|No .* host key is known/i.test(text)) {
+  if (/REMOTE HOST IDENTIFICATION HAS CHANGED|host key for .* has changed/i.test(text)) {
     return '服务器的身份指纹和添加时核对的不一样，Kaze 已经拦下，没有连接。如果你刚重装过服务器，到「服务器」里删掉它重新添加；如果没有，可能有人在冒充这台服务器，先别连。';
+  }
+  if (/Host key verification failed|No .* host key is known/i.test(text)) {
+    return 'Kaze 没找到这台服务器添加时核对过的身份指纹，为了安全没有连接（这是 Kaze 这边的问题，不代表服务器有问题）。到「服务器」里删掉它重新添加一次。';
   }
   if (/Permission denied|Authentication failed|Too many authentication failures/i.test(text)) return '登录被服务器拒绝：用户名、密码或钥匙不对，或者服务器不允许这种登录方式。';
   if (/Could not resolve hostname|Name or service not known|nodename nor servname/i.test(text)) return '找不到这个服务器地址，检查一下地址有没有写错。';
@@ -87,8 +90,14 @@ function baseOptions(knownHosts: string, keyAlias: string): string[] {
     // 不把本地的环境变量（里面有密码）带到服务器上，哪怕用户的 SSH 配置里写了 SendEnv
     SendEnv: '-*',
   };
-  return ['-T', ...configArgs(), ...Object.entries(o).flatMap(([k, v]) => ['-o', `${k}=${v}`])];
+  return ['-T', ...configArgs(), ...Object.entries(o).flatMap(([k, v]) => sshOption(k, v))];
 }
+
+/**
+ * 一个 -o 选项。值里有空格时要加引号：macOS 的数据目录是「Application Support」，
+ * 不加引号 ssh 会把路径拆成两个，找不到核对过的指纹，就当成指纹不对拒绝连接。
+ */
+export const sshOption = (k: string, v: string) => ['-o', /\s/.test(v) ? `${k}="${v.replace(/"/g, '')}"` : `${k}=${v}`];
 
 const destination = (t: SshTarget) => (t.alias ? [t.alias] : ['-p', String(t.port), '-l', t.user, t.host]);
 
@@ -141,7 +150,7 @@ export async function scanHostKey(t: SshTarget): Promise<HostKeyScan> {
       HostbasedAuthentication: 'no', ForwardAgent: 'no', ClearAllForwardings: 'yes', RemoteCommand: 'none', RequestTTY: 'no',
       ControlMaster: 'no', ControlPath: 'none', ConnectTimeout: '15', LogLevel: 'ERROR',
     };
-    const r = await run('ssh', ['-T', ...configArgs(), ...Object.entries(o).flatMap(([k, v]) => ['-o', `${k}=${v}`]), ...destination(t), 'true'], { timeout: 30_000 });
+    const r = await run('ssh', ['-T', ...configArgs(), ...Object.entries(o).flatMap(([k, v]) => sshOption(k, v)), ...destination(t), 'true'], { timeout: 30_000 });
     const line = existsSync(kh) ? readFileSync(kh, 'utf-8').split('\n').find((l) => l.startsWith('kaze-scan ')) : undefined;
     if (!line) throw new ServerError(explainSshError(r.stderr) ?? `连不上服务器：${r.stderr.trim().split('\n').pop() || '没有回应'}`);
     const [, keyType, key] = line.trim().split(/\s+/);

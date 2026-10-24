@@ -177,3 +177,11 @@ describe('打码', () => {
     expect(text).toMatch(/^a\n-----BEGIN OPENSSH PRIVATE KEY-----\n••••••（已打码）\n-----END OPENSSH PRIVATE KEY-----\nz$/);
   });
 });
+
+describe('ssh 选项', () => {
+  it('路径里有空格要加引号（macOS 的数据目录在 Application Support 里），不然 ssh 找不到核对过的指纹', async () => {
+    const { sshOption } = await import('../src/ssh/ssh.ts');
+    expect(sshOption('UserKnownHostsFile', '/Users/a/Library/Application Support/Kaze/ssh/known_hosts')).toEqual(['-o', 'UserKnownHostsFile="/Users/a/Library/Application Support/Kaze/ssh/known_hosts"']);
+    expect(sshOption('StrictHostKeyChecking', 'yes')).toEqual(['-o', 'StrictHostKeyChecking=yes']);
+  });
+});
