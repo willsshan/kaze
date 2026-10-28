@@ -8,7 +8,7 @@ import { Memory } from './memory.tsx';
 import { Extensions } from './extensions.tsx';
 import { Onboarding } from './onboarding.tsx';
 import { Reminders } from './reminders.tsx';
-import { greeting, NavIcon, SUGGESTIONS } from './brand.tsx';
+import { greeting, SUGGESTIONS } from './brand.tsx';
 import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
@@ -19,7 +19,8 @@ import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceAppro
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
-import { AgentAvatar, AgentDialog, AgentSwitcher, CardExportDialog, CardImportDialog } from './agents.tsx';
+import { AgentAvatar, AgentDialog, CardExportDialog, CardImportDialog } from './agents.tsx';
+import { Rail, type RailView } from './rail.tsx';
 import { GroupAvatar, GroupDialog, GroupSettings, GroupWelcome, RelayCard, mentionHint, nameOf, useMentions, withMentions } from './groups.tsx';
 
 /** 侧边栏对话名后面的小点：在后台回答时一闪一闪，等你确认操作时变成强调色 */
@@ -28,7 +29,7 @@ function LiveDot({ id }: { id: string }) {
   return status && <span className={`live-dot ${status}`} title={status === 'approval' ? '等你确认一个操作' : '正在回答'} />;
 }
 
-type View = 'chat' | 'memory' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings';
+type View = RailView;
 const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', reminders: '提醒', servers: '服务器', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
 
 /** 任意一家服务商有 Key 就算连上了 */
@@ -57,7 +58,7 @@ export function App() {
   /** 角色卡：正在导出的 Agent、正在导入的文件 */
   const [cardExport, setCardExport] = useState<Agent | null>(null);
   const [cardImport, setCardImport] = useState<{ text: string; preview: CardPreview } | null>(null);
-  // 群聊：侧栏顶部的切换器里和 Agent 放在一起，选中群时 agentId 就是群的 id
+  // 群聊：左边窄栏里和 Agent 放在一起，选中群时 agentId 就是群的 id
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupTemplates, setGroupTemplates] = useState<GroupTemplate[]>([]);
   const [groupDialog, setGroupDialog] = useState(false);
@@ -296,19 +297,34 @@ export function App() {
 
   return (
     <div className="app">
+      <Rail
+        agents={agents}
+        groups={groups}
+        currentId={group ? group.id : agent?.id ?? 'kaze'}
+        view={view}
+        names={VIEW_NAMES}
+        settingsTip={coreError ? '后台未连接' : notes?.path ? `后台运行中 · 已索引 ${notes.notes} 篇笔记` : '后台运行中'}
+        settingsBad={!!coreError}
+        onSwitch={(id) => void switchAgent(id)}
+        onView={setView}
+        onNew={() => setAgentDialog({ agent: null })}
+        onEdit={(a) => setAgentDialog({ agent: a })}
+        onImport={() => void importCard()}
+        onNewGroup={() => setGroupDialog(true)}
+      />
       <aside className="sidebar">
         <div className="drag" />
-        <AgentSwitcher
-          agents={agents}
-          current={group ? undefined : agent}
-          groups={groups}
-          currentGroup={group}
-          onNewGroup={() => setGroupDialog(true)}
-          onSwitch={(id) => void switchAgent(id)}
-          onNew={() => setAgentDialog({ agent: null })}
-          onEdit={(a) => setAgentDialog({ agent: a })}
-          onImport={() => void importCard()}
-        />
+        <div className="panel-head">
+          <div className="panel-head-text">
+            <div className="agent-name">{group?.name ?? agent?.name ?? 'Kaze'}{!group && (!agent || agent.isDefault) && <span className="agent-kanji">風</span>}</div>
+            <div className="muted small">{group ? `${group.members.length} 位成员` : agent?.role || (!agent || agent.isDefault ? '懂你的私人助理' : agent.sessions ? `${agent.sessions} 个对话` : '还没有对话')}</div>
+          </div>
+          {!group && agent && (
+            <button className="panel-edit" title={`编辑「${agent.name}」`} aria-label={`编辑「${agent.name}」`} onClick={() => setAgentDialog({ agent })}>
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M10.5 2.75 13.25 5.5 5.5 13.25H2.75V10.5Z" /></svg>
+            </button>
+          )}
+        </div>
         <div className="new-row">
           <button className="new-chat" onClick={() => void newChat()}>
             <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
@@ -342,14 +358,6 @@ export function App() {
           <span>搜索对话</span>
           <kbd>{mod('K')}</kbd>
         </button>
-        <nav>
-          {(Object.keys(VIEW_NAMES) as View[]).map((v) => (
-            <button key={v} className={`nav ${view === v ? 'active' : ''}`} onClick={() => setView(v)}>
-              <NavIcon name={v} />
-              {VIEW_NAMES[v]}
-            </button>
-          ))}
-        </nav>
         <div className="section-label">{group ? '话题' : serverGroups.length ? '服务器' : projects.length ? '项目' : '最近对话'}</div>
         <div className="sessions">
           {serverGroups.map(([id, list]) => {
@@ -406,10 +414,8 @@ export function App() {
           {plain.map((s) => sessionButton(s))}
         </div>
         {showUpdateCard && <UpdateCard s={update!} onOpen={() => setUpdateOpen(true)} onDismiss={() => setDismissed(update!.info!.version)} />}
-        <div className="status">
-          <span className={`dot ${coreError ? 'bad' : ''}`} />
-          {coreError ? '后台未连接' : notes?.path ? `后台运行中 · 已索引 ${notes.notes} 篇笔记` : '后台运行中'}
-        </div>
+        {/* 正常时后台状态是设置图标上的小绿点；连不上时在这里明说 */}
+        {coreError && <div className="status"><span className="dot bad" />后台未连接</div>}
       </aside>
       <main className="main">
         {/* 切到其他页面时对话保持挂载，正在生成的回复和待确认的弹窗不会丢 */}

@@ -274,15 +274,44 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
 
 .app { display: flex; height: 100vh; }
-.sidebar { width: 252px; flex-shrink: 0; display: flex; flex-direction: column; gap: 14px; padding: 0 14px 14px; background: var(--surface); border-right: 1px solid var(--border); }
+.sidebar { width: 232px; flex-shrink: 0; min-width: 0; display: flex; flex-direction: column; gap: 14px; padding: 0 14px 14px; background: var(--surface); border-right: 1px solid var(--border); }
 .sidebar > .drag { height: 30px; flex-shrink: 0; }
-.agent { display: flex; gap: 11px; align-items: center; padding: 2px 8px 4px; }
-.agent-switch { position: relative; }
-.agent-switch > .agent { width: 100%; text-align: left; border-radius: 12px; padding: 6px 8px; margin: -4px 0 -2px; transition: background .15s; }
-.agent-switch > .agent:hover, .agent-switch > .agent[aria-expanded='true'] { background: color-mix(in srgb, var(--card) 70%, transparent); }
-.agent-text { flex: 1; min-width: 0; }
-.agent-text .agent-name, .agent-text .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.agent-caret { color: var(--muted); flex-shrink: 0; }
+/* 最左边的窄栏：Agent 和群的头像（置顶 + 最近用过的，放不下就单独滚动），下面是页面入口 */
+.rail { position: relative; width: 60px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding-bottom: 12px; background: color-mix(in srgb, var(--surface) 72%, var(--bg)); border-right: 1px solid var(--border); }
+.rail > * { flex-shrink: 0; }
+.rail-drag { align-self: stretch; height: 44px; }
+.win .rail-drag { height: 38px; }
+.rail-agents { flex: 0 1 auto; min-height: 48px; align-self: stretch; overflow-y: auto; overflow-x: hidden; scrollbar-width: none; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 2px 0 10px; -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent); }
+.rail-agents::-webkit-scrollbar { display: none; }
+.rail-agent { position: relative; flex-shrink: 0; align-self: stretch; height: 40px; display: flex; align-items: center; justify-content: center; }
+.rail-agent::before { content: ''; position: absolute; left: 0; top: 50%; width: 4px; height: 0; border-radius: 0 3px 3px 0; background: var(--text); transform: translateY(-50%); transition: height .15s; }
+.rail-agent:hover::before { height: 10px; }
+.rail-agent.on::before { height: 22px; background: var(--accent); }
+.rail-agent > .agent-avatar, .rail-agent > .kaze-mark, .rail-agent > .group-avatar { transition: transform .15s; }
+.rail-agent:hover > * { transform: scale(1.06); }
+.rail-sep { display: block; width: 16px; border-top: 1px solid var(--border-strong); margin: 1px 0; flex-shrink: 0; }
+.rail-all, .rail-nav { position: relative; width: 38px; height: 36px; display: grid; place-items: center; border-radius: 10px; color: var(--muted); transition: background .15s, color .15s; }
+.rail-all { border: 1px dashed var(--border-strong); height: 34px; width: 34px; border-radius: 11px; }
+.rail-all:hover, .rail-all.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); border-style: solid; background: var(--card); }
+.rail-nav:hover { background: color-mix(in srgb, var(--card) 70%, transparent); color: var(--text); }
+.rail-nav.active { background: var(--card); color: var(--accent); box-shadow: 0 1px 2px color-mix(in srgb, var(--shade) 8%, transparent); }
+.rail-hr { width: 26px; border: 0; border-top: 1px solid var(--border-strong); margin: 6px 0; }
+.rail-spacer { flex: 1 1 0; min-height: 4px; }
+.rail-dot { position: absolute; bottom: 7px; right: 8px; width: 7px; height: 7px; border-radius: 50%; background: var(--sage); box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 72%, var(--bg)); }
+.rail-dot.bad { background: var(--danger); }
+.rail-tip { position: fixed; z-index: 60; transform: translateY(-50%); white-space: nowrap; padding: 3px 9px; border-radius: 7px; font-size: 12px; background: var(--text); color: var(--bg); pointer-events: none; box-shadow: 0 4px 12px color-mix(in srgb, var(--shade) 18%, transparent); }
+.agent-pop.rail-pop { top: 44px; left: calc(100% + 8px); width: 320px; max-height: calc(100vh - 64px); display: flex; flex-direction: column; transform-origin: 0 24px; }
+.rail-pop-list { overflow-y: auto; min-height: 0; margin: 0 -2px; padding: 0 2px; }
+.rail-search { display: flex; align-items: center; gap: 8px; padding: 4px 10px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--border); color: var(--muted); }
+.rail-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font: inherit; color: var(--text); }
+.rail-empty { padding: 16px 10px; text-align: center; }
+.agent-pin.pinned { opacity: 1; color: var(--accent); }
+.panel-head { display: flex; align-items: center; gap: 6px; padding: 0 4px 0 8px; margin: -6px 0 -2px; }
+.panel-head-text { flex: 1; min-width: 0; }
+.panel-head-text > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel-edit { flex-shrink: 0; width: 26px; height: 26px; border-radius: 7px; color: var(--muted); display: grid; place-items: center; opacity: 0; transition: opacity .15s, background .15s; }
+.panel-head:hover .panel-edit, .panel-edit:focus-visible { opacity: 1; }
+.panel-edit:hover { background: var(--card); color: var(--text); }
 .agent-avatar { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; line-height: 1; user-select: none; }
 .agent-avatar.blank { background: var(--surface); color: var(--muted); font-size: 14px; box-shadow: inset 0 0 0 1px var(--border-strong); }
 .agent-pop { position: absolute; top: calc(100% + 6px); left: 0; width: 300px; z-index: 30; padding: 8px; border-radius: 14px; border: 1px solid var(--border); background: color-mix(in srgb, var(--card) 96%, transparent); backdrop-filter: blur(18px) saturate(1.4); -webkit-backdrop-filter: blur(18px) saturate(1.4); box-shadow: var(--shadow-lg); transform-origin: 24px 0; animation: mp-open .2s cubic-bezier(.2, .9, .3, 1.15) both; }
