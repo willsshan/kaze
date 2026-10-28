@@ -13,7 +13,7 @@ import type { Approvals } from './agent/approvals.ts';
 import type { Journal } from './vault/journal.ts';
 import type { Notes } from './vault/notes.ts';
 import { detectObsidianVaults, defaultVaultPath } from './vault/detect.ts';
-import { TARGET_NAMES, type MemoryService, type Target } from './memory/memory.ts';
+import { LIMITS, TARGET_NAMES, countChars, countItems, type MemoryService, type Target } from './memory/memory.ts';
 import type { Background } from './memory/background.ts';
 import type { Skills } from './skills/skills.ts';
 import type { McpManager } from './mcp/mcp.ts';
@@ -104,6 +104,7 @@ export function createApp(deps: AppDeps) {
     const group = groupChat.groupOf(s.id);
     const agent = agents.resolve(s.agentId);
     const model = gateway.resolveRef(s.model ?? agent.model);
+    const ws = s.workspace ? (() => { try { return new Workspace(s.workspace!); } catch { return null; } })() : null;
     return c.json({
       ...s,
       // 群聊话题属于群；普通对话的 Agent 被删了就算 Kaze 的
@@ -112,7 +113,9 @@ export function createApp(deps: AppDeps) {
       // 存的强度这个模型没有时（比如 DeepSeek 没有「中」），显示实际用的那一档
       thinking: gateway.clampThinking(model, (s.thinking ?? agent.thinking ?? config.get().thinking) as ThinkingLevel),
       approval: runtime.approvalMode(s.id),
-      workspaceMissing: !!s.workspace && !(() => { try { return new Workspace(s.workspace!); } catch { return null; } })(),
+      workspaceMissing: !!s.workspace && !ws,
+      // 绑定了文件夹（还在）、连着笔记文件夹：这个文件夹的项目记忆有几条，标题栏上显示
+      project: ws && memory.available && !s.server ? (() => { const p = memory.readProject(ws.root); return { root: ws.root, path: p.path, items: p.exists ? countItems(p.body) : 0 }; })() : null,
       server: s.server ? serverView(s.id, s.server) : null,
       usage: store.sessionUsage(s.id),
       ...(group ? { group: groupView(group) } : {}),
@@ -502,6 +505,35 @@ export function createApp(deps: AppDeps) {
     const own = (p: string) => !p.startsWith(`${KAZE_AREA}/Agents/`) || p.startsWith(`${KAZE_AREA}/Agents/${m.agent}/`);
     const recentChanges = journal.list(300).filter((e) => e.root === notes.vault!.root && m.isMemoryPath(e.path) && own(e.path)).slice(0, 8);
     return c.json({ available: true, ...m.overview(), recentChanges });
+  });
+  // 项目记忆：一个文件夹一篇，所有 Agent 共用；记忆页的「项目」分页用
+  app.get('/memory/projects', (c) => {
+    if (!memory.available) return c.json([]);
+    return c.json(memory.projects().map((p) => ({ ...p, limit: LIMITS.project, missing: !existsSync(p.root) })));
+  });
+  app.get('/memory/project', (c) => {
+    const root = c.req.query('root');
+    if (!root || !memory.available) return c.json({ error: 'missing root' }, 400);
+    const p = memory.readProject(root);
+    return c.json({ root, ...p, chars: countChars(p.body), items: countItems(p.body), limit: LIMITS.project, missing: !existsSync(root) });
+  });
+  app.put('/memory/project', async (c) => {
+    const { root, content } = await c.req.json<{ root: string; content: string }>();
+    try {
+      memory.replaceProject(root, content, { reason: '在记忆面板里直接修改', tool: 'panel', actor: 'user', summary: `${TARGET_NAMES.project}：手动修改` });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+    return c.json({ ok: true });
+  });
+  app.post('/memory/project/relink', async (c) => {
+    const { path, root } = await c.req.json<{ path: string; root: string }>();
+    try {
+      memory.relinkProject(path, root, { reason: '文件夹挪了位置，重新关联', tool: 'panel', actor: 'user', summary: `${TARGET_NAMES.project}：重新关联文件夹` });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+    return c.json({ ok: true });
   });
   app.put('/memory/:target', async (c) => {
     const target = c.req.param('target') as Target;

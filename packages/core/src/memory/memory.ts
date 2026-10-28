@@ -3,9 +3,10 @@
 //   Kaze/Agents/<名字>/人格.md    名字、说话风格
 //   Kaze/Agents/<名字>/记忆.md    工作约定、环境信息
 //   <日记目录>/YYYY-MM-DD.md      每日笔记里各 Agent 的区块 = 近况（Kaze 的是 <!-- kaze -->，别的 Agent 是 <!-- kaze:<目录名> -->）
+//   Kaze/项目/<文件夹名>.md        项目记忆：开头写着对应的文件夹路径，只在绑定了这个文件夹的对话里读进去，所有 Agent 共用
 // 每类都有字数上限，写满就拒绝，让 Agent（或复盘）自己整合，常驻上下文因此有上界。
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type { Journal } from '../vault/journal.ts';
 import type { Notes } from '../vault/notes.ts';
 import { KAZE_AREA, VaultError, type Vault } from '../vault/vault.ts';
@@ -17,7 +18,7 @@ export type Op =
   | { op: 'remove'; old: string };
 export type WriteMeta = { reason: string; tool: 'memory' | 'review' | 'rollover' | 'panel' | 'quick'; sessionId?: string | null; actor?: 'kaze' | 'user' };
 
-export const LIMITS = { persona: 600, about: 800, memory: 600, today: 300, dayLine: 60 } as const;
+export const LIMITS = { persona: 600, about: 800, memory: 600, today: 300, dayLine: 60, project: 1200 } as const;
 const DAY_START_HOUR = 4;
 
 const TEMPLATES: Record<Target, (agent: string) => string> = {
@@ -27,7 +28,38 @@ const TEMPLATES: Record<Target, (agent: string) => string> = {
     `# 人格\n\n名字：${agent}\n\n## 说话方式\n- 先给结论，再展开；没被要求时保持简短。\n- 用用户使用的语言回答。\n- 不确定的事直接说不确定，不编造。\n`,
 };
 const DEFAULT_SECTION: Record<Target, string> = { about: '基本', memory: '约定', persona: '说话方式' };
-export const TARGET_NAMES: Record<Target | 'today', string> = { about: '关于我', memory: '记忆', persona: '人格', today: '今天的近况' };
+export const TARGET_NAMES: Record<Target | 'today' | 'project', string> = { about: '关于我', memory: '记忆', persona: '人格', today: '今天的近况', project: '项目记忆' };
+
+/** 项目记忆放在这里，一个项目文件夹一篇 */
+export const PROJECTS_DIR = `${KAZE_AREA}/项目`;
+export const PROJECT_SECTIONS = ['约定', '决定', '注意', '进展'] as const;
+
+/**
+ * 项目记忆开头的 YAML：path 是对应的文件夹。用 JSON 的写法存（也是合法的 YAML），Windows 路径里的反斜杠和冒号不会出问题；
+ * 用户自己手改成不带引号的也认。
+ */
+const FRONT = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
+export function splitProject(md: string): { root: string | null; body: string } {
+  const m = FRONT.exec(md);
+  if (!m) return { root: null, body: md };
+  const line = /^path:\s*(.*)$/m.exec(m[1])?.[1].trim() ?? '';
+  let root: string | null = line || null;
+  if (root?.startsWith('"')) {
+    try { root = JSON.parse(root) as string; } catch { /* 引号没配对就按原文 */ }
+  } else if (root?.startsWith("'") && root.endsWith("'")) root = root.slice(1, -1);
+  return { root, body: md.slice(m[0].length).replace(/^\n+/, '') };
+}
+export function joinProject(root: string, body: string): string {
+  return `---\npath: ${JSON.stringify(root)}\n---\n\n${body.trim()}\n`;
+}
+/** 比较文件夹路径：macOS 和 Windows 不分大小写 */
+const samePath = (a: string, b: string) => {
+  const n = (p: string) => resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'linux' ? n(a) === n(b) : n(a).toLowerCase() === n(b).toLowerCase();
+};
+/** 条目数：以「- 」开头的行 */
+export const countItems = (md: string) => md.split('\n').filter((l) => /^\s*-\s+\S/.test(l)).length;
+const projectTemplate = (name: string) => `# ${name} 的项目记忆\n\n${PROJECT_SECTIONS.map((x) => `## ${x}\n`).join('\n')}`;
 
 /** 每日笔记里近况区块的标记。Kaze 自己沿用最早的写法，别的 Agent 带上目录名 */
 export type BlockMarks = { start: string; end: string; heading: string };
@@ -314,6 +346,75 @@ export class MemoryService {
     this.notes.reindexSoon(200);
   }
 
+  /** 所有项目记忆：笔记路径、对应的文件夹、字数和条数 */
+  projects(): { path: string; root: string; chars: number; items: number }[] {
+    const v = this.vault();
+    let notes: string[];
+    try {
+      notes = v.list(PROJECTS_DIR).notes.filter((n) => n.endsWith('.md'));
+    } catch {
+      return [];
+    }
+    return notes.flatMap((path) => {
+      const { root, body } = splitProject(v.read(path)?.text ?? '');
+      return root ? [{ path, root, chars: countChars(body), items: countItems(body) }] : [];
+    });
+  }
+
+  /** 这个文件夹的项目记忆在哪篇笔记：已经有就用它，没有就按文件夹名起一个不重名的 */
+  projectPath(root: string): string {
+    const found = this.projects().find((p) => samePath(p.root, root));
+    if (found) return found.path;
+    const name = basename(resolve(root)).replace(/[\\/:*?"<>|#^[\]]/g, '-').trim() || '项目';
+    const v = this.vault();
+    for (let i = 1; ; i++) {
+      const path = `${PROJECTS_DIR}/${i === 1 ? name : `${name} (${i})`}.md`;
+      if (!v.read(path)) return path;
+    }
+  }
+
+  /** 项目记忆的正文（不含开头的路径）；还没有就是空模板 */
+  readProject(root: string): { path: string; body: string; exists: boolean } {
+    const path = this.projectPath(root);
+    const note = this.vault().read(path);
+    return { path, body: note ? splitProject(note.text).body : projectTemplate(basename(resolve(root))), exists: !!note };
+  }
+
+  /** 改项目记忆，规则和 apply 一样：超过上限整体拒绝 */
+  applyProject(root: string, ops: Op[], meta: WriteMeta & { summary?: string }): { path: string; content: string; chars: number } {
+    const cur = this.readProject(root);
+    const after = applyOps(cur.body, ops, PROJECT_SECTIONS[0]);
+    const chars = countChars(after);
+    if (chars > LIMITS.project) {
+      throw new VaultError(
+        `项目记忆写满了（改后 ${chars} 字，上限 ${LIMITS.project} 字），这次没有写入。` +
+          `请在一次调用里先删掉或合并过时的条目（「进展」里做完的事优先删），再加新的。现有内容：\n\n${cur.body}`,
+      );
+    }
+    this.write(cur.path, joinProject(resolve(root), after), meta.summary ?? summarize('项目记忆', ops), meta);
+    return { path: cur.path, content: after, chars };
+  }
+
+  /** 文件夹挪了位置：把这篇项目记忆改成对应新的文件夹 */
+  relinkProject(path: string, root: string, meta: WriteMeta & { summary: string }) {
+    const note = this.vault().read(path);
+    if (!note || !path.startsWith(`${PROJECTS_DIR}/`)) throw new VaultError(`没有这篇项目记忆：${path}`);
+    const taken = this.projects().find((p) => p.path !== path && samePath(p.root, root));
+    if (taken) throw new VaultError(`这个文件夹已经有项目记忆了（${taken.path}），不能再关联一篇`);
+    this.write(path, joinProject(resolve(root), splitProject(note.text).body), meta.summary, meta);
+  }
+
+  /** 整篇替换项目记忆（记忆页里用户直接编辑、复盘时整理压缩） */
+  replaceProject(root: string, body: string, meta: WriteMeta & { summary: string }) {
+    const chars = countChars(body);
+    if (chars > LIMITS.project) throw new VaultError(`项目记忆最多 ${LIMITS.project} 字，现在 ${chars} 字`);
+    if (meta.actor !== 'user') {
+      const bad = screen(body);
+      if (bad) throw new VaultError(bad);
+    }
+    this.write(this.projectPath(root), joinProject(resolve(root), body), meta.summary, meta);
+  }
+
   /** 快速唤起「记一笔」：写进今天的日记，返回日记路径 */
   quickNote(text: string, now = new Date()): string {
     const path = this.dailyPath(dayKey(now));
@@ -334,7 +435,7 @@ export class MemoryService {
    * 会话开始时冻结的常驻上下文：人格 + 关于我 + 记忆 + 近况。
    * 会话进行中写入的记忆不会改这段文字，所以整段能命中缓存。
    */
-  snapshot(now = new Date()): { persona: string; memory: string } | null {
+  snapshot(now = new Date(), project?: string): { persona: string; memory: string } | null {
     if (!this.available) return null;
     const strip = (md: string) => md.replace(/^#\s.*\n+/, '').trim();
     const { today, days } = this.recent(now);
@@ -349,8 +450,17 @@ export class MemoryService {
         `### 关于用户（${this.path('about')}）\n${strip(this.read('about')) || '（还是空的）'}`,
         `### 你的记忆（${this.path('memory')}）\n${strip(this.read('memory')) || '（还是空的）'}`,
         `### 近况（每日笔记 ${this.dailyFolder()}/ 里的「${this.marks.heading.slice(4)}」区块）\n${recentLines.join('\n')}`,
+        ...(project ? [this.projectSnapshot(project, strip)] : []),
       ].join('\n\n'),
     };
+  }
+
+  private projectSnapshot(root: string, strip: (md: string) => string): string {
+    const p = this.readProject(root);
+    // 只剩几个空的节标题时也算空的
+    const body = strip(p.body);
+    const empty = !countChars(body);
+    return `### 项目记忆（${p.path}，只在这个文件夹的对话里有）\n${empty ? '（还是空的）' : body}`;
   }
 
   overview(now = new Date()) {
@@ -380,7 +490,7 @@ export class MemoryService {
 
   /** 这篇笔记是不是记忆文件（改动记录里用来归类） */
   isMemoryPath(path: string): boolean {
-    return path === this.path('about') || path.startsWith(`${KAZE_AREA}/Agents/`) || (existsSync(this.vault().root) && path.startsWith(`${this.dailyFolder()}/`));
+    return path === this.path('about') || path.startsWith(`${KAZE_AREA}/Agents/`) || path.startsWith(`${PROJECTS_DIR}/`) || (existsSync(this.vault().root) && path.startsWith(`${this.dailyFolder()}/`));
   }
 }
 

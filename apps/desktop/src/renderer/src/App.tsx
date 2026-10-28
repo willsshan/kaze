@@ -37,6 +37,8 @@ const anyKey = () => api.providers().then((r) => r.providers.some((p) => p.hasKe
 
 export function App() {
   const [view, setView] = useState<View>('chat');
+  /** 从对话标题栏的「项目记忆」点进记忆页时，直接打开这个文件夹的那篇 */
+  const [memoryProject, setMemoryProject] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
   /** 正在改名的对话 */
@@ -306,7 +308,7 @@ export function App() {
         settingsTip={coreError ? '后台未连接' : notes?.path ? `后台运行中 · 已索引 ${notes.notes} 篇笔记` : '后台运行中'}
         settingsBad={!!coreError}
         onSwitch={(id) => void switchAgent(id)}
-        onView={setView}
+        onView={(v) => { setMemoryProject(null); setView(v); }}
         onNew={() => setAgentDialog({ agent: null })}
         onEdit={(a) => setAgentDialog({ agent: a })}
         onImport={() => void importCard()}
@@ -442,6 +444,7 @@ export function App() {
                 onTurnDone={() => { void refreshSessions(); void refreshNotes(); }}
                 focus={focus?.sessionId === current ? focus : null}
                 onFocusDone={() => setFocus(null)}
+                onOpenProjectMemory={(root) => { setMemoryProject(root); setView('memory'); }}
               />
             ) : group ? (
               <div className="empty">
@@ -463,7 +466,7 @@ export function App() {
               ))}
             </section>
           </div>
-        ) : <Memory key={agentId} agent={agent} onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />)}
+        ) : <Memory key={agentId} agent={agent} project={memoryProject} onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />)}
         {view === 'reminders' && <Reminders agents={agents} agentId={agentId} onOpenSession={(id) => void openSession(id)} />}
         {view === 'servers' && <ServersPage onNewChat={(id) => void newChat(undefined, id)} onOpenSession={(id) => void openSession(id)} onChanged={refreshServers} />}
         {view === 'extensions' && <Extensions />}
@@ -590,11 +593,13 @@ function Welcome({ onPick, folder, agent }: { onPick?: (text: string) => void; f
   );
 }
 
-function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted }: {
+function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory }: {
   /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字）；group：这是群聊话题 */
   sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
   focus?: SearchTarget | null; onFocusDone?: () => void;
   onGroupChanged?: () => void; onOpenMember?: (id: string) => void; onGroupDeleted?: () => void;
+  /** 标题栏的「项目记忆」：到记忆页打开这个文件夹的那篇 */
+  onOpenProjectMemory?: (root: string) => void;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   // 消息、是否在回答、出错、待确认的操作放在对话页外面：切走时这一轮在后台接着跑
@@ -938,6 +943,18 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
             >
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
               {folderName(detail.workspace)}{detail.workspaceMissing && '（不见了）'}
+            </button>
+          )}
+          {detail?.project && (
+            <button
+              className={`chip-btn ${detail.project.items ? '' : 'quiet'}`}
+              title={detail.project.items
+                ? `这个文件夹的项目记忆（${detail.project.path}）：在这里开的对话都会读到，所有 Agent 共用。点一下查看和修改`
+                : `这个文件夹还没有项目记忆。Kaze 会把这个项目的约定、方案、踩过的坑和进展记到 ${detail.project.path}`}
+              onClick={() => onOpenProjectMemory?.(detail.project!.root)}
+            >
+              <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M5 3.5h8.5A1.5 1.5 0 0 1 15 5v11.5H6.5A1.5 1.5 0 0 1 5 15Z" /><path d="M5 15a1.5 1.5 0 0 1 1.5-1.5H15M8 7h4" /></svg>
+              项目记忆{detail.project.items ? ` · ${detail.project.items} 条` : ''}
             </button>
           )}
           {changes.length > 0 && (

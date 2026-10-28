@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -6,8 +6,10 @@ import { Store } from '../src/store.ts';
 import { Vault } from '../src/vault/vault.ts';
 import { Journal } from '../src/vault/journal.ts';
 import type { Notes } from '../src/vault/notes.ts';
-import { MemoryService, applyOps, countChars, dayKey, parseBlock, screen, shiftDay, upsertBlock, renderBlock } from '../src/memory/memory.ts';
-import { parseJson, renderTranscript } from '../src/memory/background.ts';
+import { MemoryService, applyOps, countChars, dayKey, parseBlock, screen, shiftDay, splitProject, upsertBlock, renderBlock } from '../src/memory/memory.ts';
+import { residentNote } from '../src/agent/tools.ts';
+import { Background, parseJson, renderTranscript } from '../src/memory/background.ts';
+import type { ModelGateway } from '../src/llm/gateway.ts';
 import { buildSystemPrompt } from '../src/agent/prompt.ts';
 
 function setup() {
@@ -121,5 +123,151 @@ describe('快速唤起记一笔', () => {
     expect(a).toBe('# 2026-10-18\n\n今天的想法\n\n## 速记\n\n- 11:00 买牛奶\n\n<!-- kaze -->\n- 做了 A\n<!-- /kaze -->\n');
     const b = addQuickNote(a, '2026-10-18', '第二条\n换行', '12:00');
     expect(b).toContain('- 11:00 买牛奶\n- 12:00 第二条 换行\n\n<!-- kaze -->');
+  });
+});
+
+describe('项目记忆', () => {
+  const meta = { reason: 'r', tool: 'memory' as const };
+
+  it('按文件夹存一篇，开头记着路径；同名文件夹各用各的', () => {
+    const { memory, root } = setup();
+    const a = join(root, '..', 'code', 'shop');
+    const b = join(root, '..', 'old', 'shop');
+    const r = memory.applyProject(a, [{ op: 'add', text: '测试用 npm test' }, { op: 'add', section: '进展', text: '在做结账页' }], meta);
+    expect(r.path).toBe('Kaze/项目/shop.md');
+    const md = readFileSync(join(root, 'Kaze', '项目', 'shop.md'), 'utf-8');
+    expect(splitProject(md).root).toBe(a);
+    expect(md).toContain('## 约定\n\n- 测试用 npm test');
+    expect(md).toContain('## 进展\n\n- 在做结账页');
+    // 另一个也叫 shop 的文件夹：不串
+    expect(memory.readProject(b)).toMatchObject({ path: 'Kaze/项目/shop (2).md', exists: false });
+    memory.applyProject(b, [{ op: 'add', text: '这个是旧版' }], meta);
+    expect(memory.readProject(a).body).not.toContain('旧版');
+    expect(memory.projects().map((p) => p.path).sort()).toEqual(['Kaze/项目/shop (2).md', 'Kaze/项目/shop.md']);
+  });
+
+  it('只有带上文件夹的快照里才有项目记忆', () => {
+    const { memory, root } = setup();
+    const dir = join(root, '..', 'code', 'shop');
+    expect(memory.snapshot(new Date(), dir)!.memory).toMatch(/### 项目记忆（Kaze\/项目\/shop\.md[^）]*）\n（还是空的）/);
+    memory.applyProject(dir, [{ op: 'add', section: '注意', text: '别动 legacy/ 目录' }], meta);
+    expect(memory.snapshot(new Date(), dir)!.memory).toContain('- 别动 legacy/ 目录');
+    expect(memory.snapshot(new Date())!.memory).not.toContain('项目记忆');
+    expect(memory.snapshot(new Date(), join(root, '..', 'other'))!.memory).not.toContain('legacy');
+  });
+
+  it('用户手改了路径（文件夹挪了位置）也认；写满整体拒绝；不记密钥', () => {
+    const { memory, root } = setup();
+    const moved = join(root, '..', 'new-home', 'shop');
+    mkdirSync(join(root, 'Kaze', '项目'), { recursive: true });
+    writeFileSync(join(root, 'Kaze', '项目', 'shop.md'), `---\npath: ${moved}\n---\n\n# shop 的项目记忆\n\n## 约定\n- 用 pnpm\n`);
+    expect(memory.readProject(moved)).toMatchObject({ path: 'Kaze/项目/shop.md', exists: true });
+    expect(memory.readProject(moved).body).toContain('- 用 pnpm');
+    expect(() => memory.applyProject(moved, [{ op: 'add', text: '很长的一条'.repeat(300) }], meta)).toThrow(/写满了[\s\S]*用 pnpm/);
+    expect(() => memory.applyProject(moved, [{ op: 'add', text: '数据库密码：hunter2' }], meta)).toThrow(/密码/);
+    expect(memory.isMemoryPath('Kaze/项目/shop.md')).toBe(true);
+  });
+
+  it('文件夹挪了位置：重新关联到新文件夹，内容不变；新文件夹已经有一篇就拒绝', () => {
+    const { memory, root } = setup();
+    const meta2 = { reason: 'r', tool: 'panel' as const, actor: 'user' as const, summary: 's' };
+    const old = join(root, '..', 'old', 'shop');
+    const now = join(root, '..', 'new', 'shop');
+    memory.applyProject(old, [{ op: 'add', text: '用 pnpm' }], meta);
+    expect(memory.projects()).toMatchObject([{ path: 'Kaze/项目/shop.md', root: old, items: 1 }]);
+    memory.relinkProject('Kaze/项目/shop.md', now, meta2);
+    expect(memory.readProject(now)).toMatchObject({ path: 'Kaze/项目/shop.md', exists: true });
+    expect(memory.readProject(now).body).toContain('- 用 pnpm');
+    const other = join(root, '..', 'other');
+    memory.applyProject(other, [{ op: 'add', text: '别的项目' }], meta);
+    expect(() => memory.relinkProject('Kaze/项目/other.md', now, meta2)).toThrow(/已经有项目记忆/);
+  });
+
+  it('不能绕过 memory 工具直接改', () => {
+    expect(residentNote('Kaze/项目/shop.md')).toMatch(/项目记忆/);
+    expect(residentNote('Kaze/Inbox/shop.md')).toBeNull();
+  });
+
+  it('绑了文件夹的对话才有 project 的规矩', () => {
+    const ws = { root: '/x/shop', name: 'shop', shell: 'zsh' };
+    expect(buildSystemPrompt({ vaultConnected: true, webSearch: false, workspace: ws })).toContain('→ project');
+    expect(buildSystemPrompt({ vaultConnected: true, webSearch: false })).not.toContain('→ project');
+  });
+});
+
+describe('后台复盘：绑定文件夹的对话分流到项目记忆', () => {
+  /** 假的小模型：按顺序给出回复，记下每次收到的系统提示词和内容 */
+  function fakeGateway(...replies: string[]) {
+    const calls: { system: string; user: string }[] = [];
+    const gateway = {
+      resolve: () => ({ provider: 'fake', id: 'small' }),
+      apiKey: () => 'k',
+      record: () => {},
+      models: {
+        completeSimple: async (_m: unknown, ctx: { systemPrompt: string; messages: { content: string }[] }) => {
+          calls.push({ system: ctx.systemPrompt, user: ctx.messages[0].content });
+          return { content: [{ type: 'text', text: replies[Math.min(calls.length - 1, replies.length - 1)] }], stopReason: 'stop' };
+        },
+      },
+    } as unknown as ModelGateway;
+    return { gateway, calls };
+  }
+  const chat = (store: Store, id: string) =>
+    store.appendMessages(id, [
+      { role: 'user', content: '以后这个项目测试都用 pnpm test，我喜欢回答简短一点', timestamp: 0 },
+      { role: 'assistant', content: [{ type: 'text', text: '好的' }], timestamp: 0 } as never,
+    ] as never, 0);
+
+  it('项目的写进项目记忆，用户偏好照旧进关于我；项目说明一起给小模型看', async () => {
+    const { memory, store, root } = setup();
+    const proj = join(root, '..', 'code', 'shop');
+    mkdirSync(proj, { recursive: true });
+    writeFileSync(join(proj, 'AGENTS.md'), '用 TypeScript 写\n');
+    const id = store.createSession('kaze', '改结账页', proj).id;
+    chat(store, id);
+    const { gateway, calls } = fakeGateway(JSON.stringify({
+      about: [{ op: 'add', section: '偏好', text: '喜欢简短的回答' }],
+      memory: [],
+      today: [{ op: 'add', text: '在 shop 里改结账页' }],
+      project: [{ op: 'add', section: '约定', text: '测试用 pnpm test' }, { op: 'add', section: '乱写的节', text: '结账页用新的支付组件' }],
+    }));
+    await new Background({ store, gateway, memory }).review(id);
+    expect(calls[0].system).toContain('project（这个对话绑定的项目文件夹「shop」');
+    expect(calls[0].system).toContain('「shop」这个项目的约定、方案、进展一律不写进 about');
+    expect(calls[0].user).toContain('【现有 project】');
+    expect(calls[0].user).toContain('【项目说明 AGENTS.md（已经写了的不用再记）】\n用 TypeScript 写');
+    const body = memory.readProject(realpathSync(proj)).body;
+    expect(body).toContain('## 约定\n\n- 测试用 pnpm test\n- 结账页用新的支付组件');
+    expect(memory.read('about')).toContain('喜欢简短的回答');
+    expect(memory.read('memory')).not.toContain('pnpm');
+    expect(memory.recent().today.items).toContain('在 shop 里改结账页');
+  });
+
+  it('没绑文件夹的对话：提示词里没有 project，小模型硬给了也不写', async () => {
+    const { memory, store } = setup();
+    const id = store.createSession('kaze', '闲聊').id;
+    chat(store, id);
+    const { gateway, calls } = fakeGateway(JSON.stringify({ about: [], memory: [], today: [], project: [{ op: 'add', text: '不该写' }] }));
+    await new Background({ store, gateway, memory }).review(id);
+    expect(calls[0].system).not.toContain('project');
+    expect(memory.projects()).toEqual([]);
+  });
+
+  it('项目记忆写满了：让小模型整理成一篇再写回去', async () => {
+    const { memory, store, root } = setup();
+    const proj = join(root, '..', 'code', 'shop');
+    mkdirSync(proj, { recursive: true });
+    const real = realpathSync(proj);
+    memory.applyProject(real, Array.from({ length: 10 }, (_, i) => ({ op: 'add' as const, section: '进展', text: `第 ${i} 件做完的事`.padEnd(110, '。') })), { reason: 'r', tool: 'memory' });
+    const id = store.createSession('kaze', '继续', proj).id;
+    chat(store, id);
+    const { gateway, calls } = fakeGateway(
+      JSON.stringify({ about: [], memory: [], today: [], project: [{ op: 'add', section: '约定', text: '测试用 pnpm test'.padEnd(200, '。') }] }),
+      '# shop 的项目记忆\n\n## 约定\n\n- 测试用 pnpm test\n\n## 进展\n\n- 第 9 件还在做\n',
+    );
+    await new Background({ store, gateway, memory }).review(id);
+    expect(calls[1].system).toContain('「进展」里已经做完的事直接删掉');
+    expect(memory.readProject(real).body).toBe('# shop 的项目记忆\n\n## 约定\n\n- 测试用 pnpm test\n\n## 进展\n\n- 第 9 件还在做\n');
+    expect(splitProject(readFileSync(join(root, 'Kaze', '项目', 'shop.md'), 'utf-8')).root).toBe(real);
   });
 });

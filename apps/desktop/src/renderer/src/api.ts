@@ -34,7 +34,14 @@ export type MemoryOverview =
       resident: { persona: number; about: number; memory: number; recent: number; budget: number };
       recentChanges: JournalEntry[];
     };
-export type SessionDetail = Omit<Session, 'server'> & { server: SessionServer | null; model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null }; group?: Group };
+export type SessionDetail = Omit<Session, 'server'> & {
+  server: SessionServer | null; model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null }; group?: Group;
+  /** 绑定的文件夹的项目记忆：在哪篇笔记、有几条 */
+  project: { root: string; path: string; items: number } | null;
+};
+/** 一个项目文件夹的项目记忆；missing：对应的文件夹不见了（挪走、改名或删掉） */
+export type ProjectMemory = { path: string; root: string; chars: number; items: number; limit: number; missing: boolean };
+export type ProjectMemoryDetail = ProjectMemory & { body: string; exists: boolean };
 /** 群：带上有几个话题、群公告的位置 */
 export type Group = GroupInfo & { topics: number; noticePath: string | null };
 export type { GroupMode };
@@ -145,6 +152,10 @@ export const api = {
   memory: (agent: string) => json<MemoryOverview>(`/memory?agent=${encodeURIComponent(agent)}`),
   saveMemory: (agent: string, target: MemoryTarget, content: string) => json<{ ok: boolean }>(`/memory/${target}?agent=${encodeURIComponent(agent)}`, { method: 'PUT', body: JSON.stringify({ content }) }),
   reviewNow: () => json<{ ok: boolean }>('/memory/review', { method: 'POST', body: '{}' }),
+  projectMemories: () => json<ProjectMemory[]>('/memory/projects'),
+  projectMemory: (root: string) => json<ProjectMemoryDetail>(`/memory/project?root=${encodeURIComponent(root)}`),
+  saveProjectMemory: (root: string, content: string) => json<{ ok: boolean }>('/memory/project', { method: 'PUT', body: JSON.stringify({ root, content }) }),
+  relinkProjectMemory: (path: string, root: string) => json<{ ok: boolean }>('/memory/project/relink', { method: 'POST', body: JSON.stringify({ path, root }) }),
   schedules: () => json<ScheduleView[]>('/schedules'),
   parseSchedule: (text: string) => json<{ parsed: ParsedSchedule | null }>('/schedules/parse', { method: 'POST', body: JSON.stringify({ text }) }),
   addSchedule: (b: { kind: 'remind' | 'task'; title: string; prompt: string | null; repeat: Repeat; agent?: string }) =>

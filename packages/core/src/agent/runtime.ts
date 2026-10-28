@@ -188,6 +188,8 @@ export class Runtime {
         workspace = null;
       }
     }
+    // 项目记忆跟着绑定的文件夹走：只有绑了文件夹（而且文件夹还在）的对话才读、才能记
+    const project = session?.workspace && workspace ? workspace.root : undefined;
     const skills = this.deps.skills?.active() ?? [];
     const tools = buildTools({
       sessionId,
@@ -204,6 +206,7 @@ export class Runtime {
       skills: this.deps.skills,
       schedules: this.deps.schedules,
       unattended: () => live.unattended,
+      project,
     })
       .concat(workspace && this.deps.changes ? workspaceTools({
         sessionId, workspace, changes: this.deps.changes, confirm, protect: (abs) => this.protectedInVault(abs),
@@ -242,7 +245,7 @@ export class Runtime {
             ? server ? { name: server.name, address: `${server.user ? `${server.user}@` : ''}${server.host}${server.port !== 22 ? `:${server.port}` : ''}`, env: server.env } : { name: '已删除的服务器', address: '', env: 'prod', missing: true }
             : undefined,
           group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo) ?? undefined : undefined,
-        }, this.snapshot(sessionId, day, memory)),
+        }, this.snapshot(sessionId, day, memory, project)),
         tools,
         model,
         thinkingLevel: this.gateway.clampThinking(model, (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel),
@@ -275,12 +278,12 @@ export class Runtime {
    * 常驻记忆快照：同一个会话在同一天里只取一次并存进库，Core 重启也不变，
    * 这样系统提示词前缀一直相同，能命中缓存。过了凌晨 4 点再聊，就换成新的一天的快照。
    */
-  private snapshot(sessionId: string, day: string, memory: MemoryService): Snapshot | null {
+  private snapshot(sessionId: string, day: string, memory: MemoryService, project?: string): Snapshot | null {
     const saved = this.store.getSnapshot(sessionId);
     if (saved.snapshot && saved.day === day) return JSON.parse(saved.snapshot) as Snapshot;
     let snap: Snapshot | null = null;
     try {
-      snap = memory.snapshot();
+      snap = memory.snapshot(new Date(), project);
     } catch {
       // 读不到记忆文件时先不带记忆，不影响对话
     }

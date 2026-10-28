@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
 import { isMac } from './platform.ts';
-import { api, formatTokens, type Agent, type MemoryOverview, type MemoryTarget } from './api.ts';
+import { api, formatTokens, type Agent, type MemoryOverview, type MemoryTarget, type ProjectMemory, type ProjectMemoryDetail } from './api.ts';
+import { folderName } from './workspace.tsx';
 import { changeLabel, dayLabel, time } from './pages.tsx';
 
-type Tab = 'about' | 'memory' | 'recent' | 'persona';
-const TABS: Record<Tab, string> = { about: '关于我', memory: '记忆', recent: '近况', persona: '人格' };
+type Tab = 'about' | 'memory' | 'recent' | 'persona' | 'project';
+const TABS: Record<Tab, string> = { about: '关于我', memory: '记忆', recent: '近况', persona: '人格', project: '项目' };
 const NOTES: Record<MemoryTarget, string> = { about: '所有 Agent 共享', memory: '工作约定、环境信息', persona: '名字和说话方式' };
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
 
-/** agent：看哪个 Agent 的记忆（人格、记忆、近况是它自己的，「关于我」大家共享） */
-export function Memory({ agent, onOpenJournal, onGoSettings }: { agent?: Agent; onOpenJournal: () => void; onGoSettings: () => void }) {
+/**
+ * agent：看哪个 Agent 的记忆（人格、记忆、近况是它自己的，「关于我」和项目记忆大家共享）；
+ * project：从对话标题栏点进来时直接打开这个文件夹的项目记忆
+ */
+export function Memory({ agent, project, onOpenJournal, onGoSettings }: { agent?: Agent; project?: string | null; onOpenJournal: () => void; onGoSettings: () => void }) {
   const agentId = agent?.id ?? 'kaze';
   const who = agent?.name ?? 'Kaze';
   const [data, setData] = useState<MemoryOverview | null>(null);
-  const [tab, setTab] = useState<Tab>('about');
+  const [tab, setTab] = useState<Tab>(project ? 'project' : 'about');
+  useEffect(() => { if (project) setTab('project'); }, [project]);
   const [error, setError] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
@@ -73,8 +78,15 @@ export function Memory({ agent, onOpenJournal, onGoSettings }: { agent?: Agent; 
           {error && <p className="error">{error}</p>}
           {tab === 'recent' ? (
             <Recent data={data} />
+          ) : tab === 'project' ? (
+            <Projects initial={project ?? null} onChanged={reload} />
           ) : (
-            <Editor key={tab} agentId={agentId} target={tab} file={data.files[tab]} onSaved={reload} />
+            <Editor
+              key={tab}
+              file={data.files[tab]}
+              note={NOTES[tab]}
+              save={async (text) => { await api.saveMemory(agentId, tab, text); await reload(); }}
+            />
           )}
         </div>
         <aside className="memory-side">
@@ -106,18 +118,23 @@ export function Memory({ agent, onOpenJournal, onGoSettings }: { agent?: Agent; 
   );
 }
 
-function Editor({ agentId, target, file, onSaved }: { agentId: string; target: MemoryTarget; file: { path: string; content: string; chars: number; limit: number }; onSaved: () => Promise<void> }) {
+function Editor({ file, note, save, title }: {
+  file: { path: string; content: string; limit: number };
+  note: string;
+  save: (text: string) => Promise<void>;
+  /** 标题，不给就用文件名 */
+  title?: string;
+}) {
   const [text, setText] = useState(file.content);
   const [msg, setMsg] = useState<string | null>(null);
   const dirty = text !== file.content;
   const chars = Array.from(text.split('\n').filter((l) => l.trim() && !/^#{1,6}\s/.test(l)).join('')).length;
   const over = chars > file.limit;
 
-  const save = async () => {
+  const onSave = async () => {
     setMsg(null);
     try {
-      await api.saveMemory(agentId, target, text);
-      await onSaved();
+      await save(text);
       setMsg('已保存，从下一次对话开始生效。');
     } catch (e) {
       setMsg((e as Error).message);
@@ -127,8 +144,8 @@ function Editor({ agentId, target, file, onSaved }: { agentId: string; target: M
   return (
     <>
       <div className="file-head">
-        <strong>{file.path.split('/').at(-1)}</strong>
-        <span className="muted small">{NOTES[target]}</span>
+        <strong>{title ?? file.path.split('/').at(-1)}</strong>
+        <span className="muted small">{note}</span>
         <span className="spacer" />
         <div className={`bar ${over ? 'over' : ''}`}><span style={{ width: `${Math.min(100, (chars / file.limit) * 100)}%` }} /></div>
         <span className={`small ${over ? 'error' : 'muted'}`}>{chars} / {file.limit} 字</span>
@@ -138,10 +155,94 @@ function Editor({ agentId, target, file, onSaved }: { agentId: string; target: M
         <span className="muted small">{msg ?? '可以直接编辑，保存后从下一次对话开始生效'}</span>
         <div className="actions">
           {dirty && <button className="btn-outline" onClick={() => setText(file.content)}>还原</button>}
-          <button className="btn-primary" disabled={!dirty || over} onClick={() => void save()}>保存</button>
+          <button className="btn-primary" disabled={!dirty || over} onClick={() => void onSave()}>保存</button>
         </div>
       </div>
     </>
+  );
+}
+
+/**
+ * 项目记忆：一个项目文件夹一篇，只在绑定了这个文件夹的对话里读进去，所有 Agent 共用。
+ * 左边一列是有记忆的项目（从对话点进来的文件夹还没有记忆也列上），右边编辑选中的那篇。
+ */
+function Projects({ initial, onChanged }: { initial: string | null; onChanged: () => Promise<void> }) {
+  const [list, setList] = useState<ProjectMemory[] | null>(null);
+  const [root, setRoot] = useState<string | null>(initial);
+  const [detail, setDetail] = useState<ProjectMemoryDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadList = useCallback(async () => {
+    const l = await api.projectMemories();
+    setList(l);
+    setRoot((r) => r ?? l[0]?.root ?? null);
+  }, []);
+  useEffect(() => { void loadList().catch((e: Error) => setError(e.message)); }, [loadList]);
+  useEffect(() => { if (initial) setRoot(initial); }, [initial]);
+  const loadDetail = useCallback(async () => {
+    if (!root) return setDetail(null);
+    setDetail(await api.projectMemory(root));
+  }, [root]);
+  useEffect(() => { void loadDetail().catch((e: Error) => setError(e.message)); }, [loadDetail]);
+
+  if (!list) return error ? <p className="error">{error}</p> : null;
+  // 从对话点进来、还没记过东西的文件夹，也放进列表里
+  const items: ProjectMemory[] = root && !list.some((p) => p.root === root) && detail && detail.root === root ? [detail, ...list] : list;
+  if (!items.length) {
+    return (
+      <div className="project-empty">
+        <p>还没有项目记忆。</p>
+        <p className="muted">在「新对话」旁边点文件夹图标、选一个项目文件夹开始干活，Kaze 会把这个项目的约定、定下的方案、踩过的坑和进展记在这里。只有在这个文件夹里的对话才会读到，离开就不带；所有 Agent 共用同一份。</p>
+      </div>
+    );
+  }
+
+  const after = async () => { await Promise.all([loadList(), loadDetail(), onChanged()]); };
+  const relink = async (p: ProjectMemoryDetail) => {
+    setError(null);
+    const next = await window.kaze.pickFolder(`「${folderName(p.root)}」现在在哪个文件夹？`);
+    if (!next) return;
+    try {
+      await api.relinkProjectMemory(p.path, next);
+      setRoot(next);
+      await after();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  return (
+    <div className="projects">
+      <div className="project-list" role="listbox" aria-label="项目">
+        {items.map((p) => (
+          <button key={p.root} role="option" aria-selected={p.root === root} className={`project-row ${p.root === root ? 'on' : ''}`} title={p.root} onClick={() => setRoot(p.root)}>
+            <span className="project-row-name">{folderName(p.root)}</span>
+            <span className="muted small">{p.missing ? <span className="error">文件夹不见了</span> : p.items ? `${p.items} 条` : '还是空的'}</span>
+          </button>
+        ))}
+      </div>
+      <div className="project-detail">
+        {error && <p className="error">{error}</p>}
+        {detail && (
+          <>
+            <div className="project-where">
+              <span className="muted small" title={detail.root}>{home(detail.root)}</span>
+              <span className="spacer" />
+              {!detail.missing && <button className="link small" onClick={() => void window.kaze.openFolder(detail.root)}>打开文件夹</button>}
+              {detail.exists && <button className="link small" onClick={() => void relink(detail)}>{detail.missing ? '找到它现在的位置…' : '换成别的文件夹…'}</button>}
+            </div>
+            {detail.missing && <p className="project-missing small">这个文件夹挪走、改名或删掉了，在新位置开的对话读不到这份记忆。点「找到它现在的位置」重新关联。</p>}
+            <Editor
+              key={detail.path + detail.root}
+              file={{ path: detail.path, content: detail.body, limit: detail.limit }}
+              title={detail.path.split('/').at(-1)}
+              note="只在这个文件夹的对话里读进去 · 所有 Agent 共用"
+              save={async (text) => { await api.saveProjectMemory(detail.root, text); await after(); }}
+            />
+          </>
+        )}
+      </div>
+    </div>
   );
 }
 

@@ -593,6 +593,28 @@ code { font-size: 12px; background: var(--surface); padding: 3px 8px; border-rad
 .side-title { font-weight: 600; margin-top: 8px; }
 .change { border-bottom: 1px solid var(--border); padding-bottom: 10px; display: flex; flex-direction: column; gap: 4px; }
 .change-meta { display: flex; justify-content: space-between; align-items: center; }
+/* 记忆页「项目」：上面一排项目，下面编辑选中的那篇 */
+.projects { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.project-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.project-row { display: inline-flex; align-items: baseline; gap: 6px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border); background: color-mix(in srgb, var(--card) 50%, transparent); max-width: 260px; transition: background .15s, border-color .15s; }
+.project-row:hover { background: var(--card); }
+.project-row.on { background: var(--card); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.project-row-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-row.on .project-row-name { color: var(--accent); }
+.project-row .small { white-space: nowrap; }
+.project-detail { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.project-detail .file-head > * { white-space: nowrap; }
+.project-detail .file-head > .muted:not(:last-child) { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.project-detail .file-head > :last-child { flex-shrink: 0; }
+.project-detail .memory-text { min-height: 240px; }
+.project-where { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.project-where > .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-where .link { margin-left: 0; flex-shrink: 0; white-space: nowrap; }
+.project-missing { margin: 0; padding: 8px 12px; border-radius: 10px; background: var(--warn-soft); color: var(--warn); }
+.project-empty { max-width: 560px; line-height: 1.8; }
+.project-empty p { margin: 0 0 6px; }
+.chip-btn.quiet { color: var(--muted); }
+.chip-btn.quiet svg { color: var(--muted); }
 .recent-box { border: 1px solid var(--border); background: var(--card); border-radius: 14px; padding: 12px 16px; line-height: 1.8; }
 .recent-box ul { margin: 0; padding-left: 20px; }
 .day-row { display: flex; gap: 16px; }

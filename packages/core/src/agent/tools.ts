@@ -8,7 +8,7 @@ import { sha256, unifiedDiff, type Journal } from '../vault/journal.ts';
 import { INBOX, KAZE_AREA, VaultError, type Vault } from '../vault/vault.ts';
 import { fetchPage, tavilySearch, urlPayload } from '../web/web.ts';
 import type { ApprovalRequest } from './approvals.ts';
-import { TARGET_NAMES, blockMarks, type MemoryService, type Op } from '../memory/memory.ts';
+import { LIMITS, PROJECTS_DIR, TARGET_NAMES, blockMarks, type MemoryService, type Op } from '../memory/memory.ts';
 import { parseSkill, renderSkill, SKILLS_DIR, type Skills } from '../skills/skills.ts';
 import { parseLocal, repeatText, whenText, type Repeat, type Scheduler } from '../schedule/schedule.ts';
 import { describeWorkspaceTool } from '../workspace/tools.ts';
@@ -31,6 +31,8 @@ export type ToolContext = {
   agentId?: string;
   /** 定时任务自己在跑（用户不在场）时为 true：不让它再建新的定时任务 */
   unattended?: () => boolean;
+  /** 这个对话绑定的工作文件夹：有它才能记项目记忆 */
+  project?: string;
 };
 
 const READ_LIMIT = 12_000;
@@ -204,11 +206,12 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       label: '记忆',
       description:
         '修改常驻记忆（每次对话都会带上的那几篇笔记）。target：about=关于用户（800 字内），memory=工作约定和环境（600 字内），' +
-        'today=今天的近况（300 字内），persona=你的名字和说话方式（600 字内）。' +
-        'ops 里可以有多步：add 新增一条（about 可选 section：基本 / 偏好 / 长期情况），replace 把含 old 的那条换成 text，remove 删掉含 old 的那条。' +
+        'today=今天的近况（300 字内），persona=你的名字和说话方式（600 字内），' +
+        `project=当前工作文件夹的项目记忆（${LIMITS.project} 字内，只有绑定了文件夹的对话能用）。` +
+        'ops 里可以有多步：add 新增一条（about 可选 section：基本 / 偏好 / 长期情况；project 可选 section：约定 / 决定 / 注意 / 进展），replace 把含 old 的那条换成 text，remove 删掉含 old 的那条。' +
         '写满时整次拒绝并返回现有内容，请在同一次调用里删旧加新。',
       parameters: Type.Object({
-        target: Type.Union([Type.Literal('about'), Type.Literal('memory'), Type.Literal('today'), Type.Literal('persona')]),
+        target: Type.Union([Type.Literal('about'), Type.Literal('memory'), Type.Literal('today'), Type.Literal('persona'), Type.Literal('project')]),
         ops: Type.Array(
           Type.Object({
             op: Type.Union([Type.Literal('add'), Type.Literal('replace'), Type.Literal('remove')]),
@@ -235,6 +238,12 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
           return { op: 'remove', old: o.old };
         });
         const meta = { reason, tool: 'memory' as const, sessionId: ctx.sessionId };
+        if (target === 'project') {
+          if (!ctx.project) throw new VaultError('这个对话没有绑定工作文件夹，没有项目记忆。和具体项目无关的约定记到 memory。');
+          const r = ctx.memory.applyProject(ctx.project, parsed, meta);
+          ctx.onWrite();
+          return text(`已更新项目记忆（${r.path}，${r.chars} 字）。以后在这个文件夹里开的对话都会带上；用户可以在「记忆」面板查看或撤销。`, { target });
+        }
         if (target === 'today') {
           const d = ctx.memory.applyDay(parsed, meta);
           ctx.onWrite();
@@ -399,6 +408,7 @@ export function residentNote(rel: string): string | null {
   const r = rel.toLowerCase();
   const area = KAZE_AREA.toLowerCase();
   if (r === `${area}/关于我.md` || r.startsWith(`${area}/agents/`)) return `${rel} 是常驻记忆，不能用 write_note / edit_note 改，请用 memory 工具。`;
+  if (r.startsWith(`${PROJECTS_DIR.toLowerCase()}/`)) return `${rel} 是项目记忆，不能用 write_note / edit_note 改，请在绑定了这个文件夹的对话里用 memory 工具（target=project）。`;
   if (r.startsWith(`${SKILLS_DIR.toLowerCase()}/`) && /\/skill\.md$/.test(r)) return `${rel} 是技能说明，不能用 write_note / edit_note 改，请用 skill 工具。`;
   return null;
 }
