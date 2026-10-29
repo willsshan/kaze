@@ -38,6 +38,8 @@ export type SessionDetail = Omit<Session, 'server'> & {
   server: SessionServer | null; model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null }; group?: Group;
   /** 绑定的文件夹的项目记忆：在哪篇笔记、有几条 */
   project: { root: string; path: string; items: number } | null;
+  /** 连着笔记文件夹才有记忆可带：欢迎页上才给「不带记忆」的开关 */
+  memoryAvailable: boolean;
 };
 /** 一个项目文件夹的项目记忆；missing：对应的文件夹不见了（挪走、改名或删掉） */
 export type ProjectMemory = { path: string; root: string; chars: number; items: number; limit: number; missing: boolean };
@@ -128,6 +130,8 @@ export const api = {
   endRelay: (sessionId: string, seq: number) => json<{ ok: boolean }>(`/sessions/${sessionId}/relay/${seq}/end`, { method: 'POST', body: '{}' }),
   deleteAgent: (id: string) => json<{ ok: boolean; folder: string }>(`/agents/${id}`, { method: 'DELETE' }),
   deleteSession: (id: string) => json<{ ok: boolean }>(`/sessions/${id}`, { method: 'DELETE' }),
+  /** 带不带记忆：只在还没聊过的时候能换 */
+  setSessionMemory: (id: string, off: boolean) => json<{ ok: boolean; memoryOff: boolean }>(`/sessions/${id}/memory`, { method: 'PUT', body: JSON.stringify({ off }) }),
   renameSession: (id: string, title: string) => json<{ ok: boolean; title: string }>(`/sessions/${id}/title`, { method: 'PUT', body: JSON.stringify({ title }) }),
   setApproval: (id: string, mode: ApprovalMode) => json<{ ok: boolean }>(`/sessions/${id}/approval`, { method: 'PUT', body: JSON.stringify({ mode }) }),
   changes: (id: string) => json<ChangeSummary[]>(`/sessions/${id}/changes`),

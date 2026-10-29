@@ -40,6 +40,14 @@ export const SUGGESTIONS = [
   '看看下载文件夹里最近都存了些什么',
 ];
 
+/** 不带记忆的对话：去掉要靠记忆的那几句 */
+export const NO_MEMORY_SUGGESTIONS = [
+  '帮我在笔记里找找上次的会议记录',
+  '看看下载文件夹里最近都存了些什么',
+  '帮我把一段话改得更通顺',
+  '比较一下几种方案的优缺点',
+];
+
 /** 侧栏导航的线条小图标 */
 export function NavIcon({ name }: { name: 'chat' | 'memory' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings' }) {
   const p = {

@@ -8,7 +8,7 @@ import { Memory } from './memory.tsx';
 import { Extensions } from './extensions.tsx';
 import { Onboarding } from './onboarding.tsx';
 import { Reminders } from './reminders.tsx';
-import { greeting, SUGGESTIONS } from './brand.tsx';
+import { greeting, NO_MEMORY_SUGGESTIONS, SUGGESTIONS } from './brand.tsx';
 import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
@@ -271,7 +271,9 @@ export function App() {
       {renaming === s.id ? (
         <RenameInput value={s.title} className="session-rename" onDone={(t) => void renameSession(s.id, t)} />
       ) : (
-        <button className="session-title" title="双击改名" onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>{s.title}</button>
+        <button className="session-title" title={s.memoryOff ? '不带记忆的对话 · 双击改名' : '双击改名'} onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>
+          {s.memoryOff && <NoMemoryIcon className="session-nomem" />}{s.title}
+        </button>
       )}
       <LiveDot id={s.id} />
       <button className="session-act" title="改名" aria-label={`给对话「${s.title}」改名`} onClick={() => setRenaming(s.id)}>
@@ -565,9 +567,22 @@ function Empty({ agent, onNew, onFolder }: { agent?: Agent; onNew: () => void; o
 
 const FOLDER_SUGGESTIONS = ['看看这个文件夹里都有什么，是做什么的', '跑一下测试，看看有没有失败的', '找找代码里的 TODO，列个清单'];
 
-/** 新对话的欢迎页：头像、按时间打招呼、几个可以直接点的开场白；绑定了文件夹就说明能在里面做什么 */
-function Welcome({ onPick, folder, agent }: { onPick?: (text: string) => void; folder?: string | null; agent?: Agent }) {
+/** 不带记忆的对话：虚线的对话气泡 */
+function NoMemoryIcon({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg className={className} width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M8 2.6c3.2 0 5.4 2 5.4 4.5S11.2 11.6 8 11.6c-.6 0-1.2-.1-1.8-.2l-2.9 1.7.7-2.6C3.1 9.7 2.6 8.5 2.6 7.1 2.6 4.6 4.8 2.6 8 2.6Z" strokeDasharray="2.4 1.9" />
+    </svg>
+  );
+}
+
+/**
+ * 新对话的欢迎页：头像、按时间打招呼、几个可以直接点的开场白；绑定了文件夹就说明能在里面做什么。
+ * memory：还没聊过时可以换成不带记忆（连着笔记文件夹、不是群聊才有）
+ */
+function Welcome({ onPick, folder, agent, memory }: { onPick?: (text: string) => void; folder?: string | null; agent?: Agent; memory?: { off: boolean; onToggle: (off: boolean) => void } }) {
   const other = agent && !agent.isDefault;
+  const off = !!memory?.off;
   return (
     <div className="welcome">
       <div className="welcome-mark"><AgentAvatar agent={agent} size={76} /></div>
@@ -579,12 +594,29 @@ function Welcome({ onPick, folder, agent }: { onPick?: (text: string) => void; f
       ) : (
         <>
           <h2 className="welcome-title">{greeting()}{other ? `，我是${agent.name}` : '，今天想聊点什么？'}</h2>
-          <p className="welcome-sub">{other ? '我有自己的说话方式和记忆，你告诉 Kaze 的「关于我」我也知道。说「记住……」我就会记下来。' : '我记得你告诉过我的事，也能翻你的笔记。说「记住……」我就会记下来。'}</p>
+          <p className="welcome-sub">
+            {off
+              ? '想问什么都行，我也能翻你的笔记。'
+              : other ? '我有自己的说话方式和记忆，你告诉 Kaze 的「关于我」我也知道。说「记住……」我就会记下来。' : '我记得你告诉过我的事，也能翻你的笔记。说「记住……」我就会记下来。'}
+          </p>
         </>
       )}
+      {memory && (
+        <button
+          role="switch"
+          aria-checked={off}
+          className={`memory-toggle ${off ? 'on' : ''}`}
+          title={off ? '发第一条消息之前都能关掉' : '打开后，这个对话不看你的记忆和以前的对话，聊完也不记下来。发了第一条消息就不能再改'}
+          onClick={() => memory.onToggle(!off)}
+        >
+          <span className={`switch ${off ? 'on' : ''}`}><span /></span>
+          不带记忆
+        </button>
+      )}
+      {off && <p className="welcome-hint">这次不看你的记忆和以前的对话，聊完也不会记下来。笔记照常能用。</p>}
       {onPick && (
         <div className="suggestions">
-          {(folder ? FOLDER_SUGGESTIONS : SUGGESTIONS).map((s, i) => (
+          {(folder ? FOLDER_SUGGESTIONS : off ? NO_MEMORY_SUGGESTIONS : SUGGESTIONS).map((s, i) => (
             <button key={s} className="suggestion" style={{ animationDelay: `${200 + i * 60}ms` }} onClick={() => onPick(s)}>{s}</button>
           ))}
         </div>
@@ -902,6 +934,17 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
     }
   };
 
+  // 欢迎页上的「不带记忆」：还没聊过时能换；侧边栏的小标记跟着刷新
+  const toggleMemory = async (off: boolean) => {
+    try {
+      await api.setSessionMemory(sessionId, off);
+      setDetail(await api.session(sessionId));
+      onTurnDone();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
   const tokens = detail?.usage.tokens ?? 0;
   return (
     <div className="chat">
@@ -944,6 +987,11 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
               {folderName(detail.workspace)}{detail.workspaceMissing && '（不见了）'}
             </button>
+          )}
+          {detail?.memoryOff && (
+            <span className="chip-btn nomem-chip" title="这个对话不带记忆：不看你的记忆和以前的对话，聊完也不会记下来。笔记照常能用">
+              <NoMemoryIcon />不带记忆
+            </span>
           )}
           {detail?.project && (
             <button
@@ -992,7 +1040,12 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
       <div className={`messages ${find ? 'finding' : ''}`} ref={listRef}>
         {loaded && !turns.length && (group
           ? <GroupWelcome group={group} members={members} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />
-          : <Welcome agent={agent} folder={detail?.workspace} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />)}
+          : <Welcome
+              agent={agent}
+              folder={detail?.workspace}
+              onPick={(t) => { setInput(t); inputRef.current?.focus(); }}
+              memory={detail?.memoryAvailable ? { off: detail.memoryOff, onToggle: (off) => void toggleMemory(off) } : undefined}
+            />)}
         {turns.map((t, i) =>
           t.role === 'notice' ? (
             t.kind === 'route' ? (

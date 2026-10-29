@@ -188,8 +188,10 @@ export class Runtime {
         workspace = null;
       }
     }
+    // 不带记忆的对话：不读不写记忆，也翻不到以前的对话（笔记照常能用）
+    const memoryOff = !!session?.memoryOff;
     // 项目记忆跟着绑定的文件夹走：只有绑了文件夹（而且文件夹还在）的对话才读、才能记
-    const project = session?.workspace && workspace ? workspace.root : undefined;
+    const project = session?.workspace && workspace && !memoryOff ? workspace.root : undefined;
     const skills = this.deps.skills?.active() ?? [];
     const tools = buildTools({
       sessionId,
@@ -202,7 +204,8 @@ export class Runtime {
       memory,
       agentId: agentInfo?.id,
       // 只翻这个 Agent 自己的对话和它所在的群；群聊成员不用再搜自己正在聊的这个话题
-      searchChats: (q, n) => this.store.searchMessages(q, n, session?.parentId ?? sessionId, this.searchOwners(agentInfo?.id)),
+      searchChats: memoryOff ? undefined : (q, n) => this.store.searchMessages(q, n, session?.parentId ?? sessionId, this.searchOwners(agentInfo?.id)),
+      memoryOff,
       skills: this.deps.skills,
       schedules: this.deps.schedules,
       unattended: () => live.unattended,
@@ -245,7 +248,8 @@ export class Runtime {
             ? server ? { name: server.name, address: `${server.user ? `${server.user}@` : ''}${server.host}${server.port !== 22 ? `:${server.port}` : ''}`, env: server.env } : { name: '已删除的服务器', address: '', env: 'prod', missing: true }
             : undefined,
           group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo) ?? undefined : undefined,
-        }, this.snapshot(sessionId, day, memory, project)),
+          memoryOff,
+        }, memoryOff ? personaOnly(memory) : this.snapshot(sessionId, day, memory, project)),
         tools,
         model,
         thinkingLevel: this.gateway.clampThinking(model, (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel),
@@ -633,6 +637,17 @@ export class Runtime {
     }
     return out;
   }
+}
+
+/** 不带记忆的对话只用人格：连着笔记文件夹读人格文件，没连时用新建 Agent 时选的模板（Kaze 用默认的） */
+function personaOnly(memory: MemoryService): Snapshot | null {
+  const strip = (md: string) => md.replace(/^#\s.*\n+/, '').trim();
+  try {
+    if (memory.available) return { persona: strip(memory.read('persona')), memory: '' };
+  } catch {
+    // 读不到人格文件就用默认的
+  }
+  return memory.agent !== 'Kaze' && memory.persona ? { persona: strip(memory.persona), memory: '' } : null;
 }
 
 function textOf(content: unknown): string {

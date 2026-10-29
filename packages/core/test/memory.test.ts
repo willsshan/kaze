@@ -1,13 +1,14 @@
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/store.ts';
 import { Vault } from '../src/vault/vault.ts';
 import { Journal } from '../src/vault/journal.ts';
 import type { Notes } from '../src/vault/notes.ts';
 import { MemoryService, applyOps, countChars, dayKey, parseBlock, screen, shiftDay, splitProject, upsertBlock, renderBlock } from '../src/memory/memory.ts';
-import { residentNote } from '../src/agent/tools.ts';
+import { buildTools, residentNote, type ToolContext } from '../src/agent/tools.ts';
+import { NoteIndex } from '../src/search/note-index.ts';
 import { Background, parseJson, renderTranscript } from '../src/memory/background.ts';
 import type { ModelGateway } from '../src/llm/gateway.ts';
 import { buildSystemPrompt } from '../src/agent/prompt.ts';
@@ -195,23 +196,24 @@ describe('项目记忆', () => {
   });
 });
 
-describe('后台复盘：绑定文件夹的对话分流到项目记忆', () => {
-  /** 假的小模型：按顺序给出回复，记下每次收到的系统提示词和内容 */
-  function fakeGateway(...replies: string[]) {
-    const calls: { system: string; user: string }[] = [];
-    const gateway = {
-      resolve: () => ({ provider: 'fake', id: 'small' }),
-      apiKey: () => 'k',
-      record: () => {},
-      models: {
-        completeSimple: async (_m: unknown, ctx: { systemPrompt: string; messages: { content: string }[] }) => {
-          calls.push({ system: ctx.systemPrompt, user: ctx.messages[0].content });
-          return { content: [{ type: 'text', text: replies[Math.min(calls.length - 1, replies.length - 1)] }], stopReason: 'stop' };
-        },
+/** 假的小模型：按顺序给出回复，记下每次收到的系统提示词和内容 */
+function fakeGateway(...replies: string[]) {
+  const calls: { system: string; user: string }[] = [];
+  const gateway = {
+    resolve: () => ({ provider: 'fake', id: 'small' }),
+    apiKey: () => 'k',
+    record: () => {},
+    models: {
+      completeSimple: async (_m: unknown, ctx: { systemPrompt: string; messages: { content: string }[] }) => {
+        calls.push({ system: ctx.systemPrompt, user: ctx.messages[0].content });
+        return { content: [{ type: 'text', text: replies[Math.min(calls.length - 1, replies.length - 1)] }], stopReason: 'stop' };
       },
-    } as unknown as ModelGateway;
-    return { gateway, calls };
-  }
+    },
+  } as unknown as ModelGateway;
+  return { gateway, calls };
+}
+
+describe('后台复盘：绑定文件夹的对话分流到项目记忆', () => {
   const chat = (store: Store, id: string) =>
     store.appendMessages(id, [
       { role: 'user', content: '以后这个项目测试都用 pnpm test，我喜欢回答简短一点', timestamp: 0 },
@@ -250,6 +252,8 @@ describe('后台复盘：绑定文件夹的对话分流到项目记忆', () => {
     const { gateway, calls } = fakeGateway(JSON.stringify({ about: [], memory: [], today: [], project: [{ op: 'add', text: '不该写' }] }));
     await new Background({ store, gateway, memory }).review(id);
     expect(calls[0].system).not.toContain('project');
+    expect(calls[0].system).toContain('项目的技术细节和方案留在对话记录里就行');
+    expect(calls[0].system).toContain('现有 about 里有这类细节的，用 replace 压成一句');
     expect(memory.projects()).toEqual([]);
   });
 
@@ -269,5 +273,105 @@ describe('后台复盘：绑定文件夹的对话分流到项目记忆', () => {
     expect(calls[1].system).toContain('「进展」里已经做完的事直接删掉');
     expect(memory.readProject(real).body).toBe('# shop 的项目记忆\n\n## 约定\n\n- 测试用 pnpm test\n\n## 进展\n\n- 第 9 件还在做\n');
     expect(splitProject(readFileSync(join(root, 'Kaze', '项目', 'shop.md'), 'utf-8')).root).toBe(real);
+  });
+});
+
+describe('不带记忆的对话', () => {
+  const meta = { reason: 'r', tool: 'memory' as const };
+
+  it('会话上记着；不复盘；Agent 翻以前的对话翻不到它，界面上的搜索照样搜得到', () => {
+    const store = new Store(':memory:');
+    const a = store.createSession();
+    const b = store.createSession();
+    expect(a.memoryOff).toBe(false);
+    store.setMemoryOff(b.id, true);
+    expect(store.getSession(b.id)!.memoryOff).toBe(true);
+    expect(store.hasUserMessages(b.id)).toBe(false);
+    for (const id of [a.id, b.id]) store.appendMessages(id, [{ role: 'user', content: '电表项目的断网补传怎么做', timestamp: 1 }] as never[], 0);
+    expect(store.hasUserMessages(b.id)).toBe(true);
+    expect(store.pendingReviews().map((p) => p.id)).toEqual([a.id]);
+    expect(store.searchMessages('断网补传').map((h) => h.sessionId)).toEqual([a.id]);
+    expect(store.searchChats('断网补传').sessions.map((s) => s.id).sort()).toEqual([a.id, b.id].sort());
+  });
+
+  it('提示词：没有常驻记忆和记忆的规矩，换成「不带记忆」的说明，也不提翻以前的对话；人格照旧', () => {
+    const off = buildSystemPrompt({ vaultConnected: true, webSearch: false, memoryOff: true }, { persona: '名字：小风', memory: '' });
+    expect(off).toContain('## 这个对话不带记忆');
+    expect(off).toContain('名字：小风');
+    expect(off).not.toContain('## 常驻记忆');
+    expect(off).not.toContain('## 记忆的规矩');
+    expect(off).not.toContain('scope 为 chats');
+    const on = buildSystemPrompt({ vaultConnected: true, webSearch: false }, { persona: '名字：小风', memory: '### 关于用户\n- 在做电表项目' });
+    expect(on).toContain('不是问题的范围');
+    expect(on).toContain('只说记忆里写了的');
+    expect(on).toContain('## 常驻记忆');
+    expect(on).toContain('scope 为 chats');
+  });
+
+  it('工具：没有 memory；检索、阅读、浏览都看不到记忆文件和近况区块，用户自己写的日记照常', async () => {
+    const env = setup();
+    const diary = env.memory.dailyPath(dayKey());
+    mkdirSync(dirname(join(env.root, diary)), { recursive: true });
+    writeFileSync(join(env.root, diary), `# ${dayKey()}\n\n下午去听了 MQTT 的分享会\n`);
+    env.memory.apply('about', [{ op: 'add', section: '长期情况', text: '在做电表项目，上报用 MQTT' }], meta);
+    env.memory.applyDay([{ op: 'add', text: '在电表项目里调 MQTT 断网补传' }], meta);
+    const index = new NoteIndex();
+    index.indexFolder(env.root);
+    const toolsOf = (memoryOff: boolean) => {
+      const ctx = {
+        sessionId: 's', vault: () => env.vault, index: () => index, journal: env.journal, confirm: async () => true, webSearchKey: () => undefined, onWrite: () => {},
+        memory: env.memory, memoryOff, searchChats: memoryOff ? undefined : () => [],
+      } as ToolContext;
+      const tools = Object.fromEntries(buildTools(ctx).map((t) => [t.name, t]));
+      const run = async (name: string, args: Record<string, unknown>) => ((await tools[name].execute('id', args as never)).content[0] as { text: string }).text;
+      return { names: Object.keys(tools), run };
+    };
+    const on = toolsOf(false);
+    const off = toolsOf(true);
+    expect(on.names).toContain('memory');
+    expect(off.names).not.toContain('memory');
+    expect(await on.run('search', { query: 'MQTT', scope: 'notes' })).toContain('Kaze/关于我.md');
+    const found = await off.run('search', { query: 'MQTT', scope: 'notes' });
+    expect(found).toContain('分享会');
+    expect(found).not.toContain('关于我');
+    expect(found).not.toContain('断网补传');
+    expect(await off.run('search', { query: 'MQTT', scope: 'chats' })).toContain('不带记忆');
+    await expect(off.run('read_note', { path: 'Kaze/关于我.md' })).rejects.toThrow(/不带记忆/);
+    const day = await off.run('read_note', { path: diary });
+    expect(day).toContain('分享会');
+    expect(day).not.toContain('断网补传');
+    expect(await on.run('read_note', { path: diary })).toContain('断网补传');
+    const list = await off.run('list_notes', { dir: 'Kaze' });
+    expect(list).not.toContain('关于我');
+    expect(list).not.toContain('Agents');
+    await expect(off.run('write_note', { path: 'Kaze/关于我.md', content: '- 随便写', summary: '改关于我', reason: 'r' })).rejects.toThrow(/不带记忆/);
+  });
+
+  it('不复盘：不找小模型，记忆不变', async () => {
+    const { memory, store } = setup();
+    const id = store.createSession('kaze', '随便问问').id;
+    store.setMemoryOff(id, true);
+    store.appendMessages(id, [{ role: 'user', content: '记住我喜欢简短的回答', timestamp: 0 }] as never[], 0);
+    const { gateway, calls } = fakeGateway('{"about":[{"op":"add","section":"偏好","text":"喜欢简短的回答"}]}');
+    const bg = new Background({ store, gateway, memory });
+    await bg.review(id);
+    await bg.tick(true);
+    expect(calls).toHaveLength(0);
+    expect(memory.read('about')).not.toContain('简短');
+  });
+});
+
+describe('每周把近况并入长期情况', () => {
+  it('一个项目只留一句：旧条目里的技术细节压掉', async () => {
+    const { memory, store } = setup();
+    const meta = { reason: 'r', tool: 'memory' as const };
+    memory.apply('about', [{ op: 'add', section: '长期情况', text: '在做电表项目：设备上报用 MQTT（EMQX 集群），后端 Go' }], meta);
+    memory.applyDay([{ op: 'add', text: '在电表项目里做断网补传' }], meta, shiftDay(dayKey(), -10));
+    const { gateway, calls } = fakeGateway(JSON.stringify({ about: [{ op: 'replace', old: '设备上报用 MQTT', text: '在做智能电表项目' }] }));
+    await new Background({ store, gateway, memory }).tick(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].system).toContain('一个项目只写一句「在做 X（一句话说是什么）」，不写用的技术、方案和进度');
+    expect(memory.read('about')).toContain('- 在做智能电表项目');
+    expect(memory.read('about')).not.toContain('EMQX');
   });
 });

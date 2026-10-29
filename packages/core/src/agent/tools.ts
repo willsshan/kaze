@@ -24,7 +24,8 @@ export type ToolContext = {
   /** 写入笔记后通知索引更新 */
   onWrite: () => void;
   memory: MemoryService;
-  searchChats: (query: string, limit: number) => { sessionId: string; title: string; role: string; text: string; createdAt: number }[];
+  /** 翻以前的对话；不带记忆的对话没有 */
+  searchChats?: (query: string, limit: number) => { sessionId: string; title: string; role: string; text: string; createdAt: number }[];
   skills?: Skills;
   schedules?: Scheduler;
   /** 这个对话属于哪个 Agent：新建的定时任务归它，查看和取消也只看它的 */
@@ -33,6 +34,8 @@ export type ToolContext = {
   unattended?: () => boolean;
   /** 这个对话绑定的工作文件夹：有它才能记项目记忆 */
   project?: string;
+  /** 不带记忆的对话：没有 memory 工具；检索、阅读、浏览笔记时看不到记忆文件和近况区块 */
+  memoryOff?: boolean;
 };
 
 const READ_LIMIT = 12_000;
@@ -62,18 +65,23 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
     return !!m && m[1].toLowerCase() !== own.toLowerCase();
   };
   const ownHeading = blockMarks(own, ctx.memory?.name ?? own).heading.replace(/^#+\s*/, '');
-  const othersBlock = (heading: string) => / 近况$/.test(heading) && heading !== ownHeading;
+  // 不带记忆的对话：自己的记忆文件和近况区块也一样看不到
+  const off = !!ctx.memoryOff;
+  const hidden = (rel: string) => othersPath(rel) || (off && memoryFile(rel));
+  const othersBlock = (heading: string) => / 近况$/.test(heading) && (off || heading !== ownHeading);
   const stripOthers = (md: string) =>
-    md.replace(/<!-- kaze(?::([^>]*?))? -->[\s\S]*?<!-- \/kaze(?::\1)? -->\n?/g, (block, folder: string | undefined) => ((folder ?? 'Kaze') === own ? block : ''));
+    md.replace(/<!-- kaze(?::([^>]*?))? -->[\s\S]*?<!-- \/kaze(?::\1)? -->\n?/g, (block, folder: string | undefined) => (!off && (folder ?? 'Kaze') === own ? block : ''));
 
   const tools: AgentTool<any>[] = [
     tool({
       name: 'search',
       label: '检索',
-      description: '全文检索用户的笔记和以前的对话（中英文都可以）。笔记返回路径、所在小节和不超过 300 字的片段，需要全文时再用 read_note。',
+      description: `全文检索用户的笔记${ctx.searchChats ? '和以前的对话' : ''}（中英文都可以）。笔记返回路径、所在小节和不超过 300 字的片段，需要全文时再用 read_note。`,
       parameters: Type.Object({
         query: Type.String({ description: '关键词或一句话' }),
-        scope: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('notes'), Type.Literal('chats')], { description: 'notes 只查笔记，chats 只查以前的对话，默认 all' })),
+        scope: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('notes'), Type.Literal('chats')], {
+          description: ctx.searchChats ? 'notes 只查笔记，chats 只查以前的对话，默认 all' : '这个对话不带记忆，只能查笔记（notes）',
+        })),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: '每类最多返回几条，默认 6' })),
       }),
       async execute({ query, scope, limit }) {
@@ -83,12 +91,13 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
         let count = 0;
         if (scope !== 'chats') {
           requireVault(ctx);
-          const hits = (ctx.index()?.search(query, n * 2) ?? []).filter((h) => !othersPath(h.path) && !othersBlock(h.heading)).slice(0, n);
+          const hits = (ctx.index()?.search(query, n * 2) ?? []).filter((h) => !hidden(h.path) && !othersBlock(h.heading)).slice(0, n);
           count += hits.length;
           paths.push(...hits.map((h) => h.path));
           if (hits.length) parts.push('【笔记】\n' + hits.map((h, i) => `${i + 1}. ${h.path} › ${h.heading}\n${h.snippet}`).join('\n\n'));
         }
-        if (scope !== 'notes') {
+        if (scope === 'chats' && !ctx.searchChats) return text('这个对话不带记忆，不能翻以前的对话。只能检索笔记（scope 设为 notes）。');
+        if (scope !== 'notes' && ctx.searchChats) {
           const hits = ctx.searchChats(query, n);
           count += hits.length;
           if (hits.length) {
@@ -112,6 +121,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       }),
       async execute({ path, heading }) {
         if (othersPath(path)) throw new VaultError('这是另一个 Agent 的人格或记忆，每个 Agent 的记忆各自分开，你不能读。');
+        if (hidden(path)) throw new VaultError('这个对话不带记忆（用户开对话时选的），不能读记忆文件。');
         const note = requireVault(ctx).read(path);
         if (!note) throw new VaultError(`没有这篇笔记：${path}`);
         let body = stripOthers(note.text);
@@ -132,7 +142,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       parameters: Type.Object({ dir: Type.Optional(Type.String({ description: '相对路径，例如 工作' })) }),
       async execute({ dir }) {
         const { dirs, notes } = requireVault(ctx).list(dir);
-        const lines = [...dirs, ...notes].filter((p) => !othersPath(p));
+        const lines = [...dirs, ...notes].filter((p) => !hidden(p));
         const shown = lines.slice(0, 200);
         return text(shown.join('\n') + (lines.length > shown.length ? `\n…还有 ${lines.length - shown.length} 项` : '') || '（空文件夹）');
       },
@@ -200,7 +210,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
     }),
   ];
 
-  tools.push(
+  if (!off) tools.push(
     tool({
       name: 'memory',
       label: '记忆',
@@ -413,6 +423,13 @@ export function residentNote(rel: string): string | null {
   return null;
 }
 
+/** 常驻记忆和项目记忆的文件。每日笔记不算：那是用户自己的日记，只是里面有 Kaze 的近况区块 */
+function memoryFile(rel: string): boolean {
+  const r = rel.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+  const area = KAZE_AREA.toLowerCase();
+  return r === `${area}/关于我.md` || r.startsWith(`${area}/agents/`) || r.startsWith(`${PROJECTS_DIR.toLowerCase()}/`);
+}
+
 /** 落盘：Kaze 区域直接写；用户的笔记先请用户确认。两种都记入写入日志。 */
 async function commit(
   ctx: ToolContext, vault: Vault,
@@ -420,6 +437,7 @@ async function commit(
   signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
   const { rel } = vault.resolve(w.path);
+  if (ctx.memoryOff && memoryFile(rel)) throw new VaultError('这个对话不带记忆（用户开对话时选的），不能改记忆。');
   const resident = residentNote(rel);
   if (resident) throw new VaultError(resident);
   if (w.before === w.after) return text('内容和原来一样，没有改动。');

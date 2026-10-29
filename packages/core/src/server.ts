@@ -8,7 +8,7 @@ import { NOTE_KINDS, draftNote, linkedNote, noteFolders, saveNote, type NoteKind
 import { THINKING_LEVELS, type ConfigStore, type Config, type McpServerConfig, type ThinkingLevel } from './config.ts';
 import type { ModelGateway } from './llm/gateway.ts';
 import type { Runtime } from './agent/runtime.ts';
-import type { Store } from './store.ts';
+import type { Session, Store } from './store.ts';
 import type { Approvals } from './agent/approvals.ts';
 import type { Journal } from './vault/journal.ts';
 import type { Notes } from './vault/notes.ts';
@@ -72,9 +72,10 @@ export function createApp(deps: AppDeps) {
       since: days > 0 ? Date.now() - days * 86_400_000 : undefined,
     }));
   });
-  // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活），带 server 就连着这台服务器
+  // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活），带 server 就连着这台服务器；memoryOff 是不带记忆的对话（群聊话题不支持）
   app.post('/sessions', async (c) => {
-    const body = await c.req.json<{ workspace?: string; agent?: string; server?: string }>().catch(() => ({}) as { workspace?: string; agent?: string; server?: string });
+    type Body = { workspace?: string; agent?: string; server?: string; memoryOff?: boolean };
+    const body = await c.req.json<Body>().catch(() => ({}) as Body);
     // 群聊的新话题：默认绑定群的工作文件夹（文件夹不在了就不绑）
     const group = isGroupId(body.agent) ? groups.get(body.agent) : undefined;
     if (group) {
@@ -87,16 +88,32 @@ export function createApp(deps: AppDeps) {
       return c.json(store.createSession(group.id, '新话题', ws));
     }
     const agent = agents.resolve(body.agent).id;
+    const created = (s: Session) => {
+      if (body.memoryOff) store.setMemoryOff(s.id, true);
+      return c.json({ ...s, memoryOff: !!body.memoryOff });
+    };
     if (body.server) {
       if (!servers.get(body.server)) return c.json({ error: '没有这台服务器' }, 400);
-      return c.json(store.createSession(agent, '新对话', null, null, body.server));
+      return created(store.createSession(agent, '新对话', null, null, body.server));
     }
-    if (!body.workspace) return c.json(store.createSession(agent));
+    if (!body.workspace) return created(store.createSession(agent));
     try {
-      return c.json(store.createSession(agent, '新对话', new Workspace(body.workspace).root));
+      return created(store.createSession(agent, '新对话', new Workspace(body.workspace).root));
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);
     }
+  });
+  // 带不带记忆：只在还没聊过的时候能换。聊过以后记忆已经用上了（或者说过的话不该被记下来），换了说不清
+  app.put('/sessions/:id/memory', async (c) => {
+    const id = c.req.param('id');
+    const s = store.getSession(id);
+    if (!s) return c.json({ error: 'not found' }, 404);
+    if (s.parentId || groupChat.groupOf(id)) return c.json({ error: '群聊话题不能设置' }, 400);
+    const { off } = await c.req.json<{ off: boolean }>();
+    if (store.hasUserMessages(id)) return c.json({ error: '已经聊过了，不能再换。要不带记忆就新开一个对话' }, 409);
+    store.setMemoryOff(id, !!off);
+    runtime.reload(id);
+    return c.json({ ok: true, memoryOff: !!off });
   });
   app.get('/sessions/:id', (c) => {
     const s = store.getSession(c.req.param('id'));
@@ -114,8 +131,10 @@ export function createApp(deps: AppDeps) {
       thinking: gateway.clampThinking(model, (s.thinking ?? agent.thinking ?? config.get().thinking) as ThinkingLevel),
       approval: runtime.approvalMode(s.id),
       workspaceMissing: !!s.workspace && !ws,
-      // 绑定了文件夹（还在）、连着笔记文件夹：这个文件夹的项目记忆有几条，标题栏上显示
-      project: ws && memory.available && !s.server ? (() => { const p = memory.readProject(ws.root); return { root: ws.root, path: p.path, items: p.exists ? countItems(p.body) : 0 }; })() : null,
+      // 连着笔记文件夹才有记忆可带，欢迎页上才给「不带记忆」的开关
+      memoryAvailable: memory.available,
+      // 绑定了文件夹（还在）、连着笔记文件夹、带记忆：这个文件夹的项目记忆有几条，标题栏上显示
+      project: ws && memory.available && !s.server && !s.memoryOff ? (() => { const p = memory.readProject(ws.root); return { root: ws.root, path: p.path, items: p.exists ? countItems(p.body) : 0 }; })() : null,
       server: s.server ? serverView(s.id, s.server) : null,
       usage: store.sessionUsage(s.id),
       ...(group ? { group: groupView(group) } : {}),

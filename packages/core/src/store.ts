@@ -26,6 +26,8 @@ export type Session = {
   server: string | null;
   /** 这个对话单独改过的服务器权限（read / ask / auto），null 跟着服务器的设置 */
   serverPerm: string | null;
+  /** 不带记忆的对话：不读常驻记忆和以前的对话，也不写记忆、不复盘；Agent 翻以前的对话时也翻不到它 */
+  memoryOff: boolean;
 };
 
 /** 群聊话题里的一条：用户的话、成员的发言，以及「由谁回答」「没有补充」「接力到上限」这类提示 */
@@ -100,6 +102,8 @@ const MIGRATIONS = [
   SERVERS_MIGRATION,
   // 看图：替看不了图的模型看过的图片，按内容记下转述
   VISION_MIGRATION,
+  // 不带记忆的对话
+  `ALTER TABLE sessions ADD COLUMN memory_off INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
@@ -148,7 +152,7 @@ export class Store {
 
   /** 给 Agent 翻历史用：不分组，取最相关的几条，片段长一些；owners：只搜这些 Agent（或群）的对话 */
   searchMessages(query: string, limit = 5, excludeSession?: string, owners?: string[]) {
-    const r = searchChats(this.db, query, { excludeSession, owners, perSession: limit, sessions: limit * 2, radius: 100 });
+    const r = searchChats(this.db, query, { excludeSession, owners, perSession: limit, sessions: limit * 2, radius: 100, skipMemoryOff: true });
     return r.sessions
       .flatMap((s) => s.hits.map((h) => ({ sessionId: s.id, title: s.title, role: h.role, createdAt: h.createdAt, score: h.score, text: h.snippet.map((x) => x.text).join('') })))
       .sort((a, b) => b.score - a.score)
@@ -172,7 +176,7 @@ export class Store {
         `SELECT s.id, s.updated_at AS updatedAt, s.reviewed_upto AS reviewedUpto, max(m.seq) AS lastSeq,
            sum(CASE WHEN m.role = 'user' AND m.seq >= s.reviewed_upto THEN 1 ELSE 0 END) AS userTurns
          FROM sessions s JOIN messages m ON m.session_id = s.id
-         WHERE s.parent_id IS NULL
+         WHERE s.parent_id IS NULL AND s.memory_off = 0
          GROUP BY s.id HAVING max(m.seq) >= s.reviewed_upto AND userTurns > 0`,
       )
       .all() as never;
@@ -206,7 +210,7 @@ export class Store {
 
   createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null, parentId: string | null = null, server: string | null = null): Session {
     const now = Date.now();
-    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId, server, serverPerm: null };
+    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId, server, serverPerm: null, memoryOff: false };
     this.db
       .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id, server) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId, server);
@@ -234,6 +238,16 @@ export class Store {
 
   setSessionApproval(id: string, approval: string | null) {
     this.db.prepare('UPDATE sessions SET approval = ? WHERE id = ?').run(approval, id);
+  }
+
+  /** 带不带记忆：只在还没聊过的时候能换（见 server.ts） */
+  setMemoryOff(id: string, off: boolean) {
+    this.db.prepare('UPDATE sessions SET memory_off = ? WHERE id = ?').run(off ? 1 : 0, id);
+  }
+
+  /** 用户在这个对话里说过话没有 */
+  hasUserMessages(sessionId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM messages WHERE session_id = ? AND role = 'user' LIMIT 1").get(sessionId);
   }
 
   renameSession(id: string, title: string) {
@@ -376,7 +390,7 @@ export class Store {
 }
 
 function toSession(r: Record<string, never>): Session {
-  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null, parentId: r.parent_id ?? null, server: r.server ?? null, serverPerm: r.server_perm ?? null };
+  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null, parentId: r.parent_id ?? null, server: r.server ?? null, serverPerm: r.server_perm ?? null, memoryOff: !!r.memory_off };
 }
 
 /** 消息里给人看的文字：用户消息去掉时间标记，助手消息只取文字部分 */

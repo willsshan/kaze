@@ -14,6 +14,8 @@ export type ChatSearchOptions = {
   excludeSession?: string;
   /** 只搜这些 Agent（或群）的对话；不给就搜全部（群聊成员背后的对话从来不搜） */
   owners?: string[];
+  /** 不搜不带记忆的对话：Agent 翻以前的对话时用，界面上的搜索照常能搜到 */
+  skipMemoryOff?: boolean;
   /** 最多返回几个会话 */
   sessions?: number;
   /** 每个会话最多带几条片段 */
@@ -179,7 +181,7 @@ export function searchChats(db: DB, query: string, opts: ChatSearchOptions = {})
 
   // 2. 会话标题
   const owners = opts.owners;
-  const sessions = (db.prepare(`SELECT id, agent_id AS owner, title, updated_at AS updatedAt FROM sessions WHERE parent_id IS NULL`).all() as { id: string; owner: string; title: string; updatedAt: number }[])
+  const sessions = (db.prepare(`SELECT id, agent_id AS owner, title, updated_at AS updatedAt FROM sessions WHERE parent_id IS NULL${opts.skipMemoryOff ? ' AND memory_off = 0' : ''}`).all() as { id: string; owner: string; title: string; updatedAt: number }[])
     .filter((s) => !owners || owners.includes(s.owner));
   const meta = new Map(sessions.map((s) => [s.id, s]));
   const titleHits = new Set(
