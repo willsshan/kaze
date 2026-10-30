@@ -662,9 +662,12 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const endRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
+  /** 跟着最新的内容往下滚：用户往上翻了就不跟，翻回到底（或者发了新消息）再接着跟 */
+  const stick = useRef(true);
+  const lastTop = useRef(0);
+  const [away, setAway] = useState(false);
   /** 从搜索结果跳过来：命中的几条在列表里的位置，当前看的是第几条 */
   const [find, setFind] = useState<{ rows: number[]; at: number; words: string[]; query: string } | null>(null);
   const [flash, setFlash] = useState<{ row: number; n: number } | null>(null);
@@ -732,14 +735,34 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
     loadChanges();
   };
 
+  // 跟着往下滚：滚到真正的最底下（含底部留白）。滚到最后一个元素会差一截留白，从最底下往回挪，就被当成用户往上翻了
   useEffect(() => {
-    // 新版 Chromium 的 scrollIntoView 会返回 Promise，不能直接作为副作用的返回值
-    void endRef.current?.scrollIntoView({ block: 'end' });
+    const el = listRef.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [turns]);
+  const onScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const top = el.scrollTop;
+    const gap = el.scrollHeight - top - el.clientHeight;
+    // 在最底下（包括内容变短被顶到底）→ 跟；往上翻了 → 不跟；又翻回到底附近 → 接着跟
+    if (gap <= 1) stick.current = true;
+    else if (top < lastTop.current) stick.current = false;
+    else if (gap < 60) stick.current = true;
+    lastTop.current = top;
+    setAway(!stick.current);
+  };
+  // 直接跳到底，不用平滑滚动：正在生成时平滑滚动的下一帧会把位置往回拉，被当成用户往上翻
+  const toBottom = () => {
+    stick.current = true;
+    setAway(false);
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
+  };
 
   // 搜索结果跳过来：把命中的消息序号换成列表里的气泡（连续几条助手消息合成了一个气泡），滚过去并闪一下
   const rowOf = (seq: number) => turns.findLastIndex((t) => t.seq != null && t.seq <= seq);
   const goRow = (row: number, smooth: boolean) => {
+    stick.current = false;
     void rowRefs.current[row]?.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'instant' });
     setFlash((f) => ({ row, n: (f?.n ?? 0) + 1 }));
   };
@@ -903,6 +926,8 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
       setImages([]);
       mention.close();
     }
+    stick.current = true;
+    setAway(false);
     // 群聊：先只放用户的话，谁来回答由后台决定（turn 事件）
     setTurns((t) => [...t, { role: 'user', text, ...(pics.length ? { images: pics.map((p) => p.url) } : {}) }, ...(group ? [] : [{ role: 'assistant' as const, text: '', thinking: '', streaming: true, tools: [] }])]);
     await stream(() => api.chat(sessionId, text, onEvent, pics.map(({ data, mimeType }) => ({ data, mimeType }))));
@@ -1037,7 +1062,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
           <button title="关闭（esc）" onClick={() => setFind(null)}><svg width="11" height="11" viewBox="0 0 12 12"><path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg></button>
         </div>
       )}
-      <div className={`messages ${find ? 'finding' : ''}`} ref={listRef}>
+      <div className={`messages ${find ? 'finding' : ''}`} ref={listRef} onScroll={onScroll}>
         {loaded && !turns.length && (group
           ? <GroupWelcome group={group} members={members} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />
           : <Welcome
@@ -1101,9 +1126,16 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
           ),
         )}
         {error && <div className="error">出错了：{error}</div>}
-        <div ref={endRef} />
+        {/* 和上面隔开一点留白 */}
+        <div />
       </div>
       <div className="composer-wrap">
+        {away && (
+          <button className="to-bottom" onClick={toBottom}>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" /></svg>
+            {busy ? '回到最新' : '回到底部'}
+          </button>
+        )}
         {group && <div className="to-hint">{mentionHint(input, group, members)}</div>}
         {mention.popup}
         <div

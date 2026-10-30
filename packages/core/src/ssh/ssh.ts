@@ -1,11 +1,11 @@
 // 用电脑自带的 ssh 连服务器：读电脑上的 SSH 配置（~/.ssh/config）列出能连的服务器，
 // 第一次连接先取服务器的身份指纹给用户核对，之后只认核对过的那一个；执行命令、读写文件、停止。
-// 连接时关掉所有转发（钥匙转发、端口转发、X11），也不复用别的连接；Kaze 不读用户的私钥文件，登录交给 ssh 自己。
+// 连接时关掉所有转发（钥匙转发、端口转发、X11），也不复用别的连接；Kaze 不读用户的私钥文件，登录交给 ssh 自己（指定了密钥文件的也只把位置告诉 ssh）。
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { commandEnv, runCommand, type CommandResult } from '../workspace/command.ts';
 import { ServerError, type Servers, type ServerInfo } from './servers.ts';
 
@@ -33,15 +33,25 @@ function run(file: string, args: string[], opts: { timeout?: number; env?: NodeJ
   });
 }
 
-/** ssh 自己出错时（不是命令的输出）换成用户看得懂的话；看不出是什么就返回 null */
-export function explainSshError(text: string): string | null {
+/**
+ * ssh 自己出错时（不是命令的输出）换成用户看得懂的话；看不出是什么就返回 null。
+ * login：这台服务器怎么登录的，登录被拒时说得具体些
+ */
+export function explainSshError(text: string, login?: { hasPassword: boolean; keyFile: string | null }): string | null {
   if (/REMOTE HOST IDENTIFICATION HAS CHANGED|host key for .* has changed/i.test(text)) {
-    return '服务器的身份指纹和添加时核对的不一样，Kaze 已经拦下，没有连接。如果你刚重装过服务器，到「服务器」里删掉它重新添加；如果没有，可能有人在冒充这台服务器，先别连。';
+    return '服务器的身份指纹和添加时核对的不一样，Kaze 已经拦下，没有连接。如果你刚重装过服务器，到「服务器」里点「编辑」重新核对指纹；如果没有，可能有人在冒充这台服务器，先别连。';
   }
   if (/Host key verification failed|No .* host key is known/i.test(text)) {
-    return 'Kaze 没找到这台服务器添加时核对过的身份指纹，为了安全没有连接（这是 Kaze 这边的问题，不代表服务器有问题）。到「服务器」里删掉它重新添加一次。';
+    return 'Kaze 没找到这台服务器添加时核对过的身份指纹，为了安全没有连接（这是 Kaze 这边的问题，不代表服务器有问题）。到「服务器」里点「编辑」重新核对一次指纹。';
   }
-  if (/Permission denied|Authentication failed|Too many authentication failures/i.test(text)) return '登录被服务器拒绝：用户名、密码或钥匙不对，或者服务器不允许这种登录方式。';
+  if (/UNPROTECTED PRIVATE KEY FILE|Load key .*: bad permissions/i.test(text)) return '密钥文件的权限太宽，ssh 不肯用它：要改成只有你自己能读（macOS、Linux 上是 chmod 600 这个文件）。';
+  if (/Load key .*: invalid format/i.test(text)) return '密钥文件 ssh 认不出来：可能不是私钥文件，或者是 PuTTY 的 .ppk 格式（要先用 PuTTYgen 导出成 OpenSSH 格式）。';
+  if (/Permission denied|Authentication failed|Too many authentication failures/i.test(text)) {
+    if (login?.hasPassword) return '登录被服务器拒绝：用户名或密码不对，或者服务器不允许用密码登录。';
+    if (login?.keyFile) return '登录被服务器拒绝：服务器不认这个密钥（它的公钥要在服务器的 ~/.ssh/authorized_keys 里），或者用户名不对。密钥设了密码的话，检查密钥密码有没有填对。';
+    if (login) return '登录被服务器拒绝：这台电脑上默认的密钥服务器都不认，或者用户名不对。可以指定一个密钥文件，或者改用密码登录。';
+    return '登录被服务器拒绝：用户名、密码或密钥不对，或者服务器不允许这种登录方式。';
+  }
   if (/Could not resolve hostname|Name or service not known|nodename nor servname/i.test(text)) return '找不到这个服务器地址，检查一下地址有没有写错。';
   if (/Connection timed out|Operation timed out|No route to host|Network is unreachable|timed out during banner/i.test(text)) return '连不上服务器（超时）：检查网络、服务器是否开着、防火墙有没有放行 SSH 端口。';
   if (/Connection refused/i.test(text)) return '服务器拒绝连接：SSH 服务可能没开，或者端口不对。';
@@ -110,14 +120,60 @@ function askpass(dir: string): string {
   return file;
 }
 
-/** 有密码就用密码（经过 askpass），没有就只用钥匙，绝不弹出输入提示 */
-function authOptions(dir: string, password: string | null): { args: string[]; env: NodeJS.ProcessEnv } {
+/**
+ * 怎么登录：有密码用密码；指定了密钥文件就只用它（设了密码的，密码经过 askpass 交给 ssh）；
+ * 都没有就用电脑默认的密钥。绝不弹出输入提示
+ */
+export function authOptions(dir: string, a: { password: string | null; keyFile: string | null; keyPass: string | null }): { args: string[]; env: NodeJS.ProcessEnv } {
   const env = commandEnv();
-  if (!password) return { args: ['-o', 'BatchMode=yes'], env };
-  return {
-    args: ['-o', 'BatchMode=no', '-o', 'NumberOfPasswordPrompts=1', '-o', 'PreferredAuthentications=publickey,keyboard-interactive,password'],
-    env: { ...env, SSH_ASKPASS: askpass(dir), SSH_ASKPASS_REQUIRE: 'force', DISPLAY: env.DISPLAY ?? 'kaze:0', KAZE_SSH_PASSWORD: password },
-  };
+  const ask = (secret: string) => ({ SSH_ASKPASS: askpass(dir), SSH_ASKPASS_REQUIRE: 'force', DISPLAY: env.DISPLAY ?? 'kaze:0', KAZE_SSH_PASSWORD: secret });
+  if (a.password) {
+    return {
+      args: ['-o', 'BatchMode=no', '-o', 'NumberOfPasswordPrompts=1', '-o', 'PreferredAuthentications=publickey,keyboard-interactive,password'],
+      env: { ...env, ...ask(a.password) },
+    };
+  }
+  if (!a.keyFile) return { args: ['-o', 'BatchMode=yes'], env };
+  // 只用这一个密钥、只用密钥登录：密钥的密码不会被当成登录密码发给服务器。路径里的 % 是 ssh 的占位符，要写两个
+  const key = ['-i', a.keyFile.replace(/%/g, '%%'), '-o', 'IdentitiesOnly=yes', '-o', 'PreferredAuthentications=publickey'];
+  if (!a.keyPass) return { args: [...key, '-o', 'BatchMode=yes'], env };
+  return { args: [...key, '-o', 'BatchMode=no', '-o', 'NumberOfPasswordPrompts=1'], env: { ...env, ...ask(a.keyPass) } };
+}
+
+// ---------- 用户选的密钥文件 ----------
+
+/**
+ * 检查用户选的密钥文件，返回完整路径：展开 ~，得是文件、不能是公钥。
+ * 权限太宽 ssh 会不肯用（云服务器下载的 .pem 常这样），改成只有自己能读。内容 Kaze 不读，交给 ssh-keygen 认一下格式
+ */
+export async function checkKeyFile(input: string): Promise<string> {
+  let p = input.trim();
+  if (p === '~' || /^~[\\/]/.test(p)) p = join(homedir(), p.slice(1));
+  if (!isAbsolute(p)) throw new ServerError('密钥文件要写完整的位置，比如 ~/.ssh/id_ed25519，或者点「选择」挑一个');
+  if (!existsSync(p)) throw new ServerError(`找不到密钥文件 ${p}`);
+  const st = statSync(p);
+  if (!st.isFile()) throw new ServerError(`${p} 不是文件`);
+  if (/\.pub$/i.test(p)) throw new ServerError('选的是公钥（.pub 结尾），要选同名、不带 .pub 的那个私钥文件');
+  if (/\.ppk$/i.test(p)) throw new ServerError('.ppk 是 PuTTY 的密钥格式，ssh 用不了。先用 PuTTYgen 打开它，导出成 OpenSSH 格式（Conversions → Export OpenSSH key）');
+  if (st.size > 64 * 1024) throw new ServerError('这个文件太大了，不像是密钥文件');
+  if (!WIN && st.mode & 0o077) {
+    try {
+      chmodSync(p, 0o600);
+    } catch {
+      // 改不了（不是自己的文件）就算了，连接时会说清楚
+    }
+  }
+  if ((await inspectKey(p)) === 'invalid') throw new ServerError('这个文件不是 SSH 私钥，或者格式 ssh 认不出来。云服务器上下载的密钥一般是 .pem 文件');
+  return p;
+}
+
+/** 用 ssh-keygen 认一下密钥：能用 / 设了密码 / 不是密钥。电脑上没有 ssh-keygen 就当能用，交给登录时再说 */
+export async function inspectKey(file: string): Promise<'ok' | 'encrypted' | 'invalid'> {
+  const r = await run('ssh-keygen', ['-y', '-P', '', '-f', file], { timeout: 5_000 });
+  if (r.code === 0) return 'ok';
+  if (/passphrase/i.test(r.stderr)) return 'encrypted';
+  if (/invalid format|not a key file|error in libcrypto/i.test(r.stderr)) return 'invalid';
+  return 'ok';
 }
 
 // ---------- 第一次连接：取身份指纹 ----------
@@ -196,8 +252,12 @@ export class Ssh {
   constructor(private readonly servers: Servers) {}
 
   private connection(s: ServerInfo): { args: string[]; env: NodeJS.ProcessEnv } {
-    const auth = authOptions(this.servers.dir, s.hasPassword ? this.servers.password(s.id) : null);
-    if (s.hasPassword && !auth.args.includes('BatchMode=no')) throw new ServerError('存的密码解不开了（系统钥匙串换过），到「服务器」里重新填一下密码');
+    const password = s.hasPassword ? this.servers.password(s.id) : null;
+    if (s.hasPassword && !password) throw new ServerError('存的密码解不开了（系统钥匙串换过），到「服务器」里点「编辑」重新填一下密码');
+    const keyPass = s.hasKeyPass ? this.servers.keyPass(s.id) : null;
+    if (s.hasKeyPass && !keyPass) throw new ServerError('存的密钥密码解不开了（系统钥匙串换过），到「服务器」里点「编辑」重新填一下');
+    if (s.keyFile && !existsSync(s.keyFile)) throw new ServerError(`找不到密钥文件 ${s.keyFile}，可能被挪走或删掉了。到「服务器」里点「编辑」重新选一下`);
+    const auth = authOptions(this.servers.dir, { password, keyFile: s.keyFile, keyPass });
     return { args: [...baseOptions(this.servers.knownHosts, `kaze-${s.id}`), ...auth.args, ...destination(s)], env: auth.env };
   }
 
@@ -241,7 +301,7 @@ export class Ssh {
     const output = r.output.replace(PID_MARK, '');
     // 没看到进程号又是 255：ssh 自己没连上，命令没有执行
     if (!PID_MARK.test(r.output) && (r.exitCode === 255 || r.exitCode === null) && r.status !== 'stopped' && r.status !== 'timeout') {
-      return { ...r, output, connectError: explainSshError(output) ?? `连不上服务器：${output.trim().split('\n').pop() || '没有回应'}` };
+      return { ...r, output, connectError: explainSshError(output, s) ?? `连不上服务器：${output.trim().split('\n').pop() || '没有回应'}` };
     }
     return { ...r, output };
   }

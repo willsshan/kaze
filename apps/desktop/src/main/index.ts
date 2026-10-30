@@ -426,6 +426,17 @@ if (!app.requestSingleInstanceLock()) {
     for (const p of r.filePaths) picked.add(p);
     return r.canceled ? [] : r.filePaths;
   });
+  // 服务器用密钥登录：选一个私钥文件，从 ~/.ssh 开始。只把位置交给 Core，内容不读
+  handle('dialog:pickKeyFile', async () => {
+    const ssh = join(app.getPath('home'), '.ssh');
+    const opts = {
+      title: '选择 SSH 私钥文件',
+      ...(existsSync(ssh) ? { defaultPath: ssh } : {}),
+      properties: ['openFile', 'showHiddenFiles'] as ('openFile' | 'showHiddenFiles')[],
+    };
+    const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    return r.canceled ? null : (r.filePaths[0] ?? null);
+  });
   // 「+」选的是图片：读出来当图片发（只读用户刚在对话框里选过的文件）
   const IMAGE_TYPES: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' };
   handle('file:readImage', (_e, path: string) => {

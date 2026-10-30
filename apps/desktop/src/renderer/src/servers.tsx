@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CopyButton, RenameInput } from './bits.tsx';
-import { api, type ApprovalEvent, type Server, type ServerEnv, type ServerLog, type ServerPerm, type ServerScan, type SessionServer, type SshTarget } from './api.ts';
+import { api, type ApprovalEvent, type Server, type ServerEnv, type ServerLog, type ServerLogin, type ServerPerm, type ServerScan, type SessionServer, type SshTarget } from './api.ts';
 import { Diff } from './pages.tsx';
 
-// 连服务器：「服务器」页（添加、用途和权限、操作记录）、输入框下面的权限选择、服务器上操作的确认弹窗。
+// 连服务器：「服务器」页（添加、编辑、用途和权限、操作记录）、输入框下面的权限选择、服务器上操作的确认弹窗。
 
 export const ENV: Record<ServerEnv, { label: string; hint: string }> = {
   prod: { label: '生产', hint: '线上在用，出了错会影响真实用户' },
@@ -18,6 +18,9 @@ export const PERM: Record<ServerPerm, { label: string; hint: string }> = {
 const PERMS: ServerPerm[] = ['read', 'ask', 'auto'];
 
 export const address = (s: { user: string; host: string; port: number }) => `${s.user ? `${s.user}@` : ''}${s.host}${s.port !== 22 ? `:${s.port}` : ''}`;
+
+/** 列表里显示的登录方式：用默认密钥的不写 */
+const loginLabel = (s: Server) => (s.hasPassword ? ' · 密码登录' : s.keyFile ? ` · 密钥 ${s.keyFile.split(/[\\/]/).pop()}` : '');
 
 export function ServerIcon({ size = 14 }: { size?: number }) {
   return (
@@ -62,6 +65,7 @@ export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [logOf, setLogOf] = useState<Server | null>(null);
+  const [editing, setEditing] = useState<Server | null>(null);
   const [testing, setTesting] = useState<Record<string, string>>({});
   const reload = useCallback(async () => {
     try {
@@ -120,7 +124,7 @@ export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat
           <ServerIcon size={28} />
           <div>
             <b>还没有服务器</b>
-            <p className="muted small">Kaze 用这台电脑本来就能登录的 SSH 钥匙或密码连接；电脑的 SSH 配置里写了的服务器会直接列出来。</p>
+            <p className="muted small">用密钥（这台电脑默认的，或者指定一个密钥文件）或密码登录；电脑的 SSH 配置里写了的服务器会直接列出来。</p>
           </div>
           <button className="btn-outline" onClick={() => setAdding(true)}>添加第一台</button>
         </div>
@@ -138,7 +142,7 @@ export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat
                   <EnvBadge env={s.env} />
                   {s.busy && <span className="live-dot busy" title="有对话正在操作这台服务器" />}
                 </div>
-                <div className="server-addr mono">{s.alias ? `${s.alias} · ` : ''}{address(s)}{s.hasPassword ? ' · 密码登录' : ''}</div>
+                <div className="server-addr mono" title={s.keyFile ?? undefined}>{s.alias ? `${s.alias} · ` : ''}{address(s)}{loginLabel(s)}</div>
                 <div className="server-fp muted small" title="添加时核对过的身份指纹">指纹 {s.fingerprint}</div>
                 {testing[s.id] && <div className={`small ${testing[s.id] === '连接正常' ? 'ok-text' : testing[s.id] === '正在连接…' ? 'muted' : 'error'}`}>{testing[s.id]}</div>}
               </div>
@@ -157,6 +161,7 @@ export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat
               <div className="server-perm-hint muted small">{PERM[s.perm].hint}</div>
               <div className="server-actions">
                 <button className="chip-btn" onClick={() => onNewChat(s.id)}>开一个对话</button>
+                <button className="link" onClick={() => setEditing(s)}>编辑</button>
                 <button className="link" onClick={() => setLogOf(s)}>操作记录</button>
                 <button className="link" onClick={() => void test(s)}>测试连接</button>
                 <button className="link danger" onClick={() => void remove(s)}>删除</button>
@@ -175,24 +180,107 @@ export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat
         <div className="rule"><b>连接</b><span>只认添加时核对过的身份指纹，指纹变了就不连；关掉钥匙转发和端口转发，AI 没法借这台服务器去碰别的机器</span></div>
       </div>
       {adding && <AddServerDialog onClose={() => setAdding(false)} onAdded={() => { setAdding(false); onChanged(); void reload(); }} />}
+      {editing && <EditServerDialog server={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); setTesting((t) => ({ ...t, [editing.id]: '' })); onChanged(); void reload(); }} />}
       {logOf && <ServerLogDialog server={logOf} onClose={() => setLogOf(null)} onOpenSession={(id) => { setLogOf(null); onOpenSession(id); }} />}
+    </div>
+  );
+}
+
+// ---------- 登录方式 ----------
+
+/** 正在填的登录方式。密码、密钥密码留空：添加时就是没有，编辑时是不改 */
+type LoginDraft = { kind: 'key' | 'password'; keyFile: string; keyPass: string; password: string };
+const NEW_LOGIN: LoginDraft = { kind: 'key', keyFile: '', keyPass: '', password: '' };
+
+const toLogin = (d: LoginDraft): ServerLogin => (d.kind === 'password'
+  ? { kind: 'password', ...(d.password ? { password: d.password } : {}) }
+  : { kind: 'key', keyFile: d.keyFile.trim() || null, ...(d.keyPass ? { keyPass: d.keyPass } : {}) });
+
+/** saved：编辑时原来存着的（密码、密钥密码不显示，只提示「已保存」） */
+function LoginFields({ value, onChange, saved }: { value: LoginDraft; onChange: (v: LoginDraft) => void; saved?: Server }) {
+  const set = (p: Partial<LoginDraft>) => onChange({ ...value, ...p });
+  const pick = async () => {
+    const f = await window.kaze.pickKeyFile();
+    if (f) set({ keyFile: f, keyPass: '' });
+  };
+  const keyFile = value.keyFile.trim();
+  const keptPass = !!saved?.hasKeyPass && saved.keyFile === keyFile;
+  // 路径长的时候露出文件名（结尾），而不是开头的一串文件夹
+  const keyInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const el = keyInput.current;
+    if (el && document.activeElement !== el) el.scrollLeft = el.scrollWidth;
+  }, [value.keyFile, value.kind]);
+  return (
+    <>
+      <div className="field">
+        <span>登录方式</span>
+        <div className="seg-ctl" role="radiogroup" aria-label="登录方式">
+          {(['key', 'password'] as const).map((k) => (
+            <button key={k} role="radio" aria-checked={value.kind === k} className={value.kind === k ? 'on' : ''} onClick={() => set({ kind: k })}>{k === 'key' ? '密钥' : '密码'}</button>
+          ))}
+        </div>
+      </div>
+      {value.kind === 'key' ? (
+        <>
+          <div className="field">
+            <span>密钥文件</span>
+            <div className="key-row">
+              <input ref={keyInput} className="mono" aria-label="密钥文件" title={keyFile || undefined} placeholder="不选就用这台电脑默认的密钥" spellCheck={false} value={value.keyFile} onChange={(e) => set({ keyFile: e.target.value })} />
+              {keyFile && <button className="link" onClick={() => set({ keyFile: '', keyPass: '' })}>用默认的</button>}
+              <button className="btn-outline" onClick={() => void pick()}>选择…</button>
+            </div>
+            <div className="muted small">{keyFile ? '选私钥（不带 .pub 的那个）。云服务器给的 .pem 文件就是私钥' : '~/.ssh 里的默认密钥、SSH 配置里写的都会试。云服务器给的 .pem 文件点「选择」'}</div>
+          </div>
+          {keyFile && (
+            <label className="field">
+              <span>密钥的密码 <span className="muted small">生成密钥时设过密码才要填</span></span>
+              <input type="password" autoComplete="off" placeholder={keptPass ? '已保存，不改就留空' : ''} value={value.keyPass} onChange={(e) => set({ keyPass: e.target.value })} />
+            </label>
+          )}
+        </>
+      ) : (
+        <label className="field">
+          <span>密码</span>
+          <input type="password" autoComplete="off" placeholder={saved?.hasPassword ? '已保存，不改就留空' : '登录服务器的密码'} value={value.password} onChange={(e) => set({ password: e.target.value })} />
+        </label>
+      )}
+    </>
+  );
+}
+
+/** 密码登录却没有密码可用 */
+const missingPassword = (d: LoginDraft, saved?: Server) => d.kind === 'password' && !d.password && !saved?.hasPassword;
+
+/** 指纹核对：和这台电脑以前记下的比；编辑时还和添加时核对过的比 */
+function FingerprintCheck({ scan, current }: { scan: ServerScan; current?: string }) {
+  const changed = current !== undefined && scan.fingerprint !== current;
+  return (
+    <div className="field">
+      <span>{current === undefined ? '第一次连接，核对一下这是不是你的服务器' : '核对一下这是不是你的服务器'}</span>
+      <div className="fp-box mono">{scan.fingerprint}<CopyButton text={scan.fingerprint} label="复制" /></div>
+      {current !== undefined && !changed && <div className="ok-text small">和之前核对过的一样。</div>}
+      {changed && <div className="approval-why danger-why">和之前核对过的不一样（之前是 {current}）。换了服务器、重装过系统指纹就会变；都没有的话，可能有人在冒充它，先别继续。</div>}
+      {scan.known === 'match' && <div className="ok-text small">和这台电脑以前连接时记下的指纹一致。</div>}
+      {scan.known === 'mismatch' && <div className="approval-why danger-why">和这台电脑以前连接这个地址时记下的指纹不一样！如果你没有重装过服务器，可能有人在冒充它，先别继续。</div>}
+      {scan.known === 'unknown' && (current === undefined || changed) && <div className="muted small">在云服务器的管理面板（或者问管理员）能看到同一串指纹，对得上再继续。以后指纹变了，Kaze 会拦下并提醒你。</div>}
     </div>
   );
 }
 
 // ---------- 添加服务器 ----------
 
-type Manual = { host: string; user: string; port: string; password: string };
+type Manual = { host: string; user: string; port: string };
 
 export function AddServerDialog({ onClose, onAdded }: { onClose: () => void; onAdded: (s: { id: string }) => void }) {
   const [hosts, setHosts] = useState<SshTarget[] | null>(null);
   const [pick, setPick] = useState<string>('');
-  const [manual, setManual] = useState<Manual>({ host: '', user: 'root', port: '22', password: '' });
+  const [manual, setManual] = useState<Manual>({ host: '', user: 'root', port: '22' });
   const [scan, setScan] = useState<ServerScan | null>(null);
   const [name, setName] = useState('');
   const [env, setEnv] = useState<ServerEnv>('prod');
   const [perm, setPerm] = useState<ServerPerm>('read');
-  const [password, setPassword] = useState('');
+  const [login, setLogin] = useState<LoginDraft>(NEW_LOGIN);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -209,7 +297,6 @@ export function AddServerDialog({ onClose, onAdded }: { onClose: () => void; onA
         : await api.scanServer({ alias: pick });
       setScan(r);
       setName(r.target.alias ?? r.target.host);
-      setPassword(pick === 'manual' ? manual.password : '');
     } catch (e) {
       setError((e as Error).message);
     }
@@ -220,14 +307,14 @@ export function AddServerDialog({ onClose, onAdded }: { onClose: () => void; onA
     setError(null);
     setBusy('正在登录试一下…');
     try {
-      const s = await api.addServer({ scanId: scan.scanId, name: name.trim(), env, perm: env === 'prod' && perm === 'auto' ? 'ask' : perm, ...(password ? { password } : {}) });
+      const s = await api.addServer({ scanId: scan.scanId, name: name.trim(), env, perm: env === 'prod' && perm === 'auto' ? 'ask' : perm, login: toLogin(login) });
       onAdded(s);
     } catch (e) {
       setError((e as Error).message);
       setBusy(null);
     }
   };
-  const canConnect = pick && (pick !== 'manual' || (manual.host.trim() && manual.user.trim()));
+  const canConnect = pick && (pick !== 'manual' || (manual.host.trim() && manual.user.trim() && !missingPassword(login)));
 
   return (
     <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
@@ -262,22 +349,16 @@ export function AddServerDialog({ onClose, onAdded }: { onClose: () => void; onA
                 <label className="field"><span>地址</span><input autoFocus className="mono" placeholder="203.0.113.10 或 example.com" value={manual.host} onChange={(e) => setManual({ ...manual, host: e.target.value })} /></label>
                 <label className="field"><span>端口</span><input className="mono" inputMode="numeric" value={manual.port} onChange={(e) => setManual({ ...manual, port: e.target.value.replace(/\D/g, '') })} /></label>
                 <label className="field"><span>用户名</span><input className="mono" value={manual.user} onChange={(e) => setManual({ ...manual, user: e.target.value })} /></label>
-                <label className="field"><span>密码 <span className="muted small">用钥匙登录的不用填</span></span><input type="password" autoComplete="off" value={manual.password} onChange={(e) => setManual({ ...manual, password: e.target.value })} /></label>
               </div>
             )}
-            <div className="muted small">Kaze 用这台电脑本来就能登录的钥匙，不读你的私钥文件。填了密码的，密码加密存在系统钥匙串保护的地方，不会发给 AI。</div>
+            {pick === 'manual' && <LoginFields value={login} onChange={setLogin} />}
+            <div className="muted small">Kaze 不读你的私钥文件，只把位置交给 ssh。密码、密钥的密码加密存在系统钥匙串保护的地方，不会发给 AI。</div>
           </>
         )}
 
         {scan && (
           <>
-            <div className="field">
-              <span>第一次连接，核对一下这是不是你的服务器</span>
-              <div className="fp-box mono">{scan.fingerprint}<CopyButton text={scan.fingerprint} label="复制" /></div>
-              {scan.known === 'match' && <div className="ok-text small">和这台电脑以前连接时记下的指纹一致。</div>}
-              {scan.known === 'mismatch' && <div className="approval-why danger-why">和这台电脑以前连接这个地址时记下的指纹不一样！如果你没有重装过服务器，可能有人在冒充它，先别继续。</div>}
-              {scan.known === 'unknown' && <div className="muted small">在云服务器的管理面板（或者问管理员）能看到同一串指纹，对得上再继续。以后指纹变了，Kaze 会拦下并提醒你。</div>}
-            </div>
+            <FingerprintCheck scan={scan} />
             <label className="field"><span>名字</span><input value={name} maxLength={40} onChange={(e) => setName(e.target.value)} /></label>
             <div className="field">
               <span>用途</span>
@@ -290,9 +371,7 @@ export function AddServerDialog({ onClose, onAdded }: { onClose: () => void; onA
               <PermSeg env={env} perm={perm} onChange={setPerm} />
               <div className="muted small">{PERM[perm].hint}{env === 'prod' ? '。生产服务器没有「替我审批」，也没有「完全放行」' : ''}</div>
             </div>
-            {scan.target.alias && (
-              <label className="field"><span>密码 <span className="muted small">用钥匙登录的不用填</span></span><input type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-            )}
+            {scan.target.alias && <LoginFields value={login} onChange={setLogin} />}
           </>
         )}
 
@@ -302,8 +381,111 @@ export function AddServerDialog({ onClose, onAdded }: { onClose: () => void; onA
           <div className="dialog-actions">
             <button className="btn-outline" disabled={!!busy} onClick={scan ? () => { setScan(null); setError(null); } : onClose}>{scan ? '对不上，返回' : '取消'}</button>
             {scan
-              ? <button className="btn-primary" disabled={!!busy || !name.trim()} onClick={() => void add()}>对得上，添加</button>
+              ? <button className="btn-primary" disabled={!!busy || !name.trim() || missingPassword(login)} onClick={() => void add()}>对得上，添加</button>
               : <button className="btn-primary" disabled={!!busy || !canConnect} onClick={() => void connect()}>连接</button>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- 编辑服务器 ----------
+
+/**
+ * 改名字、地址、用户名、登录方式。换了地址或端口（或者点了「重新核对」）先取指纹给用户核对；
+ * 换了连接方式的，Core 先试着登录，登录不上什么都不改
+ */
+export function EditServerDialog({ server, onClose, onSaved }: { server: Server; onClose: () => void; onSaved: () => void }) {
+  const [name, setName] = useState(server.name);
+  const [conn, setConn] = useState<Manual>({ host: server.host, user: server.user, port: String(server.port) });
+  const savedKind = server.hasPassword ? 'password' : 'key';
+  const [login, setLogin] = useState<LoginDraft>({ ...NEW_LOGIN, kind: savedKind, keyFile: server.keyFile ?? '' });
+  const [scan, setScan] = useState<ServerScan | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const manual = !server.alias;
+  const port = Number(conn.port) || 22;
+  const moved = manual && (conn.host.trim() !== server.host || port !== server.port);
+  const userChanged = manual && conn.user.trim() !== server.user;
+  const loginChanged = login.kind !== savedKind || (login.kind === 'key' ? login.keyFile.trim() !== (server.keyFile ?? '') || !!login.keyPass : !!login.password);
+
+  /** 取指纹给用户核对（换了地址、端口，或者服务器重装过） */
+  const rescan = async () => {
+    setError(null);
+    setBusy('正在连接，取服务器的身份指纹…');
+    try {
+      setScan(server.alias ? await api.scanServer({ alias: server.alias }) : await api.scanServer({ host: conn.host.trim(), user: conn.user.trim(), port }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+    setBusy(null);
+  };
+  const save = async () => {
+    if (moved && !scan) return void rescan();
+    setError(null);
+    setBusy(scan || userChanged || loginChanged ? '正在登录试一下…' : '正在保存…');
+    try {
+      await api.updateServer(server.id, {
+        ...(name.trim() !== server.name ? { name: name.trim() } : {}),
+        ...(scan ? { scanId: scan.scanId } : userChanged ? { user: conn.user.trim() } : {}),
+        ...(loginChanged ? { login: toLogin(login) } : {}),
+      });
+      onSaved();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(null);
+    }
+  };
+  const canSave = name.trim() && (!manual || (conn.host.trim() && conn.user.trim())) && !missingPassword(login, server);
+
+  return (
+    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
+      <div className="dialog add-server" role="dialog" aria-modal="true" aria-labelledby="edit-server-title">
+        <div className="dialog-head">
+          <div className="dialog-icon tool"><ServerIcon size={18} /></div>
+          <div>
+            <div className="dialog-title" id="edit-server-title">编辑服务器</div>
+            <div className="muted small">{scan ? '地址变了，先核对身份再保存' : '改了地址或登录方式的，保存时会先登录试一下，登录不上就不改'}</div>
+          </div>
+        </div>
+
+        {!scan && (
+          <>
+            <label className="field"><span>名字</span><input value={name} maxLength={40} onChange={(e) => setName(e.target.value)} /></label>
+            {manual ? (
+              <div className="manual-grid">
+                <label className="field"><span>地址</span><input className="mono" value={conn.host} onChange={(e) => setConn({ ...conn, host: e.target.value })} /></label>
+                <label className="field"><span>端口</span><input className="mono" inputMode="numeric" value={conn.port} onChange={(e) => setConn({ ...conn, port: e.target.value.replace(/\D/g, '') })} /></label>
+                <label className="field"><span>用户名</span><input className="mono" value={conn.user} onChange={(e) => setConn({ ...conn, user: e.target.value })} /></label>
+              </div>
+            ) : (
+              <div className="field">
+                <span>地址</span>
+                <div className="muted small">来自电脑的 SSH 配置「<span className="mono">{server.alias}</span>」：<span className="mono">{address(server)}</span>。地址、端口、用户名、跳板机都在 SSH 配置（~/.ssh/config）里改。</div>
+              </div>
+            )}
+            <LoginFields value={login} onChange={setLogin} saved={server} />
+            <div className="field">
+              <span>身份指纹</span>
+              <div className="fp-row">
+                <span className="mono small">{server.fingerprint}</span>
+                {!moved && <button className="link" disabled={!!busy} onClick={() => void rescan()}>重新核对</button>}
+              </div>
+              <div className="muted small">{moved ? '换了地址或端口，保存时要重新核对。' : '服务器重装过、Kaze 提示指纹变了，点「重新核对」。'}</div>
+            </div>
+          </>
+        )}
+
+        {scan && <FingerprintCheck scan={scan} current={server.fingerprint} />}
+
+        {error && <div className="error">{error}</div>}
+        <div className="dialog-foot">
+          <span className="muted small">{busy ?? (scan ? `${address(scan.target)} · ${scan.keyType}` : '')}</span>
+          <div className="dialog-actions">
+            <button className="btn-outline" disabled={!!busy} onClick={scan ? () => { setScan(null); setError(null); } : onClose}>{scan ? '对不上，返回' : '取消'}</button>
+            <button className="btn-primary" disabled={!!busy || !canSave} onClick={() => void save()}>{scan ? '对得上，保存' : moved ? '下一步' : '保存'}</button>
           </div>
         </div>
       </div>

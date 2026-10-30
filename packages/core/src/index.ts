@@ -22,5 +22,5 @@ export type { AgentInfo } from './agent/agents.ts';
 export type { CardPreview } from './agent/card.ts';
 export type { GroupInfo, GroupMode } from './group/groups.ts';
 export type { Balance } from './llm/balance.ts';
-export type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry } from './ssh/servers.ts';
+export type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin } from './ssh/servers.ts';
 export type { SshTarget } from './ssh/ssh.ts';

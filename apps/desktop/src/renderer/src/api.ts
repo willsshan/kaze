@@ -1,8 +1,8 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
+import type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
-export type { ServerEnv, ServerPerm, SshTarget };
+export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
 /** 服务器：busy 表示有对话正在改它 */
 export type Server = ServerInfo & { busy: boolean };
 export type ServerLog = ServerLogEntry & { sessionTitle: string | null };
@@ -104,8 +104,9 @@ export const api = {
   servers: () => json<Server[]>('/servers'),
   sshHosts: () => json<SshTarget[]>('/servers/ssh-hosts'),
   scanServer: (b: { alias: string } | { host: string; user: string; port: number }) => json<ServerScan>('/servers/scan', { method: 'POST', body: JSON.stringify(b) }),
-  addServer: (b: { scanId: string; name: string; env: ServerEnv; perm: ServerPerm; password?: string }) => json<ServerInfo>('/servers', { method: 'POST', body: JSON.stringify(b) }),
-  updateServer: (id: string, b: { name?: string; env?: ServerEnv; perm?: ServerPerm; password?: string | null }) => json<ServerInfo>(`/servers/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  addServer: (b: { scanId: string; name: string; env: ServerEnv; perm: ServerPerm; login: ServerLogin }) => json<ServerInfo>('/servers', { method: 'POST', body: JSON.stringify(b) }),
+  /** 换了用户名、登录方式，或者带 scanId（重新核对过的地址和指纹）时，Core 先试着登录，登录不上什么都不改 */
+  updateServer: (id: string, b: { name?: string; env?: ServerEnv; perm?: ServerPerm; user?: string; scanId?: string; login?: ServerLogin }) => json<ServerInfo>(`/servers/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
   deleteServer: (id: string) => json<{ ok: boolean }>(`/servers/${id}`, { method: 'DELETE' }),
   testServer: (id: string) => json<{ ok: boolean; error?: string }>(`/servers/${id}/test`, { method: 'POST' }),
   serverLog: (id: string, before?: number) => json<ServerLog[]>(`/servers/${id}/log${before ? `?before=${before}` : ''}`),
