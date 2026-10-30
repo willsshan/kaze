@@ -11,7 +11,7 @@ import type { ApprovalRequest } from './approvals.ts';
 import { LIMITS, PROJECTS_DIR, TARGET_NAMES, blockMarks, type MemoryService, type Op } from '../memory/memory.ts';
 import { parseSkill, renderSkill, SKILLS_DIR, type Skills } from '../skills/skills.ts';
 import { parseLocal, repeatText, whenText, type Repeat, type Scheduler } from '../schedule/schedule.ts';
-import { describeWorkspaceTool } from '../workspace/tools.ts';
+import { describeWorkspaceTool, type TodoItem } from '../workspace/tools.ts';
 import { describeServerTool } from '../ssh/tools.ts';
 
 export type ToolContext = {
@@ -46,9 +46,24 @@ const text = (t: string, details: unknown = null): AgentToolResult<unknown> => (
 
 function tool<P extends TSchema>(def: {
   name: string; label: string; description: string; parameters: P;
-  execute: (params: Static<P>, signal?: AbortSignal) => Promise<AgentToolResult<unknown>>;
+  execute: (params: Static<P>, signal: AbortSignal | undefined, id: string) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
-  return { ...def, executionMode: 'sequential', execute: (_id, params, signal) => def.execute(params, signal) };
+  return { ...def, executionMode: 'sequential', execute: (id, params, signal) => def.execute(params, signal, id) };
+}
+
+/** 检查模型写的步骤清单：每条有内容、不重复，同一时间只有一条在做 */
+export function checkTodos(raw: TodoItem[]): TodoItem[] {
+  const seen = new Set<string>();
+  const items = raw.map((t) => {
+    const content = t.content.trim();
+    if (!content) throw new Error('每一步都要写内容（content 不能是空的）');
+    if (seen.has(content)) throw new Error(`步骤重复了：「${content}」`);
+    seen.add(content);
+    return { content, status: t.status };
+  });
+  const doing = items.filter((t) => t.status === 'in_progress').length;
+  if (doing > 1) throw new Error(`同一时间只能有一步是 in_progress，现在有 ${doing} 步`);
+  return items;
 }
 
 function requireVault(ctx: ToolContext): Vault {
@@ -208,6 +223,29 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
         return text(`${UNTRUSTED}\n\n标题：${page.title}\n地址：${page.url}\n\n${body}`, { url: page.url });
       },
     }),
+    // 和 DeepSeek 官方 harness 的 todo_write 同名、同样的字段：模型在那套工具上练过，照着用最顺手
+    tool({
+      name: 'todo_write',
+      label: '计划',
+      description:
+        '记下并更新这件事的步骤清单，给要好几步才能做完的事（改代码、排查问题、整理一批笔记）定计划、记进度，用户在界面上能看到；一两步就能做完的事不用。' +
+        '动手前把每个具体步骤列成一条；还有没做完的步骤时，正在做的那一步标 in_progress（同一时间只有一步）；每做完一步马上标 completed。' +
+        '每次都传完整的清单，会替换上一份。',
+      parameters: Type.Object({
+        todos: Type.Array(
+          Type.Object({
+            content: Type.String({ description: '这一步做什么，一句话' }),
+            status: Type.Union([Type.Literal('pending'), Type.Literal('in_progress'), Type.Literal('completed')]),
+          }),
+          { description: '完整的步骤清单，替换上一份' },
+        ),
+      }),
+      async execute({ todos }, _signal, id) {
+        const items = checkTodos(todos);
+        const n = (s: TodoItem['status']) => items.filter((t) => t.status === s).length;
+        return text(`已更新计划：${n('pending')} 步没开始，${n('in_progress')} 步在做，${n('completed')} 步做完了。`, { activity: { kind: 'todo', id, items } });
+      },
+    }),
   ];
 
   if (!off) tools.push(
@@ -215,9 +253,13 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       name: 'memory',
       label: '记忆',
       description:
-        '修改常驻记忆（每次对话都会带上的那几篇笔记）。target：about=关于用户（800 字内），memory=工作约定和环境（600 字内），' +
-        'today=今天的近况（300 字内），persona=你的名字和说话方式（600 字内），' +
-        `project=当前工作文件夹的项目记忆（${LIMITS.project} 字内，只有绑定了文件夹的对话能用）。` +
+        '修改常驻记忆（每次对话都会带上的那几篇笔记）。target：about=用户是谁、偏好、长期关注（800 字内），memory=工作约定、目录习惯、环境信息（600 字内），' +
+        'today=今天在做什么、待补充什么（300 字内），persona=你的名字和说话方式（600 字内），' +
+        (ctx.project
+          ? `project=只和当前工作文件夹有关的（${LIMITS.project} 字内）：怎么运行、测试、构建，代码的写法（约定）；定下的方案和原因（决定）；踩过的坑、别碰的地方（注意）；做到哪了、还差什么（进展，做完的及时删掉）。项目说明（AGENTS.md 等）里已经写了的不用再记。`
+          : `project=工作文件夹的项目记忆（${LIMITS.project} 字内，只有绑定了文件夹的对话能用）。`) +
+        '某个项目用的技术、定下的方案、做到哪了，不进 about 和 memory（每个对话都会带上，容易把别的问题带偏）：about 里一个项目最多一句「在做什么」；用户明确要你记的照记，写明是哪个项目（写「shop 项目的测试用 pnpm 跑」，不写「测试用 pnpm 跑」）。' +
+        '不记：一次性的操作过程、报错、密码和密钥；对话结束后有后台复盘自动补记，不必事事都记。' +
         'ops 里可以有多步：add 新增一条（about 可选 section：基本 / 偏好 / 长期情况；project 可选 section：约定 / 决定 / 注意 / 进展），replace 把含 old 的那条换成 text，remove 删掉含 old 的那条。' +
         '写满时整次拒绝并返回现有内容，请在同一次调用里删旧加新。',
       parameters: Type.Object({
@@ -291,6 +333,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
         label: '提醒和定时任务',
         description:
           '设置、查看、取消提醒和定时任务。提醒（kind=remind）到点只给用户发系统通知；定时任务（kind=task）到点由你按 prompt 自动做一件事（比如总结日记、查资料），结果发通知给用户。' +
+          '用户说「提醒我…」「每天/每周…帮我…」时直接设好，再用一句话复述时间和内容；时间说得含糊（比如「下午」）就先问清楚。' +
           '一次性的用 at（按用户消息末尾的当前时间换算成具体日期时间）；重复的用 repeat + time（weekly 还要 days，monthly 还要 day）。',
         parameters: Type.Object({
           action: Type.Union([Type.Literal('add'), Type.Literal('list'), Type.Literal('cancel')]),
@@ -341,9 +384,10 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
         name: 'skill',
         label: '写技能',
         description:
-          '新建或修改技能（一类事情的做法说明，比如写周报的格式、整理会议记录的步骤）。' +
+          '新建或修改技能（一类事情的做法说明，有好几步，比如整理会议记录的步骤、做竞品分析的流程）。' +
           'create 新建；edit 把说明里的一段原文换成新文字（小改动用它）；rewrite 整篇重写说明。' +
-          '用户纠正某类事的做法、或明确说「以后这类事都这样做」时使用；关于用户本人的偏好（称呼、口味）用 memory，不要建技能。',
+          '用户纠正某类事的做法、或明确说「以后这类事都这样做」时使用：有对应的技能就改它，没有而且以后还会做就新建；改完告诉用户改了哪个技能、改成了什么。' +
+          '关于用户本人的偏好（称呼、口味）和一句话的要求（比如「周报用表格」）用 memory，不要建技能。',
         parameters: Type.Object({
           action: Type.Union([Type.Literal('create'), Type.Literal('edit'), Type.Literal('rewrite')]),
           name: Type.String({ description: '技能名；edit / rewrite 时是要改的那个技能' }),
@@ -490,6 +534,10 @@ export function describeTool(name: string, args: Record<string, unknown>): strin
     case 'schedule': return args?.action === 'list' ? '查看提醒' : args?.action === 'cancel' ? '取消提醒' : `设${args?.kind === 'task' ? '定时任务' : '提醒'}「${a('title')}」`;
     case 'skill': return `${args?.action === 'create' ? '新建' : '修改'}技能「${a('name')}」`;
     case 'use_skill': return args?.file ? `读技能「${a('name')}」的 ${a('file')}` : `使用技能「${a('name')}」`;
+    case 'todo_write': {
+      const todos = Array.isArray(args?.todos) ? (args.todos as { status?: string }[]) : [];
+      return `更新计划（做完 ${todos.filter((t) => t?.status === 'completed').length}/${todos.length}）`;
+    }
     default: {
       const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args);
       if (w) return w;

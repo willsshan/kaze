@@ -25,7 +25,7 @@ const TEMPLATES: Record<Target, (agent: string) => string> = {
   about: () => '# 关于我\n\n## 基本\n\n## 偏好\n\n## 长期情况\n',
   memory: (agent) => `# ${agent} 的记忆\n\n## 约定\n\n## 环境\n`,
   persona: (agent) =>
-    `# 人格\n\n名字：${agent}\n\n## 说话方式\n- 先给结论，再展开；没被要求时保持简短。\n- 用用户使用的语言回答。\n- 不确定的事直接说不确定，不编造。\n`,
+    `# 人格\n\n名字：${agent}\n\n## 说话方式\n- 先给结论，再展开；简单的问题答得简短，复杂的问题答完整。\n- 用用户使用的语言回答。\n- 不确定的事直接说不确定，不编造。\n`,
 };
 const DEFAULT_SECTION: Record<Target, string> = { about: '基本', memory: '约定', persona: '说话方式' };
 export const TARGET_NAMES: Record<Target | 'today' | 'project', string> = { about: '关于我', memory: '记忆', persona: '人格', today: '今天的近况', project: '项目记忆' };

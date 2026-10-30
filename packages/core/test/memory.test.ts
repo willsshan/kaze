@@ -189,10 +189,12 @@ describe('项目记忆', () => {
     expect(residentNote('Kaze/Inbox/shop.md')).toBeNull();
   });
 
-  it('绑了文件夹的对话才有 project 的规矩', () => {
-    const ws = { root: '/x/shop', name: 'shop', shell: 'zsh' };
-    expect(buildSystemPrompt({ vaultConnected: true, webSearch: false, workspace: ws })).toContain('→ project');
-    expect(buildSystemPrompt({ vaultConnected: true, webSearch: false })).not.toContain('→ project');
+  it('绑了文件夹的对话，memory 工具才说明项目记忆怎么分', () => {
+    const memoryTool = (project?: string) =>
+      buildTools({ sessionId: 's', vault: () => null, index: () => null, webSearchKey: () => undefined, project } as never).find((t) => t.name === 'memory')!.description;
+    expect(memoryTool('/x/shop')).toContain('踩过的坑');
+    expect(memoryTool()).not.toContain('踩过的坑');
+    expect(memoryTool()).toContain('不进 about 和 memory');
   });
 });
 

@@ -13,7 +13,7 @@ import { needsApproval, type Approvals, type ApprovalMode, type ApprovalRequest 
 import { TASK_PREFIX, buildSystemPrompt, splitRefs, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
 import { dayKey, type MemoryService } from '../memory/memory.ts';
 import { buildTools, describeTool, residentNote } from './tools.ts';
-import { COMPACT, SUMMARY_PROMPT, estimateMessages, injectSummary, planCut, renderForSummary } from './compact.ts';
+import { SUMMARY_REQUEST, compactLimits, contextTokens, estimateMessages, injectSummary, planCut, renderForSummary } from './compact.ts';
 import { estimateTokens } from '../memory/memory.ts';
 import type { Skills } from '../skills/skills.ts';
 import type { McpManager } from '../mcp/mcp.ts';
@@ -432,23 +432,14 @@ export class Runtime {
   private async maybeCompact(sessionId: string, live: Live, emit: (e: ChatEvent) => void, signal?: AbortSignal) {
     const { agent } = live;
     const msgs = agent.state.messages;
-    const window = agent.state.model.contextWindow || 128_000;
-    const used = estimateTokens(agent.state.systemPrompt) + estimateMessages(msgs.slice(1)) + 2_000;
-    if (used < Math.min(COMPACT.triggerTokens, window * 0.6)) return;
-    const cut = planCut(msgs);
-    // 能压掉的内容太少（比如大部分是系统提示和最近一轮）就不压，免得每轮都压一次、白白打掉缓存
-    if (cut === null || estimateMessages(msgs.slice(1, cut)) < COMPACT.keepTokens) return;
+    const { trigger, keep } = compactLimits(agent.state.model);
+    if (contextTokens(msgs, agent.state.systemPrompt) < trigger) return;
+    const cut = planCut(msgs, keep);
+    // 能压掉的内容太少（比如刚压过、用量还是压之前的）就不压，免得每轮都压一次、白白打掉缓存
+    if (cut === null || estimateMessages(msgs.slice(1, cut)) < keep) return;
     emit({ type: 'compact', state: 'start' });
     try {
-      const model = this.gateway.resolve('kaze-small');
-      const res = await this.gateway.models.completeSimple(
-        model,
-        { systemPrompt: SUMMARY_PROMPT, messages: [{ role: 'user', content: renderForSummary(msgs.slice(1, cut)), timestamp: Date.now() }] },
-        { apiKey: this.gateway.apiKey(model.provider), signal },
-      );
-      this.gateway.record(res, 'compact', 'kaze-small', sessionId);
-      const summary = res.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('').trim();
-      if (!summary || res.stopReason === 'error') throw new Error(res.errorMessage ?? '摘要为空');
+      const summary = await this.summarize(sessionId, live, msgs.slice(0, cut), signal);
       const base = this.store.getCompaction(sessionId)?.upto ?? 1;
       this.store.setCompaction(sessionId, base + cut - 1, summary);
       agent.state.messages = [msgs[0], injectSummary(msgs[cut], summary), ...msgs.slice(cut + 1)];
@@ -458,6 +449,37 @@ export class Runtime {
       // 压缩失败就照常发送，上下文还没到模型的硬上限
       emit({ type: 'compact', state: 'end', ok: false });
     }
+  }
+
+  /**
+   * 让对话正在用的模型写摘要：原样带上要压掉的那段对话（系统提示词、工具、推理都在），末尾追加要求，前缀命中缓存。
+   * 中途换了上下文窗口小的模型、原来的前缀装不下时，改成把原文压成纯文字再写。
+   */
+  private async summarize(sessionId: string, live: Live, prefix: AgentMessage[], signal?: AbortSignal): Promise<string> {
+    const { agent } = live;
+    const model = agent.state.model;
+    const window = model.contextWindow || 128_000;
+    const ask = (content: string): AgentMessage => ({ role: 'user', content, timestamp: Date.now() });
+    const fits = estimateTokens(agent.state.systemPrompt) + estimateMessages(prefix) + 40_000 < window * 0.9;
+    const messages = fits ? [...prefix, ask(SUMMARY_REQUEST)] : [ask(`${renderForSummary(prefix.slice(1), Math.round(window * 0.8))}\n\n${SUMMARY_REQUEST}`)];
+    const context = { messages: await agent.convertToLlm(messages) };
+    const opts = {
+      apiKey: this.gateway.apiKey(model.provider), signal, sessionId,
+      // 思考强度和对话一样：DeepSeek 关掉思考时不带以前的推理，前缀就对不上了
+      reasoning: agent.state.thinkingLevel === 'off' ? undefined : agent.state.thinkingLevel,
+      maxTokens: Math.min(model.maxTokens || 32_000, 32_000),
+    };
+    const said = (m: AssistantMessage) => m.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('').trim();
+    let res = await this.gateway.models.completeSimple(model, context, opts);
+    this.gateway.record(res, 'compact', 'kaze-main', sessionId);
+    // 没听话、去调用工具了：关掉工具再写一次（这次前缀不命中缓存）
+    if (!said(res) && res.stopReason !== 'error' && res.content.some((c) => c.type === 'toolCall')) {
+      res = await this.gateway.models.completeSimple(model, context, { ...opts, toolChoice: 'none' });
+      this.gateway.record(res, 'compact', 'kaze-main', sessionId);
+    }
+    const summary = said(res);
+    if (!summary || res.stopReason === 'error') throw new Error(res.errorMessage ?? '摘要为空');
+    return summary;
   }
 
   /**
@@ -632,7 +654,7 @@ export class Runtime {
         // 执行过的命令、改过的文件，挂到这一轮的回答上
         const activity = (m.details as { activity?: Activity } | undefined)?.activity;
         const last = out.at(-1);
-        if (activity && last?.role === 'assistant') last.activity = [...(last.activity ?? []), activity];
+        if (activity && last?.role === 'assistant') last.activity = addActivity(last.activity, activity);
       }
     }
     return out;
@@ -654,6 +676,13 @@ function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   return content.flatMap((c: { type: string; text?: string }) => (c.type === 'text' && c.text ? [c.text] : [])).join('');
+}
+
+/** 一轮里的步骤清单只留最新的一份，放在第一次出现的位置；命令和文件按顺序往后加 */
+function addActivity(list: Activity[] | undefined, a: Activity): Activity[] {
+  const items = list ?? [];
+  const i = a.kind === 'todo' ? items.findIndex((x) => x.kind === 'todo') : -1;
+  return i >= 0 ? items.map((x, j) => (j === i ? a : x)) : [...items, a];
 }
 
 function sumUsage(a: NonNullable<DisplayMessage['usage']>, b: NonNullable<DisplayMessage['usage']>) {

@@ -161,7 +161,34 @@ function FileRow({ a, change, onView, onRevert }: {
   );
 }
 
-/** 一轮回答里执行的命令和改过的文件 */
+const TODO_STATUS = { pending: '还没开始', in_progress: '正在做', completed: '做完了' } as const;
+
+/** Kaze 列的步骤清单：做完的打勾，正在做的那一步加粗 */
+function TodoCard({ a }: { a: Extract<Activity, { kind: 'todo' }> }) {
+  if (!a.items.length) return null;
+  const done = a.items.filter((t) => t.status === 'completed').length;
+  return (
+    <div className="todo-card">
+      <div className="todo-head">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M6.5 4h7M6.5 8h7M6.5 12h7" /><path d="m2.5 4 .9.9 1.6-1.8M2.5 8h2.5M2.5 12h2.5" /></svg>
+        <b>计划</b>
+        <span>做完 {done}/{a.items.length}</span>
+      </div>
+      <ul className="todo-list">
+        {a.items.map((t, i) => (
+          <li key={i} className={t.status} title={TODO_STATUS[t.status]}>
+            <span className="todo-mark" aria-label={TODO_STATUS[t.status]}>
+              {t.status === 'completed' && <svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m2 5.2 2 2 4-4.4" /></svg>}
+            </span>
+            <span className="todo-text">{t.content}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** 一轮回答里执行的命令、改过的文件和步骤清单 */
 export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }: {
   items: Activity[]; changes: Map<number, ChangeSummary>;
   onView: (changeId: number) => void; onRevert: (changeId: number) => void;
@@ -172,7 +199,9 @@ export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }:
     <div className="activity">
       {items.map((a) => a.kind === 'command'
         ? <CommandBlock key={a.id} a={a} onAllowWrite={onAllowWrite} />
-        : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
+        : a.kind === 'todo'
+          ? <TodoCard key="todo" a={a} />
+          : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
     </div>
   );
 }

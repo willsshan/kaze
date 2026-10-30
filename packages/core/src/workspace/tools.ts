@@ -28,7 +28,11 @@ export type Activity =
       blocked?: 'readonly' | 'secret' | 'busy' }
   | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean;
       /** 改的是哪台服务器上的文件（服务器名）；backup：改之前备份到了哪里 */
-      server?: string; backup?: string };
+      server?: string; backup?: string }
+  /** 模型列的步骤清单（todo_write）：一轮里只显示最新的那份 */
+  | { kind: 'todo'; id: string; items: TodoItem[] };
+
+export type TodoItem = { content: string; status: 'pending' | 'in_progress' | 'completed' };
 
 export type WorkspaceToolContext = {
   sessionId: string;

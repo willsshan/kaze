@@ -1171,6 +1171,18 @@ kbd { font-family: inherit; font-size: 11px; line-height: 1; padding: 3px 5px; b
 .file-stat .add { color: var(--sage); }
 .file-stat .del { color: var(--danger); }
 .file-row.reverted .file-path { text-decoration: line-through; color: var(--muted); }
+.todo-card { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); padding: 8px 12px 10px; font-size: 12.5px; }
+.todo-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
+.todo-head > svg { flex-shrink: 0; color: var(--accent); }
+.todo-head b { font-weight: 600; color: var(--text); }
+.todo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.todo-list li { display: flex; align-items: flex-start; gap: 8px; line-height: 1.5; }
+.todo-mark { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; width: 13px; height: 13px; margin-top: 2.5px; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--muted) 55%, transparent); }
+.todo-text { min-width: 0; overflow-wrap: anywhere; color: color-mix(in srgb, var(--text) 82%, var(--muted)); }
+.todo-list li.in_progress .todo-mark { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.todo-list li.in_progress .todo-text { color: var(--text); font-weight: 600; }
+.todo-list li.completed .todo-mark { border-color: var(--sage); background: var(--sage); color: var(--bg); }
+.todo-list li.completed .todo-text { color: var(--muted); text-decoration: line-through; }
 .changes-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; max-height: 50vh; }
 .dialog-icon.file { color: var(--accent); background: var(--accent-soft); }
 .dialog-icon.cmd-icon { color: var(--warn); background: var(--warn-soft); }

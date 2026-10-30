@@ -1295,10 +1295,11 @@ function ToolTrail({ tools }: { tools: string[] }) {
   );
 }
 
-/** 按 id 更新一步；没有就加在后面 */
+/** 按 id 更新一步；没有就加在后面。步骤清单一轮只留最新的一份，在原来的位置更新 */
 function upsert(list: Activity[] | undefined, a: Activity): Activity[] {
   const items = list ?? [];
-  return items.some((x) => x.id === a.id) ? items.map((x) => (x.id === a.id ? a : x)) : [...items, a];
+  const i = items.findIndex((x) => x.id === a.id || (a.kind === 'todo' && x.kind === 'todo'));
+  return i >= 0 ? items.map((x, j) => (j === i ? a : x)) : [...items, a];
 }
 
 function ApprovalDialog({ req, who = 'Kaze', onAnswer }: { req: Extract<ApprovalEvent, { kind: 'edit_note' | 'mcp_tool' | 'fetch_url' }>; who?: string; onAnswer: (approve: boolean, remember: boolean) => void }) {

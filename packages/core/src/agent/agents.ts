@@ -81,7 +81,7 @@ export const GROUP_TEMPLATES: { key: string; name: string; intro: string; goal: 
 /** 按模板（或空白）生成人格文件的内容 */
 export function personaText(name: string, templateKey?: string): string {
   const t = [...AGENT_TEMPLATES, ...ROLE_TEMPLATES].find((x) => x.key === templateKey);
-  const style = t?.style ?? ['先给结论，再展开；没被要求时保持简短。', '用用户使用的语言回答。', '不确定的事直接说不确定，不编造。'];
+  const style = t?.style ?? ['先给结论，再展开；简单的问题答得简短，复杂的问题答完整。', '用用户使用的语言回答。', '不确定的事直接说不确定，不编造。'];
   return `# 人格\n\n名字：${name}\n${t ? `\n## 擅长\n- ${t.intro}\n` : ''}\n## 说话方式\n${style.map((s) => `- ${s}`).join('\n')}\n`;
 }
 
