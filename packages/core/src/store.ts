@@ -5,7 +5,7 @@ import { openDb, tx, type DB } from './sqlite.ts';
 import { indexText } from './search/cjk.ts';
 import { searchChats, type ChatSearchOptions } from './search/chats.ts';
 import { stripTaskPrefix, stripTime } from './agent/prompt.ts';
-import { SCHEDULE_MIGRATION } from './schedule/schedule.ts';
+import { SCHEDULE_GRANTS_MIGRATION, SCHEDULE_MIGRATION } from './schedule/schedule.ts';
 import { AGENTS_MIGRATION } from './agent/agents.ts';
 import { GROUPS_MIGRATION } from './group/groups.ts';
 import { SERVER_KEY_MIGRATION, SERVERS_MIGRATION } from './ssh/servers.ts';
@@ -106,6 +106,8 @@ const MIGRATIONS = [
   `ALTER TABLE sessions ADD COLUMN memory_off INTEGER NOT NULL DEFAULT 0;`,
   // 服务器指定密钥文件登录
   SERVER_KEY_MIGRATION,
+  // 定时任务的授权单
+  SCHEDULE_GRANTS_MIGRATION,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */

@@ -49,10 +49,11 @@ export const NO_MEMORY_SUGGESTIONS = [
 ];
 
 /** 侧栏导航的线条小图标 */
-export function NavIcon({ name }: { name: 'chat' | 'memory' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings' }) {
+export function NavIcon({ name }: { name: 'chat' | 'memory' | 'todos' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings' }) {
   const p = {
     chat: <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.5 3v-3A2.5 2.5 0 0 1 4 10.5Z" />,
     memory: <><path d="M5 3.5h8.5A1.5 1.5 0 0 1 15 5v11.5H6.5A1.5 1.5 0 0 1 5 15Z" /><path d="M5 15a1.5 1.5 0 0 1 1.5-1.5H15M8 7h4" /></>,
+    todos: <><rect x="3.5" y="3.5" width="13" height="13" rx="3.2" /><path d="m7 10.2 2.1 2.1 4-4.4" /></>,
     reminders: <path d="M10 3.5a4.5 4.5 0 0 0-4.5 4.5v2.7L4 13.5h12l-1.5-2.8V8A4.5 4.5 0 0 0 10 3.5ZM8.3 16a1.8 1.8 0 0 0 3.4 0" />,
     extensions: <path d="M8 3.5a1.75 1.75 0 0 1 3.5 0V5H14a1 1 0 0 1 1 1v2.5h-1.25a1.75 1.75 0 0 0 0 3.5H15V15a1 1 0 0 1-1 1h-2.5v-1.25a1.75 1.75 0 0 0-3.5 0V16H5a1 1 0 0 1-1-1v-3h1.25a1.75 1.75 0 0 0 0-3.5H4V6a1 1 0 0 1 1-1h3Z" />,
     journal: <><circle cx="10" cy="10" r="6.5" /><path d="M10 6.5V10l2.5 1.5" /></>,

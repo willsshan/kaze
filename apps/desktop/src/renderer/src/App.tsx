@@ -21,6 +21,7 @@ import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage,
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
 import { AgentAvatar, AgentDialog, CardExportDialog, CardImportDialog } from './agents.tsx';
 import { Rail, type RailView } from './rail.tsx';
+import { TodosPage } from './todos.tsx';
 import { GroupAvatar, GroupDialog, GroupSettings, GroupWelcome, RelayCard, mentionHint, nameOf, useMentions, withMentions } from './groups.tsx';
 
 /** 侧边栏对话名后面的小点：在后台回答时一闪一闪，等你确认操作时变成强调色 */
@@ -30,13 +31,22 @@ function LiveDot({ id }: { id: string }) {
 }
 
 type View = RailView;
-const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', reminders: '提醒', servers: '服务器', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
+const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', todos: '待办', reminders: '提醒', servers: '服务器', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
 
 /** 任意一家服务商有 Key 就算连上了 */
 const anyKey = () => api.providers().then((r) => r.providers.some((p) => p.hasKey)).catch(() => true);
 
 export function App() {
   const [view, setView] = useState<View>('chat');
+  // 侧栏待办图标上的数字：今天到期和已过期的条数。对话里 Kaze 可能刚加了一条、过了零点会变，所以隔一会儿、回到窗口、换页时都问一次
+  const [todoDue, setTodoDue] = useState(0);
+  useEffect(() => {
+    const load = () => void api.todoCount().then((r) => setTodoDue(r.due)).catch(() => {});
+    load();
+    const t = setInterval(load, 30_000);
+    window.addEventListener('focus', load);
+    return () => { clearInterval(t); window.removeEventListener('focus', load); };
+  }, [view]);
   /** 从对话标题栏的「项目记忆」点进记忆页时，直接打开这个文件夹的那篇 */
   const [memoryProject, setMemoryProject] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -309,6 +319,7 @@ export function App() {
         names={VIEW_NAMES}
         settingsTip={coreError ? '后台未连接' : notes?.path ? `后台运行中 · 已索引 ${notes.notes} 篇笔记` : '后台运行中'}
         settingsBad={!!coreError}
+        todoDue={todoDue}
         onSwitch={(id) => void switchAgent(id)}
         onView={(v) => { setMemoryProject(null); setView(v); }}
         onNew={() => setAgentDialog({ agent: null })}
@@ -469,6 +480,7 @@ export function App() {
             </section>
           </div>
         ) : <Memory key={agentId} agent={agent} project={memoryProject} onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />)}
+        {view === 'todos' && <TodosPage onGoSettings={() => setView('settings')} onDueCount={setTodoDue} />}
         {view === 'reminders' && <Reminders agents={agents} agentId={agentId} onOpenSession={(id) => void openSession(id)} />}
         {view === 'servers' && <ServersPage onNewChat={(id) => void newChat(undefined, id)} onOpenSession={(id) => void openSession(id)} onChanged={refreshServers} />}
         {view === 'extensions' && <Extensions />}

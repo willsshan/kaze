@@ -1,5 +1,6 @@
 // Prompt 布局：不变的内容放在最前面，会变的（当前时间）放在最后一条用户消息里。
 // 实测：时间放在 system 开头会让 DeepSeek 缓存命中率从 93% 掉到 0%。
+import type { TaskGrant } from './approvals.ts';
 
 export type PromptOptions = {
   vaultConnected: boolean;
@@ -57,7 +58,7 @@ export function buildSystemPrompt(o: PromptOptions = { vaultConnected: false, we
   if (o.mcp?.length) can.push(`- 接入了这些外部工具服务（MCP）：${o.mcp.join('、')}。它们的工具名以 mcp__ 开头，有的调用前需要用户确认。`);
   const parts = [
     '你是用户的私人 Agent，运行在用户自己的电脑上。你的名字和说话方式见「人格」。',
-    `## 你现在能做的事\n${can.join('\n')}\n- 设置提醒和定时任务（schedule）。\n- 要好几步才能做完的事，用 todo_write 列出步骤、边做边更新进度。`,
+    `## 你现在能做的事\n${can.join('\n')}\n- 设置提醒和定时任务（schedule）。${o.vaultConnected ? '\n- 记待办、查待办（todos）：用户自己要做的事，按分组存在 Kaze/待办/ 里。' : ''}\n- 要好几步才能做完的事，用 todo_write 列出步骤、边做边更新进度（这是你干活的步骤，不是用户的待办）。`,
     '## 使用笔记的规矩\n' +
       [
         '- 用户问到自己记过、写过、计划过的事，先 search 再回答；引用笔记时写出笔记路径。',
@@ -157,12 +158,26 @@ export function stripTime(text: string): string {
   return text.replace(TIME_TAG, '');
 }
 
-/** 定时任务发给模型的开场说明。界面显示和搜索时去掉，只留任务本身 */
-export const TASK_PREFIX = (title: string) =>
-  `【定时任务「${title}」自动运行中。用户现在不在电脑前，你的回答会以系统通知的形式发给用户。】\n` +
-  '请直接完成下面的事，不要向用户提问；需要用户确认的操作（比如修改用户的笔记）先不做，在结果里说明。回答要简洁，第一句就是结论。\n\n';
+/**
+ * 定时任务发给模型的开场说明。界面显示和搜索时去掉，只留任务本身。
+ * grants：这个任务的授权单，允许的照原样做就不会被拦，不允许的别再试
+ */
+export const TASK_PREFIX = (title: string, grants: TaskGrant[] = []) => {
+  // 一条占一行：多行命令压成一行，免得空行把授权单截断
+  const line = (g: TaskGrant) => `- ${g.what}：${g.target.replace(/\s*\n\s*/g, ' ')}${g.where ? `（在 ${g.where}）` : ''}`;
+  const allowed = grants.filter((g) => g.state === 'allowed').map(line);
+  const denied = grants.filter((g) => g.state === 'denied').map(line);
+  return (
+    `【定时任务「${title}」自动运行中。用户现在不在电脑前，你的回答会以系统通知的形式发给用户。】\n` +
+    '请直接完成下面的事，不要向用户提问。需要用户确认的操作不会执行，Kaze 会把它记在这个任务上请用户允许；遇到了就在结果里说明哪一步没做，不要换别的写法绕过去。回答要简洁，第一句就是结论。\n' +
+    (allowed.length ? `用户已经允许这个任务做下面这些事，照原样做（命令一字不改，在写明的文件夹里运行）就不用确认：\n${allowed.join('\n')}\n` : '') +
+    (denied.length ? `用户不让这个任务做下面这些事，跳过它们：\n${denied.join('\n')}\n` : '') +
+    '\n'
+  );
+};
 
-const TASK_TAG = /^【定时任务「.*?」自动运行中。[^\n]*\n[^\n]*\n\n/;
+// 开头两行之后可能跟着授权单（一行一条，不会有空行），到第一个空行为止
+const TASK_TAG = /^【定时任务「.*?」自动运行中。[^\n]*\n[^\n]*\n(?:[^\n]+\n)*\n/;
 
 export function stripTaskPrefix(text: string): string {
   return text.replace(TASK_TAG, '');

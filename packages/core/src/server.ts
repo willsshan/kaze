@@ -2,7 +2,7 @@
 // 对话用 SSE 流式返回；以后的工具审批、通知推送再加 WebSocket。
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { NOTE_KINDS, draftNote, linkedNote, noteFolders, saveNote, type NoteKind } from './notes/session-note.ts';
 import { THINKING_LEVELS, type ConfigStore, type Config, type McpServerConfig, type ThinkingLevel } from './config.ts';
@@ -38,16 +38,17 @@ import type { Servers, ServerPerm } from './ssh/servers.ts';
 import { SERVER_PERMS } from './ssh/servers.ts';
 import type { Ssh } from './ssh/ssh.ts';
 import { serverRoutes } from './ssh/routes.ts';
+import { TodoError, viewOf, ymd, type TodoInput, type TodoPatch, type TodoRef, type Todos } from './todos/todos.ts';
 
 export type AppDeps = {
   token: string; store: Store; runtime: Runtime; config: ConfigStore; notes: Notes; journal: Journal; approvals: Approvals;
-  memory: MemoryService; background: Background; gateway: ModelGateway; skills: Skills; mcp: McpManager; scheduler: Scheduler;
+  memory: MemoryService; background: Background; gateway: ModelGateway; skills: Skills; mcp: McpManager; scheduler: Scheduler; todos: Todos;
   changes: Changes; agents: Agents; groups: Groups; groupChat: GroupChat;
   servers: Servers; ssh: Ssh;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents, groups, groupChat, servers, ssh } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh } = deps;
   /** 请求里带的 agent（查询参数或请求体）对应的记忆；没带或找不到就是 Kaze */
   const memoryFor = (id: string | null | undefined) => runtime.memoryOf(agents.resolve(id));
   const app = new Hono();
@@ -615,6 +616,16 @@ export function createApp(deps: AppDeps) {
       return c.json({ error: (e as Error).message }, 400);
     }
   });
+  // 定时任务授权单上的一条：允许、不允许，或者收回（null）
+  app.put('/schedules/:id/grants', async (c) => {
+    const { key, state } = await c.req.json<{ key: string; state: 'allowed' | 'denied' | null }>();
+    try {
+      scheduler.setGrant(c.req.param('id'), key, state === 'allowed' || state === 'denied' ? state : null);
+      return c.json(view(scheduler.get(c.req.param('id'))!));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
   app.delete('/schedules/:id', (c) => c.json({ ok: scheduler.remove(c.req.param('id')) }));
   app.post('/schedules/:id/run', async (c) => {
     try {
@@ -624,6 +635,41 @@ export function createApp(deps: AppDeps) {
       return c.json({ error: (e as Error).message }, 400);
     }
   });
+
+  // ---------- 待办 ----------
+  // 每次改完都把整份清单还回去，界面直接换上
+  const todoList = () => {
+    const today = ymd(new Date());
+    if (!todos.available) return { available: false, today, groups: [] };
+    return { available: true, today, groups: todos.groups().map((g) => ({ ...g, todos: g.todos.map((t) => viewOf(t, today)) })) };
+  };
+  const todoAct = async (c: Context, f: (b: never) => void) => {
+    try {
+      f(await c.req.json<never>());
+      return c.json(todoList());
+    } catch (e) {
+      if (e instanceof TodoError || e instanceof VaultError) return c.json({ error: e.message, ...todoList() }, 400);
+      throw e;
+    }
+  };
+  const user = { actor: 'user' as const };
+  app.get('/todos', (c) => c.json(todoList()));
+  app.post('/todos', (c) => todoAct(c, (b: { group: string; input: TodoInput; parent?: TodoRef }) => void todos.add(b.group, b.input, user, b.parent)));
+  app.put('/todos', (c) => todoAct(c, (b: { ref: TodoRef; patch: TodoPatch }) => todos.update(b.ref, b.patch, user)));
+  app.post('/todos/done', (c) => todoAct(c, (b: { ref: TodoRef; done: boolean }) => todos.toggle(b.ref, b.done, user)));
+  app.post('/todos/reorder', (c) => todoAct(c, (b: { ref: TodoRef; target: TodoRef; where: 'before' | 'after' }) => todos.reorder(b.ref, b.target, b.where === 'before' ? 'before' : 'after', user)));
+  // 侧栏图标上的数字：只要一个数，不用整份清单
+  app.get('/todos/count', (c) => {
+    try {
+      return c.json({ due: todos.dueCount() });
+    } catch {
+      return c.json({ due: 0 });
+    }
+  });
+  app.post('/todos/delete', (c) => todoAct(c, (b: { ref: TodoRef }) => todos.remove(b.ref, user)));
+  app.post('/todos/groups', (c) => todoAct(c, (b: { name: string }) => todos.createGroup(b.name, user)));
+  app.put('/todos/groups', (c) => todoAct(c, (b: { from: string; to: string }) => todos.renameGroup(b.from, b.to, user)));
+  app.post('/todos/groups/delete', (c) => todoAct(c, (b: { name: string }) => todos.removeGroup(b.name, user)));
 
   // ---------- 快速唤起 ----------
   app.post('/quick/note', async (c) => {

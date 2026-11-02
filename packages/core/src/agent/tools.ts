@@ -13,6 +13,7 @@ import { parseSkill, renderSkill, SKILLS_DIR, type Skills } from '../skills/skil
 import { parseLocal, repeatText, whenText, type Repeat, type Scheduler } from '../schedule/schedule.ts';
 import { describeWorkspaceTool, type TodoItem } from '../workspace/tools.ts';
 import { describeServerTool } from '../ssh/tools.ts';
+import { DEFAULT_GROUP, TodoError, dueLabel, listForModel, ymd, type TodoFilter, type TodoRepeat, type Todos } from '../todos/todos.ts';
 
 export type ToolContext = {
   sessionId: string;
@@ -28,6 +29,8 @@ export type ToolContext = {
   searchChats?: (query: string, limit: number) => { sessionId: string; title: string; role: string; text: string; createdAt: number }[];
   skills?: Skills;
   schedules?: Scheduler;
+  /** 用户的待办（存在笔记文件夹的 Kaze/待办/ 里） */
+  todos?: Todos;
   /** 这个对话属于哪个 Agent：新建的定时任务归它，查看和取消也只看它的 */
   agentId?: string;
   /** 定时任务自己在跑（用户不在场）时为 true：不让它再建新的定时任务 */
@@ -377,6 +380,87 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
     );
   }
 
+  if (ctx.todos) {
+    const todos = ctx.todos;
+    const meta = { actor: 'kaze' as const, sessionId: ctx.sessionId };
+    const repeatOf = (p: { repeat?: string; days?: number[]; day?: number }): TodoRepeat | null | undefined => {
+      switch (p.repeat) {
+        case undefined: return undefined;
+        case 'none': return null;
+        case 'weekly': return { type: 'weekly', days: [...new Set(p.days ?? [])].filter((d) => d >= 1 && d <= 7).sort() };
+        case 'monthly': return { type: 'monthly', day: p.day ?? null };
+        default: return { type: p.repeat as 'daily' | 'weekdays' };
+      }
+    };
+    tools.push(
+      tool({
+        name: 'todos',
+        label: '待办',
+        description:
+          '查看和管理用户自己的待办清单。待办存在笔记文件夹 Kaze/待办/ 里，一个分组一篇笔记，长期保存，用户在「待办」页也能看、能勾。' +
+          '和 todo_write 不是一回事：todo_write 是你这次干活的步骤清单，这里是用户自己要做的事。' +
+          '用户说「记个待办」「加到待办」「我要记得做…」时用 add；问「今天/这周有什么要做」先 list。' +
+          '日期按用户消息末尾的当前时间换算成 YYYY-MM-DD；只有用户说了几点才填 time（到点会发通知），只说了哪天的当天早上 9 点会汇总提醒。' +
+          '分组用用户说的（工作、生活…），没说就放收件箱，不存在的分组会自动建。update / done / undo / delete 用 list 返回的编号，改过的待办编号会变，以返回的新编号为准。',
+        parameters: Type.Object({
+          action: Type.Union([Type.Literal('list'), Type.Literal('add'), Type.Literal('update'), Type.Literal('done'), Type.Literal('undo'), Type.Literal('delete'), Type.Literal('groups')]),
+          filter: Type.Optional(Type.Union([Type.Literal('today'), Type.Literal('week'), Type.Literal('all'), Type.Literal('done')], { description: 'list 用：today 今天到期和已过期的，week 7 天内到期的，all 所有没做完的（默认），done 最近做完的' })),
+          group: Type.Optional(Type.String({ description: `add：放进哪个分组，默认「${DEFAULT_GROUP}」；list：只看这个分组；update：挪到这个分组` })),
+          id: Type.Optional(Type.String({ description: 'update / done / undo / delete：list 返回的编号' })),
+          text: Type.Optional(Type.String({ description: 'add / update：待办内容，一句话' })),
+          due: Type.Optional(Type.String({ description: 'add / update：哪天到期 YYYY-MM-DD；update 时传空字符串表示去掉日期' })),
+          time: Type.Optional(Type.String({ description: 'add / update：几点 HH:MM，要和 due 一起用' })),
+          repeat: Type.Optional(Type.Union([Type.Literal('none'), Type.Literal('daily'), Type.Literal('weekdays'), Type.Literal('weekly'), Type.Literal('monthly')], { description: '重复；要有 due。weekly 可以给 days，monthly 可以给 day，不给就按 due 那天算；none 去掉重复' })),
+          days: Type.Optional(Type.Array(Type.Integer({ minimum: 1, maximum: 7 }), { description: 'weekly 用：1=周一 … 7=周日' })),
+          day: Type.Optional(Type.Integer({ minimum: 1, maximum: 31, description: 'monthly 用：几号' })),
+          important: Type.Optional(Type.Boolean({ description: '标成重要' })),
+          parent: Type.Optional(Type.String({ description: 'add 子任务时：父待办的编号' })),
+        }),
+        async execute(p) {
+          const today = ymd(new Date());
+          try {
+            if (p.action === 'list') {
+              const groups = todos.groups().filter((g) => !p.group || g.name === p.group.trim());
+              if (p.group && !groups.length) return text(`没有「${p.group}」这个分组。现有分组：${todos.groups().map((g) => g.name).join('、')}`);
+              const filter: TodoFilter = p.filter ?? 'all';
+              const body = listForModel(groups, filter, today);
+              const what = { today: '今天到期和已过期的', week: '7 天内到期的', all: '没做完的', done: '最近做完的' }[filter];
+              return text(body ? `今天是 ${today}。${what}待办：\n${body}` : `今天是 ${today}，没有${what}待办。`);
+            }
+            if (p.action === 'groups') {
+              return text(todos.groups().map((g) => `${g.name}（${g.todos.filter((t) => !t.done).length} 条没做完）`).join('\n'));
+            }
+            if (p.action === 'add') {
+              if (!p.text?.trim()) return text('add 要写 text');
+              const parent = p.parent ? todos.byId(p.parent) : null;
+              if (parent?.parent) return text('子任务下面不能再加子任务，加到它的父待办下面');
+              const t = todos.add(parent?.todo.group ?? p.group?.trim() ?? DEFAULT_GROUP, { text: p.text, due: p.due, time: p.time, repeat: repeatOf(p) ?? null, important: p.important }, meta, parent?.todo);
+              const when = t.due ? `｜到期 ${dueLabel(t.due, t.time, today)}${t.time ? '（到点会发通知）' : ''}` : '';
+              return text(`已加到「${t.group}」${parent ? `「${parent.todo.text}」下面` : ''}：[${t.id}] ${t.text}${when}。用户可以在「待办」页查看。`, { id: t.id });
+            }
+            if (!p.id) return text(`${p.action} 要给编号（id），先 list 看看`);
+            const hit = todos.byId(p.id);
+            if (p.action === 'done' || p.action === 'undo') {
+              todos.toggle(hit.todo, p.action === 'done', meta, today);
+              const next = p.action === 'done' && hit.todo.repeat && !hit.parent ? '这是重复的待办，下一次已经排上了。' : '';
+              return text(`${p.action === 'done' ? '已勾掉' : '已改回没做完'}：${hit.todo.text}。${next}`);
+            }
+            if (p.action === 'delete') {
+              if (ctx.unattended?.()) return text('定时任务运行时不能删待办，请在结果里告诉用户。');
+              todos.remove(hit.todo, meta);
+              return text(`已删掉：${hit.todo.text}${hit.todo.subtasks.length ? `（连同 ${hit.todo.subtasks.length} 条子任务）` : ''}。用户可以在「改动记录」里撤销。`);
+            }
+            todos.update(hit.todo, { text: p.text, due: p.due === undefined ? undefined : p.due || null, time: p.time, repeat: repeatOf(p), important: p.important, group: p.group?.trim() || undefined }, meta);
+            return text(`已改好。改过的待办编号变了，要再改先 list。`);
+          } catch (e) {
+            if (e instanceof TodoError || e instanceof VaultError) return text(e.message);
+            throw e;
+          }
+        },
+      }),
+    );
+  }
+
   if (ctx.skills) {
     const skills = ctx.skills;
     tools.push(
@@ -531,6 +615,10 @@ export function describeTool(name: string, args: Record<string, unknown>): strin
     case 'edit_note': return `修改 ${a('path')}`;
     case 'web_search': return `搜索网页「${a('query')}」`;
     case 'fetch_url': return `打开 ${a('url').length > 80 ? `${a('url').slice(0, 80)}…` : a('url')}`;
+    case 'todos': {
+      const act = { list: '查看待办', groups: '查看待办分组', add: `记待办「${a('text')}」`, update: '改待办', done: '勾掉待办', undo: '把待办改回没做完', delete: '删待办' }[String(args?.action)];
+      return act ?? '待办';
+    }
     case 'schedule': return args?.action === 'list' ? '查看提醒' : args?.action === 'cancel' ? '取消提醒' : `设${args?.kind === 'task' ? '定时任务' : '提醒'}「${a('title')}」`;
     case 'skill': return `${args?.action === 'create' ? '新建' : '修改'}技能「${a('name')}」`;
     case 'use_skill': return args?.file ? `读技能「${a('name')}」的 ${a('file')}` : `使用技能「${a('name')}」`;

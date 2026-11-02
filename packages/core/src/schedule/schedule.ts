@@ -3,6 +3,7 @@
 // 时间规则只用人能看懂的几种：一次、每天、工作日、每周几、每月几号，全部按本机时区。
 import { randomUUID } from 'node:crypto';
 import type { DB } from '../sqlite.ts';
+import type { TaskGrant } from '../agent/approvals.ts';
 
 export type Repeat =
   | { type: 'once'; at: number }
@@ -31,6 +32,8 @@ export type Schedule = {
   createdAt: number;
   /** 属于哪个 Agent：定时任务由它来做 */
   agentId: string;
+  /** 定时任务的授权单：被拦下的、允许的、不允许的操作 */
+  grants: TaskGrant[];
 };
 
 export type ScheduleInput = { kind: 'remind' | 'task'; title: string; prompt?: string | null; repeat: Repeat; createdIn?: string | null; agentId?: string };
@@ -131,6 +134,9 @@ export function repeatText(r: Repeat, now = Date.now()): string {
 export type Fire = (s: Schedule, late: boolean) => Promise<void>;
 
 const TICK_MS = 20_000;
+/** 一次运行最多记几条被拦下的（模型换着写法反复试的，不全列出来）；一个任务的授权单最多几条 */
+const MAX_BLOCKED = 5;
+const MAX_GRANTS = 30;
 /** 电脑睡眠或关机错过太久的一次性提醒仍然补发，但标注「错过了」 */
 const LATE_MS = 10 * 60_000;
 
@@ -222,6 +228,35 @@ export class Scheduler {
     }
   }
 
+  /**
+   * 一次运行结束：这次被拦下的换掉上次的（上次拦下、这次没碰到的不再提），允许和不允许的留着。
+   * 返回这次被拦下、要用户处理的
+   */
+  recordBlocked(id: string, hits: Omit<TaskGrant, 'state' | 'at'>[], now = Date.now()): TaskGrant[] {
+    const s = this.get(id);
+    if (!s) return [];
+    const kept = s.grants.filter((g) => g.state !== 'blocked');
+    const blocked: TaskGrant[] = [];
+    for (const h of hits) {
+      if (kept.some((g) => g.key === h.key) || blocked.some((g) => g.key === h.key)) continue;
+      if (blocked.length < MAX_BLOCKED && kept.length + blocked.length < MAX_GRANTS) blocked.push({ ...h, state: 'blocked', at: now });
+    }
+    this.saveGrants(id, [...blocked, ...kept]);
+    return blocked;
+  }
+
+  /** 用户在「提醒」页处理一条：允许、不允许，或者收回（删掉，下次碰到再问） */
+  setGrant(id: string, key: string, state: 'allowed' | 'denied' | null, now = Date.now()) {
+    const s = this.get(id);
+    if (!s) throw new Error('没有这个定时任务');
+    if (!s.grants.some((g) => g.key === key)) throw new Error('这一项已经不在了，刷新一下再试');
+    this.saveGrants(id, state ? s.grants.map((g) => (g.key === key ? { ...g, state, at: now } : g)) : s.grants.filter((g) => g.key !== key));
+  }
+
+  private saveGrants(id: string, grants: TaskGrant[]) {
+    this.db.prepare('UPDATE schedules SET grants = ? WHERE id = ?').run(JSON.stringify(grants), id);
+  }
+
   setResult(id: string, result: string) {
     this.db.prepare('UPDATE schedules SET last_result = ? WHERE id = ?').run(result.slice(0, 2000), id);
   }
@@ -232,7 +267,7 @@ function toSchedule(r: Row): Schedule {
   return {
     id: r.id, kind: r.kind, title: r.title, prompt: r.prompt, repeat: JSON.parse(r.repeat) as Repeat, enabled: !!r.enabled,
     nextRun: r.next_run, lastRun: r.last_run, lastStatus: r.last_status, lastResult: r.last_result, sessionId: r.session_id,
-    createdIn: r.created_in, createdAt: r.created_at, agentId: r.agent_id ?? 'kaze',
+    createdIn: r.created_in, createdAt: r.created_at, agentId: r.agent_id ?? 'kaze', grants: JSON.parse(r.grants ?? '[]') as TaskGrant[],
   };
 }
 
@@ -242,3 +277,6 @@ export const SCHEDULE_MIGRATION = `CREATE TABLE schedules (
   session_id TEXT, created_in TEXT, created_at INTEGER NOT NULL
 );
 CREATE INDEX schedules_next ON schedules(enabled, next_run);`;
+
+/** 定时任务的授权单 */
+export const SCHEDULE_GRANTS_MIGRATION = `ALTER TABLE schedules ADD COLUMN grants TEXT NOT NULL DEFAULT '[]';`;

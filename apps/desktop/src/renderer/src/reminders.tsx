@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { TaskGrant } from '@kaze/core';
 import { api, type Agent, type ParsedSchedule, type ScheduleView } from './api.ts';
 import { AgentAvatar } from './agents.tsx';
 import { Toggle } from './extensions.tsx';
@@ -70,6 +71,7 @@ export function Reminders({ agents, agentId, onOpenSession }: { agents: Agent[];
                   {s.lastResult && <p>{s.lastResult}</p>}
                 </div>
               )}
+              <Grants grants={s.grants} onSet={(key, state) => void act(() => api.setScheduleGrant(s.id, key, state))} />
               <div className="sched-actions">
                 <button className="link small" disabled={running === s.id} onClick={() => { setRunning(s.id); void act(() => api.runSchedule(s.id)).finally(() => setRunning(null)); }}>
                   {running === s.id ? `${agentOf(s.agentId)?.name ?? 'Kaze'} 正在做…` : '现在试一下'}
@@ -111,6 +113,51 @@ export function Reminders({ agents, agentId, onOpenSession }: { agents: Agent[];
       <h2>定时任务<span className="tab-count">{tasks.length}</span></h2>
       {tasks.length ? <div className="sched-list">{tasks.map(card)}</div> : <p className="muted small sched-empty">还没有定时任务。比如「每天早上 8 点帮我总结昨天的日记」，Kaze 会按时去做，把结论发通知给你；每次运行按正常对话计费。</p>}
     </div>
+  );
+}
+
+/**
+ * 定时任务的授权单：上次被拦下的放最上面，问用户允许不允许；处理过的收成一行行小字，可以随时改。
+ * 什么都没有就不占地方
+ */
+function Grants({ grants, onSet }: { grants: TaskGrant[]; onSet: (key: string, state: 'allowed' | 'denied' | null) => void }) {
+  const blocked = grants.filter((g) => g.state === 'blocked');
+  const settled = grants.filter((g) => g.state !== 'blocked');
+  if (!grants.length) return null;
+  const item = (g: TaskGrant) => (
+    <span className="grant-item">
+      <span className="grant-what">{g.what}</span>
+      <code className="grant-target" title={g.target}>{g.target}</code>
+      {g.where && <span className="grant-where muted">在 {g.where}</span>}
+    </span>
+  );
+  return (
+    <>
+      {blocked.length > 0 && (
+        <div className="grant-ask">
+          <strong>上次有{blocked.length > 1 ? ' ' + blocked.length + ' ' : '一'}步没做，要你决定</strong>
+          {blocked.map((g) => (
+            <div key={g.key} className="grant-row">
+              {item(g)}
+              <span className="grant-buttons">
+                <button className="btn-outline small" onClick={() => onSet(g.key, 'denied')}>不允许</button>
+                <button className="btn-primary small" onClick={() => onSet(g.key, 'allowed')}>允许</button>
+              </span>
+            </div>
+          ))}
+          <span className="muted small">允许后，这个任务以后照做不再问你；命令只认这一条原样的。想马上重跑，点下面的「现在试一下」。</span>
+        </div>
+      )}
+      {settled.map((g) => (
+        <div key={g.key} className="grant-row settled small">
+          <span className={g.state === 'allowed' ? 'grant-ok' : 'grant-no'}>{g.state === 'allowed' ? '已允许' : '不允许'}</span>
+          {item(g)}
+          {g.state === 'allowed'
+            ? <button className="link small" onClick={() => onSet(g.key, null)}>收回</button>
+            : <button className="link small" onClick={() => onSet(g.key, 'allowed')}>改成允许</button>}
+        </div>
+      ))}
+    </>
   );
 }
 

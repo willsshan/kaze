@@ -130,8 +130,8 @@ function startCore(): Promise<Connection> {
     });
     child.once('exit', (code) => reject(new Error(`Kaze Core 启动失败（退出码 ${code}）`)));
   });
-  child.on('message', (m: { type: string; title?: string; body?: string; sessionId?: string }) => {
-    if (m.type === 'notify') notify(m.title ?? 'Kaze', m.body ?? '', m.sessionId);
+  child.on('message', (m: { type: string; title?: string; body?: string; sessionId?: string; view?: string }) => {
+    if (m.type === 'notify') notify(m.title ?? 'Kaze', m.body ?? '', m.sessionId, m.view);
   });
   child.on('exit', () => {
     if (core !== child || quitting) return;
@@ -143,13 +143,13 @@ function startCore(): Promise<Connection> {
 
 // ---------- 系统通知 ----------
 
-/** 弹通知；点一下打开主窗口：定时任务跳到它的对话，提醒跳到「提醒」页 */
-function notify(title: string, body: string, sessionId?: string) {
+/** 弹通知；点一下打开主窗口：定时任务跳到它的对话，待办跳到「待办」页，提醒跳到「提醒」页 */
+function notify(title: string, body: string, sessionId?: string, view = 'reminders') {
   if (!Notification.isSupported()) return;
   const n = new Notification({ title, body, silent: false });
   n.on('click', () => {
     showWindow();
-    const send = () => (sessionId ? win?.webContents.send('open-session', sessionId) : win?.webContents.send('open-view', 'reminders'));
+    const send = () => (sessionId ? win?.webContents.send('open-session', sessionId) : win?.webContents.send('open-view', view));
     if (win?.webContents.isLoading()) win.webContents.once('did-finish-load', send);
     else send();
   });

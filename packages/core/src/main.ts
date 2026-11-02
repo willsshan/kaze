@@ -25,10 +25,12 @@ import { GroupChat } from './group/chat.ts';
 import { Skills } from './skills/skills.ts';
 import { McpManager } from './mcp/mcp.ts';
 import { Scheduler, whenText } from './schedule/schedule.ts';
+import { TodoReminders, Todos } from './todos/todos.ts';
 
 export type CoreInfo = { port: number; token: string; dataDir: string; pid: number };
 /** 要弹的系统通知。Core 自己弹不了，交给桌面端（Electron 主进程）去弹 */
-export type Notice = { title: string; body: string; sessionId?: string; scheduleId?: string };
+/** 点通知打开哪里：sessionId 打开那个对话；view 打开那一页；都没有就是「提醒」页 */
+export type Notice = { title: string; body: string; sessionId?: string; scheduleId?: string; view?: string };
 export type CoreOptions = { notify?: (n: Notice) => void };
 
 export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
@@ -67,23 +69,34 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
       const r = await runtime!.runTask(s);
       if (r.sessionId !== s.sessionId) scheduler.setSession(s.id, r.sessionId);
       scheduler.setResult(s.id, r.text);
+      const blocked = scheduler.recordBlocked(s.id, r.blocked);
+      if (blocked.length) {
+        // 有一步要用户点头：通知说清楚是哪一步，点开去「提醒」页（不带对话，桌面端就打开提醒页）
+        const g = blocked[0];
+        const more = blocked.length > 1 ? `等 ${blocked.length} 步` : '';
+        notify({ title: `${who} · ${s.title}：有一步要你允许`, body: `「${g.what} ${g.target.split('\n')[0].slice(0, 80)}」${more}没有做。去「提醒」页允许后，下次就能做。`, scheduleId: s.id });
+        return;
+      }
       notify({ title: `${who} · ${s.title}`, body: r.text.replace(/\s+/g, ' ').slice(0, 200) || '已完成', sessionId: r.sessionId, scheduleId: s.id });
     } catch (e) {
       notify({ title: `${who} · ${s.title} 没有完成`, body: e instanceof Error ? e.message : String(e), scheduleId: s.id });
       throw e;
     }
   });
+  const todos = new Todos({ vault: () => notes.vault, journal, onWrite: () => notes.reindexSoon(200) });
+  const todoReminders = new TodoReminders(todos, store, (n) => notify({ ...n, view: 'todos' }));
   const changes = new Changes(store.db);
   const servers = new Servers(store.db, join(dir, 'ssh'));
   const ssh = new Ssh(servers);
   changes.remote = remoteFiles(servers, ssh);
-  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, agents, groups, skills, mcp, schedules: scheduler, changes, servers, ssh, vision: new Vision(store.db, gateway), dataDir: dir, onTurnEnd: (id) => background.touch(id) });
+  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, agents, groups, skills, mcp, schedules: scheduler, changes, servers, ssh, todos, vision: new Vision(store.db, gateway), dataDir: dir, onTurnEnd: (id) => background.touch(id) });
   mcp.start();
   scheduler.start();
+  todoReminders.start();
   for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => void mcp.close().finally(() => process.exit(0)));
   const token = process.env.KAZE_CORE_TOKEN ?? randomBytes(24).toString('hex');
   const groupChat = new GroupChat({ store, runtime, groups, agents, gateway, notes, journal, onRoundEnd: (id) => background.touch(id) });
-  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, changes, agents, groups, groupChat, servers, ssh });
+  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh });
   return new Promise((resolve) => {
     serve({ fetch: app.fetch, hostname: '127.0.0.1', port: Number(process.env.KAZE_CORE_PORT ?? 0) }, (addr) => {
       const info = { port: addr.port, token, dataDir: dir, pid: process.pid };

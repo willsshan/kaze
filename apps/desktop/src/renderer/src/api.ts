@@ -1,5 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill } from '@kaze/core';
+import type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
@@ -16,6 +16,8 @@ export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, 
 export type NoteInfo = { vault: boolean; existing: string | null; folder: string; folders: string[]; kinds: Record<NoteKind, string> };
 export type NoteEvent = { type: 'delta'; text: string } | { type: 'draft'; draft: NoteDraft } | { type: 'error'; message: string } | { type: 'done' };
 export type ScheduleView = Schedule & { repeatText: string; nextText: string | null };
+/** 待办：每次改完 Core 都把整份清单还回来 */
+export type TodoData = { available: boolean; today: string; groups: TodoGroupView[] };
 export type ParsedSchedule = { kind: 'remind' | 'task'; title: string; prompt: string | null; repeat: Repeat; preview: string; next: number };
 export type NotesInfo = NotesStatus & { suggested: string; obsidian: string[] };
 export type JournalDetail = JournalEntry & { diff: string; session: Session | null };
@@ -167,6 +169,19 @@ export const api = {
     json<ScheduleView>('/schedules', { method: 'POST', body: JSON.stringify(b) }),
   setScheduleEnabled: (id: string, enabled: boolean) => json<{ ok: boolean }>(`/schedules/${id}`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
   deleteSchedule: (id: string) => json<{ ok: boolean }>(`/schedules/${id}`, { method: 'DELETE' }),
+  /** 定时任务授权单上的一条：允许、不允许，或者收回（null，下次碰到再问） */
+  setScheduleGrant: (id: string, key: string, state: 'allowed' | 'denied' | null) =>
+    json<ScheduleView>(`/schedules/${id}/grants`, { method: 'PUT', body: JSON.stringify({ key, state }) }),
+  todos: () => json<TodoData>('/todos'),
+  addTodo: (group: string, input: TodoInput, parent?: TodoRef) => json<TodoData>('/todos', { method: 'POST', body: JSON.stringify({ group, input, parent }) }),
+  updateTodo: (ref: TodoRef, patch: TodoPatch) => json<TodoData>('/todos', { method: 'PUT', body: JSON.stringify({ ref, patch }) }),
+  reorderTodo: (ref: TodoRef, target: TodoRef, where: 'before' | 'after') => json<TodoData>('/todos/reorder', { method: 'POST', body: JSON.stringify({ ref, target, where }) }),
+  todoCount: () => json<{ due: number }>('/todos/count'),
+  toggleTodo: (ref: TodoRef, done: boolean) => json<TodoData>('/todos/done', { method: 'POST', body: JSON.stringify({ ref, done }) }),
+  deleteTodo: (ref: TodoRef) => json<TodoData>('/todos/delete', { method: 'POST', body: JSON.stringify({ ref }) }),
+  addTodoGroup: (name: string) => json<TodoData>('/todos/groups', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameTodoGroup: (from: string, to: string) => json<TodoData>('/todos/groups', { method: 'PUT', body: JSON.stringify({ from, to }) }),
+  deleteTodoGroup: (name: string) => json<TodoData>('/todos/groups/delete', { method: 'POST', body: JSON.stringify({ name }) }),
   runSchedule: (id: string) => json<ScheduleView>(`/schedules/${id}/run`, { method: 'POST' }),
   quickNote: (text: string) => json<{ path: string }>('/quick/note', { method: 'POST', body: JSON.stringify({ text }) }),
   testModel: (provider?: string) => json<{ ok: true; model: string } | { ok: false; error: string }>('/onboarding/test', { method: 'POST', body: JSON.stringify({ provider }) }),

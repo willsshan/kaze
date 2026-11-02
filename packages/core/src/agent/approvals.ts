@@ -1,6 +1,8 @@
 // 工具审批：需要用户点头的操作在这里挂起，桌面端通过对话的事件流收到请求，
 // 用户点「允许 / 不要改」后经 POST /approvals/:id 回传。
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { sep } from 'node:path';
 import { commandPrefix, isSafeCommand } from '../workspace/command.ts';
 import type { ServerEnv } from '../ssh/servers.ts';
 
@@ -59,6 +61,34 @@ function rememberKey(req: ApprovalRequest): string | null {
     case 'command': return /[;&|<>`$\n\r]/.test(req.command) ? null : `command:${commandPrefix(req.command)}`;
     // 红线、连着好几步的命令、改服务器上的文件，每次都问
     case 'server_command': return req.redline || /[;&|<>`$\n\r]/.test(req.command) ? null : `server_command:${req.server}:${req.prefix}`;
+    case 'server_file': return null;
+  }
+}
+
+/**
+ * 定时任务的授权单：任务跑的时候没人在场，要问用户的操作先拦下记在任务上，用户在「提醒」页点允许或不允许。
+ * blocked：最近一次运行被拦下、还没处理；allowed：以后照做；denied：以后也不做，也不再为它打扰用户。
+ * what / target / where 是给人看的：做什么、对什么、在哪个文件夹。
+ */
+export type TaskGrant = { key: string; state: 'blocked' | 'allowed' | 'denied'; what: string; target: string; where?: string; at: number };
+
+/**
+ * 定时任务的授权按什么记：命令按整条原文加运行的文件夹（「不再询问」只按开头，放到没人看着的任务里太宽）；
+ * 其余跟「不再询问」一样。服务器上的操作不能提前允许。dir：命令在哪个文件夹运行（完整路径），没给就用 req.cwd
+ */
+export function taskGrant(req: ApprovalRequest, dir: string | null = null): Omit<TaskGrant, 'state' | 'at'> | null {
+  switch (req.kind) {
+    case 'command': {
+      dir ??= req.cwd;
+      const home = homedir();
+      const where = dir === home ? undefined : dir.startsWith(home + sep) ? `~${dir.slice(home.length)}` : dir;
+      return { key: `command:${dir}\n${req.command.trim()}`, what: '运行命令', target: req.command.trim(), where };
+    }
+    case 'fetch_url': return { key: rememberKey(req)!, what: '打开网页（地址里带着大段内容）', target: req.host };
+    case 'mcp_tool': return { key: rememberKey(req)!, what: '调用工具', target: `${req.server} / ${req.tool}` };
+    case 'edit_note': return { key: rememberKey(req)!, what: '改笔记', target: req.path };
+    case 'file_write': return { key: rememberKey(req)!, what: '改文件', target: req.outside ? req.path : '工作文件夹里的文件' };
+    case 'server_command':
     case 'server_file': return null;
   }
 }

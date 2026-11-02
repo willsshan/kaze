@@ -44,6 +44,7 @@ Most AI assistants keep their "memory" on someone else's server. You can't see w
 | **Skills** | Compatible with the `SKILL.md` format. When you correct how something should be done, Kaze writes it into a skill and follows it next time |
 | **Tools (MCP)** | Connect any MCP server by pasting the config from its README; tools can be set to ask before each call |
 | **Reminders and scheduled tasks** | Set them in one sentence: "Remind me to check my calendar at 9 every weekday", "Summarize yesterday's journal every day at 8" |
+| **To-dos** | Groups, due dates with reminders, subtasks, repeats, important flags, drag to reorder. Stored in `Kaze/待办/` in your notes folder in the Obsidian Tasks format; you can also just say "add a to-do" in chat |
 | **Quick summon** | Press <kbd>⌥ Space</kbd> / <kbd>Alt+Space</kbd> in any app to ask a question, jot something down or set a reminder |
 | **Many models** | DeepSeek, Kimi, Qwen, Zhipu GLM, Claude, OpenAI, Gemini, plus any OpenAI- or Anthropic-compatible endpoint |
 | **Usage** | Tokens, cache hits and cost for every answer, in CNY or USD. With DeepSeek or Kimi you can also see your account balance |
@@ -130,6 +131,7 @@ The core runs in an Electron utilityProcess, listens only on `127.0.0.1` and req
 - [x] Use your computer without picking a folder (find, read and write files, run commands)
 - [x] Servers over SSH: permission levels, red-line confirmation, masking, backups and undo, activity log
 - [x] Images: paste or drop screenshots; models that can't see images get a transcription
+- [x] To-dos: groups, due reminders, subtasks, repeats, stored in your notes folder
 - [ ] System-level sandbox for running commands
 - [x] Update checks (one-click update on Windows)
 - [ ] Signed installers (automatic replacement on macOS)

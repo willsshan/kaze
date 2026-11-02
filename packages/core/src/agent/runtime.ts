@@ -9,7 +9,7 @@ import type { Store } from '../store.ts';
 import type { ConfigStore, ThinkingLevel } from '../config.ts';
 import type { Journal } from '../vault/journal.ts';
 import type { Notes } from '../vault/notes.ts';
-import { needsApproval, type Approvals, type ApprovalMode, type ApprovalRequest } from './approvals.ts';
+import { needsApproval, taskGrant, type Approvals, type ApprovalMode, type ApprovalRequest, type TaskGrant } from './approvals.ts';
 import { TASK_PREFIX, buildSystemPrompt, splitRefs, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
 import { dayKey, type MemoryService } from '../memory/memory.ts';
 import { buildTools, describeTool, residentNote } from './tools.ts';
@@ -18,6 +18,7 @@ import { estimateTokens } from '../memory/memory.ts';
 import type { Skills } from '../skills/skills.ts';
 import type { McpManager } from '../mcp/mcp.ts';
 import type { Schedule, Scheduler } from '../schedule/schedule.ts';
+import type { Todos } from '../todos/todos.ts';
 import { Workspace, projectInstructions, sensitivePaths } from '../workspace/workspace.ts';
 import { workspaceTools, type Activity } from '../workspace/tools.ts';
 import { dangerousCommand, shellFor } from '../workspace/command.ts';
@@ -86,6 +87,8 @@ type Live = {
   agent: Agent; persisted: number; dbSeq: number; day: string; emit: (e: ChatEvent) => void;
   /** 定时任务在跑、用户不在场：需要确认的操作一律不做 */
   unattended: boolean;
+  /** 定时任务这一次运行：授权单上允许的照做，别的拦下记在 blocked 里 */
+  task?: TaskRun;
   /** 用户在这个对话里用「+」引用过的文件：绑定了文件夹的对话也能读这些（文件夹外的） */
   referenced: Set<string>;
   /** 「替我审批」在这个对话里放行过的命令，一模一样的再来就不用再判断 */
@@ -94,8 +97,20 @@ type Live = {
   turn?: AbortController;
 };
 
+/** 定时任务一次运行的授权：grants 是任务的授权单，blocked 收集这次被拦下的 */
+type TaskRun = { grants: TaskGrant[]; blocked: Omit<TaskGrant, 'state' | 'at'>[] };
+
+/** 命令在哪个文件夹运行的完整路径（req.cwd 是给人看的写法，整台电脑模式下是 ~/…） */
+function commandDir(workspace: Workspace | null, cwd: string): string | null {
+  try {
+    return workspace ? workspace.resolve(cwd, true).abs : null;
+  } catch {
+    return null;
+  }
+}
+
 /** hidden：群聊成员背后的对话，不起标题、不单独复盘（群聊话题统一复盘） */
-export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron'; hidden?: boolean;
+export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron'; hidden?: boolean; task?: TaskRun;
   /** 这句话带的图片 */
   images?: ImageContent[] };
 
@@ -106,6 +121,8 @@ export type RuntimeDeps = {
   /** 群聊：成员背后的对话要知道群里有谁、有什么规矩 */
   groups?: Groups;
   skills?: Skills; mcp?: McpManager; schedules?: Scheduler; changes?: Changes;
+  /** 用户的待办 */
+  todos?: Todos;
   /** 连服务器：服务器名单和操作记录、ssh 连接 */
   servers?: Servers; ssh?: Ssh;
   /** 看图：当前模型看不了图时，找一个能看图的模型替它看 */
@@ -150,11 +167,19 @@ export class Runtime {
     const memory = this.memoryOf(agentInfo);
     const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false, referenced: new Set(), autoAllowed: new Set() };
     for (const m of stored) if (m.role === 'user') for (const p of splitRefs(stripTime(textOf(m.content))).refs) live.referenced.add(resolve(p));
-    // 先按审批方式判断要不要问；定时任务没人在场，按「替我审批」的规则判断（不找小模型），要问的一律不做
+    // 先按审批方式判断要不要问；定时任务没人在场，按「替我审批」的规则判断（不找小模型），
+    // 要问的只做授权单上允许的，其余拦下记在任务上，等用户在「提醒」页处理
     const confirm = async (req: ApprovalRequest, signal?: AbortSignal) => {
       const mode = live.unattended ? 'auto' : this.approvalMode(sessionId);
       if (!needsApproval(mode, req)) return true;
-      if (live.unattended) return false;
+      if (live.unattended) {
+        const g = live.task && taskGrant(req, req.kind === 'command' ? commandDir(workspace, req.cwd) : null);
+        if (!g) return false;
+        const known = live.task!.grants.find((x) => x.key === g.key);
+        if (known?.state === 'allowed') return true;
+        if (!known) live.task!.blocked.push(g);
+        return false;
+      }
       if (mode === 'auto' && req.kind === 'command' && !this.deps.approvals.isRemembered(sessionId, req)) {
         const verdict = await this.review(sessionId, live, req, signal);
         if (verdict.allow) {
@@ -208,6 +233,7 @@ export class Runtime {
       memoryOff,
       skills: this.deps.skills,
       schedules: this.deps.schedules,
+      todos: this.deps.todos,
       unattended: () => live.unattended,
       project,
     })
@@ -350,6 +376,7 @@ export class Runtime {
     const firstTurn = !agent.state.messages.some((m) => m.role === 'user');
     live.emit = emit;
     live.unattended = !!opts.unattended;
+    live.task = opts.unattended ? opts.task : undefined;
     for (const p of splitRefs(text).refs) live.referenced.add(resolve(p));
     const purpose = opts.purpose ?? 'chat';
 
@@ -390,6 +417,7 @@ export class Runtime {
       this.deps.servers?.release(sessionId);
       live.emit = () => {};
       live.unattended = false;
+      live.task = undefined;
       const fresh = agent.state.messages.slice(live.persisted);
       this.store.appendMessages(sessionId, fresh, live.dbSeq);
       live.persisted += fresh.length;
@@ -405,7 +433,7 @@ export class Runtime {
    * 跑一次定时任务：每个任务有自己的对话，结果都记在里面，方便用户回头看。
    * 任务对话不进后台复盘，免得把自动生成的内容当成用户说过的话记进记忆。
    */
-  async runTask(s: Schedule): Promise<{ sessionId: string; text: string }> {
+  async runTask(s: Schedule): Promise<{ sessionId: string; text: string; blocked: TaskRun['blocked'] }> {
     let sessionId = s.sessionId && this.store.getSession(s.sessionId) ? s.sessionId : null;
     if (!sessionId) {
       sessionId = this.store.createSession(this.agentOf(s.agentId)?.id).id;
@@ -414,15 +442,16 @@ export class Runtime {
     let out = '';
     let afterTools = 0;
     let error: string | null = null;
-    await this.chat(sessionId, TASK_PREFIX(s.title) + (s.prompt ?? s.title), (e) => {
+    const task: TaskRun = { grants: s.grants, blocked: [] };
+    await this.chat(sessionId, TASK_PREFIX(s.title, s.grants) + (s.prompt ?? s.title), (e) => {
       if (e.type === 'delta') out += e.text;
       else if (e.type === 'tool' && e.state === 'start') afterTools = out.length;
       else if (e.type === 'error') error = e.message;
-    }, { unattended: true, purpose: 'cron' });
+    }, { unattended: true, purpose: 'cron', task });
     this.store.setReviewed(sessionId, this.store.loadMessages(sessionId).length);
     if (error && !out.trim()) throw new Error(error);
     // 工具调用前的过渡语（「我先查一下」）不要，只取最后一次工具调用之后的回答
-    return { sessionId, text: out.slice(afterTools).trim() || out.trim() };
+    return { sessionId, text: out.slice(afterTools).trim() || out.trim(), blocked: task.blocked };
   }
 
   /**
