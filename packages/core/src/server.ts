@@ -77,9 +77,9 @@ export function createApp(deps: AppDeps) {
       since: days > 0 ? Date.now() - days * 86_400_000 : undefined,
     }));
   });
-  // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活），带 server 就连着这台服务器；memoryOff 是不带记忆的对话（群聊话题不支持）
+  // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活），带 server 就连着这台服务器，带 db 就连着这个数据库；memoryOff 是不带记忆的对话（群聊话题不支持）
   app.post('/sessions', async (c) => {
-    type Body = { workspace?: string; agent?: string; server?: string; memoryOff?: boolean };
+    type Body = { workspace?: string; agent?: string; server?: string; db?: string; memoryOff?: boolean };
     const body = await c.req.json<Body>().catch(() => ({}) as Body);
     // 群聊的新话题：默认绑定群的工作文件夹（文件夹不在了就不绑）
     const group = isGroupId(body.agent) ? groups.get(body.agent) : undefined;
@@ -100,6 +100,10 @@ export function createApp(deps: AppDeps) {
     if (body.server) {
       if (!servers.get(body.server)) return c.json({ error: '没有这台服务器' }, 400);
       return created(store.createSession(agent, '新对话', null, null, body.server));
+    }
+    if (body.db) {
+      if (!databases.get(body.db)) return c.json({ error: '没有这个数据库' }, 400);
+      return created(store.createSession(agent, '新对话', null, null, null, body.db));
     }
     if (!body.workspace) return created(store.createSession(agent));
     try {
@@ -141,6 +145,7 @@ export function createApp(deps: AppDeps) {
       // 绑定了文件夹（还在）、连着笔记文件夹、带记忆：这个文件夹的项目记忆有几条，标题栏上显示
       project: ws && memory.available && !s.server && !s.memoryOff ? (() => { const p = memory.readProject(ws.root); return { root: ws.root, path: p.path, items: p.exists ? countItems(p.body) : 0 }; })() : null,
       server: s.server ? serverView(s.id, s.server) : null,
+      database: s.db ? dbView(s.id, s.db) : null,
       usage: store.sessionUsage(s.id),
       ...(group ? { group: groupView(group) } : {}),
     });
@@ -178,6 +183,26 @@ export function createApp(deps: AppDeps) {
     if (perm === 'auto' && srv.env === 'prod') return c.json({ error: '生产服务器不能「替我审批」，最多「每步问我」' }, 400);
     store.setSessionServerPerm(id, perm);
     return c.json({ perm: runtime.serverPerm(id) });
+  });
+  /** 对话连着的数据库：名字、种类、用途、这个对话现在的权限；数据库被删了就是 missing */
+  const dbView = (sessionId: string, dbId: string) => {
+    const d = databases.get(dbId);
+    if (!d) return { id: dbId, missing: true };
+    const { id, name, kind, version, env, host, port, user, database, via } = d;
+    return { id, name, kind, version, env, host, port, user, database, via, viaName: via ? servers.get(via)?.name ?? null : null, perm: runtime.dbPerm(sessionId, d), dbPerm: d.perm };
+  };
+  // 这个对话对数据库的权限，立刻生效；提示词里写着权限，空闲的 Agent 重建
+  app.put('/sessions/:id/db-perm', async (c) => {
+    const id = c.req.param('id');
+    const s = store.getSession(id);
+    const d = s?.db ? databases.get(s.db) : undefined;
+    if (!s || !d) return c.json({ error: 'not found' }, 404);
+    const { perm } = await c.req.json<{ perm: ServerPerm }>();
+    if (!SERVER_PERMS.includes(perm)) return c.json({ error: 'bad perm' }, 400);
+    if (perm === 'auto' && d.env === 'prod') return c.json({ error: '生产库不能「替我审批」，最多「每步问我」' }, 400);
+    store.setSessionDbPerm(id, perm);
+    runtime.reload(id);
+    return c.json({ perm: runtime.dbPerm(id, d) });
   });
   serverRoutes(app, { servers, ssh, onChanged: () => runtime.invalidate() });
   databaseRoutes(app, { databases, clients: dbClients, servers, onChanged: () => runtime.invalidate() });

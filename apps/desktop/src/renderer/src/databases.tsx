@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CopyButton, RenameInput } from './bits.tsx';
-import { api, type Activity, type ApprovalEvent, type Database, type DbKind, type DbLog, type DbTargetInput, type Server, type ServerEnv, type ServerPerm } from './api.ts';
-import { ENV, EnvBadge, Masked, PermSeg, ServerIcon, address } from './servers.tsx';
+import { api, type Activity, type ApprovalEvent, type Database, type DbKind, type DbLog, type DbTargetInput, type Server, type ServerEnv, type ServerPerm, type SessionDatabase } from './api.ts';
+import { ENV, EnvBadge, Masked, PermPicker, PermSeg, ServerIcon, address } from './servers.tsx';
 
-// 数据库：「服务器」页的「数据库」一栏（添加、编辑、用途和权限、操作记录）、对话里执行过的 SQL、改数据之前的确认弹窗。
+// 数据库：「服务器」页的「数据库」一栏（添加、编辑、用途和权限、操作记录）、连着数据库的对话里的权限选择、对话里执行过的 SQL、改数据之前的确认弹窗。
 
 export const DB_KIND: Record<DbKind, { label: string; port: number }> = {
   mysql: { label: 'MySQL', port: 3306 },
@@ -16,7 +16,7 @@ export const DB_PERM: Record<ServerPerm, { label: string; hint: string }> = {
   auto: { label: '替我审批', hint: '不是红线的改动 Kaze 替你批准；红线照样要你输入数据库名。只有测试库能选' },
 };
 
-const dbAddress = (d: { user: string; host: string; port: number; database: string | null }) => `${d.user}@${d.host}:${d.port}${d.database ? `/${d.database}` : ''}`;
+export const dbAddress = (d: { user: string; host: string; port: number; database: string | null }) => `${d.user}@${d.host}:${d.port}${d.database ? `/${d.database}` : ''}`;
 
 export function DbIcon({ size = 14 }: { size?: number }) {
   return (
@@ -28,7 +28,9 @@ export function DbIcon({ size = 14 }: { size?: number }) {
 
 // ---------- 「数据库」一栏 ----------
 
-export function DatabasesPane({ servers, onAddServer }: { servers: Server[]; onAddServer: () => void }) {
+export function DatabasesPane({ servers, onAddServer, onNewChat, onChanged, onOpenSession }: {
+  servers: Server[]; onAddServer: () => void; onNewChat: (dbId: string) => void; onChanged: () => void; onOpenSession: (id: string) => void;
+}) {
   const [list, setList] = useState<Database[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Database | 'new' | null>(null);
@@ -38,10 +40,11 @@ export function DatabasesPane({ servers, onAddServer }: { servers: Server[]; onA
   const reload = useCallback(async () => {
     try {
       setList(await api.databases());
+      onChanged();
     } catch (e) {
       setError((e as Error).message);
     }
-  }, []);
+  }, [onChanged]);
   useEffect(() => { void reload(); }, [reload]);
 
   const update = async (d: Database, patch: { env?: ServerEnv; perm?: ServerPerm; name?: string }) => {
@@ -55,7 +58,7 @@ export function DatabasesPane({ servers, onAddServer }: { servers: Server[]; onA
     void reload();
   };
   const remove = async (d: Database) => {
-    if (!confirm(`从 Kaze 里删掉数据库「${d.name}」？\n\n只是 Kaze 不再连它，数据库本身和里面的数据不受影响。它的操作记录会一起删掉。`)) return;
+    if (!confirm(`从 Kaze 里删掉数据库「${d.name}」？\n\n只是 Kaze 不再连它，数据库本身和里面的数据不受影响。它的操作记录会一起删掉；连着它的对话还在，但不能再查。`)) return;
     try {
       await api.deleteDatabase(d.id);
     } catch (e) {
@@ -78,7 +81,7 @@ export function DatabasesPane({ servers, onAddServer }: { servers: Server[]; onA
     <>
       <div className="page-title-row">
         <div>
-          <p className="muted">加上 MySQL、PostgreSQL 数据库，在任何对话里说「查一下订单库昨天有多少单」就行。查询直接执行；改数据先试跑，告诉你会改几行，你同意了才执行。</p>
+          <p className="muted">加上 MySQL、PostgreSQL 数据库，在任何对话里说「查一下订单库昨天有多少单」就行，也可以开一个连着这个数据库的对话。查询直接执行；改数据先试跑，告诉你会改几行，你同意了才执行。</p>
         </div>
         <button className="btn-primary" onClick={() => setEditing('new')}>＋ 添加数据库</button>
       </div>
@@ -128,6 +131,7 @@ export function DatabasesPane({ servers, onAddServer }: { servers: Server[]; onA
               </div>
               <div className="server-perm-hint muted small">{DB_PERM[d.perm].hint}</div>
               <div className="server-actions">
+                <button className="chip-btn" onClick={() => onNewChat(d.id)}>开一个对话</button>
                 <button className="link" onClick={() => setEditing(d)}>编辑</button>
                 <button className="link" onClick={() => setLogOf(d)}>操作记录</button>
                 <button className="link" onClick={() => void test(d)}>测试连接</button>
@@ -149,7 +153,7 @@ export function DatabasesPane({ servers, onAddServer }: { servers: Server[]; onA
         <DatabaseDialog db={editing === 'new' ? null : editing} servers={servers} onAddServer={onAddServer} onClose={() => setEditing(null)}
           onSaved={() => { if (editing !== 'new') setTesting((t) => ({ ...t, [editing.id]: '' })); setEditing(null); void reload(); }} />
       )}
-      {logOf && <DbLogDialog db={logOf} onClose={() => setLogOf(null)} />}
+      {logOf && <DbLogDialog db={logOf} onClose={() => setLogOf(null)} onOpenSession={(id) => { setLogOf(null); onOpenSession(id); }} />}
     </>
   );
 }
@@ -177,7 +181,8 @@ export function parseDbUrl(text: string): Partial<Draft> | null {
   }
 }
 
-function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: { db: Database | null; servers: Server[]; onClose: () => void; onSaved: () => void; onAddServer: () => void }) {
+/** 添加（db 是 null）或编辑数据库；onSaved 带回存好的数据库 */
+export function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: { db: Database | null; servers: Server[]; onClose: () => void; onSaved: (d: { id: string }) => void; onAddServer: () => void }) {
   const [d, setD] = useState<Draft>(db
     ? { kind: db.kind, host: db.host, port: String(db.port), user: db.user, password: '', database: db.database ?? '', via: db.via ?? '' }
     : { kind: 'mysql', host: '127.0.0.1', port: '3306', user: 'root', password: '', database: '', via: '' });
@@ -221,9 +226,9 @@ function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: { db: Da
     try {
       const n = name.trim() || d.database.trim() || d.host.trim();
       const p = env === 'prod' && perm === 'auto' ? 'ask' : perm;
-      if (db) await api.updateDatabase(db.id, { ...(n !== db.name ? { name: n } : {}), env, perm: p, ...(changed ? { target: target() } : {}), ...(d.password ? { password: d.password } : {}) });
-      else await api.addDatabase({ ...target(), name: n, env, perm: p, ...(d.password ? { password: d.password } : {}) });
-      onSaved();
+      onSaved(db
+        ? await api.updateDatabase(db.id, { ...(n !== db.name ? { name: n } : {}), env, perm: p, ...(changed ? { target: target() } : {}), ...(d.password ? { password: d.password } : {}) })
+        : await api.addDatabase({ ...target(), name: n, env, perm: p, ...(d.password ? { password: d.password } : {}) }));
     } catch (e) {
       setError((e as Error).message);
       setBusy(null);
@@ -313,7 +318,7 @@ function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: { db: Da
 const LOG_STATUS: Record<string, string> = { done: '完成', failed: '失败', blocked: '拦下', denied: '没同意', skipped: '没执行', stopped: '已停止', timeout: '超时' };
 const when = (t: number) => new Date(t).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
-function DbLogDialog({ db, onClose }: { db: Database; onClose: () => void }) {
+function DbLogDialog({ db, onClose, onOpenSession }: { db: Database; onClose: () => void; onOpenSession: (id: string) => void }) {
   const [rows, setRows] = useState<DbLog[] | null>(null);
   const [more, setMore] = useState(false);
   const [open, setOpen] = useState<number | null>(null);
@@ -358,7 +363,13 @@ function DbLogDialog({ db, onClose }: { db: Database; onClose: () => void }) {
                 </button>
                 {open === r.id && (
                   <div className="log-body">
-                    {r.durationMs != null && <div className="small muted">用时 {(r.durationMs / 1000).toFixed(1)} 秒{r.sessionTitle ? ` · 来自对话「${r.sessionTitle}」` : ''}</div>}
+                    {(r.sessionId || r.durationMs != null) && (
+                      <div className="small muted">
+                        {r.sessionId && <>来自对话 <button className="link" onClick={() => onOpenSession(r.sessionId!)}>{r.sessionTitle ?? '（已删除）'}</button></>}
+                        {r.sessionId && r.durationMs != null && ' · '}
+                        {r.durationMs != null && `用时 ${(r.durationMs / 1000).toFixed(1)} 秒`}
+                      </div>
+                    )}
                     <pre className="cmd-input">{r.sql}</pre>
                     <pre className="cmd-out"><Masked text={output[r.id] ?? '加载中…'} />{output[r.id] === '' && <span className="muted">（没有结果）</span>}</pre>
                   </div>
@@ -405,7 +416,13 @@ export function ResultTable({ t, caption }: { t: Table; caption?: string }) {
   );
 }
 
-// ---------- 对话里：执行过的 SQL ----------
+// ---------- 对话里：权限选择、执行过的 SQL ----------
+
+/** 连着数据库的对话：输入框下面的权限选择 */
+export function DbPermPicker({ db, disabled, onChange }: { db: Extract<SessionDatabase, { name: string }>; disabled?: boolean; onChange: (p: ServerPerm) => void }) {
+  return <PermPicker name={db.name} env={db.env} perm={db.perm} base={db.dbPerm} hints={DB_PERM} disabled={disabled} onChange={onChange}
+    words={{ base: '数据库默认', prodOff: '生产库没有这一档', foot: '只对这个对话生效；数据库的默认权限在「服务器 → 数据库」里改' }} />;
+}
 
 const SQL_STATUS: Record<Extract<Activity, { kind: 'sql' }>['status'], string> = {
   done: '完成', failed: '失败', timeout: '超时，已停止', stopped: '已停止', denied: '你没有同意，没有执行', blocked: '已拦下，没有执行', skipped: '一行都不改，没有执行',
@@ -413,7 +430,7 @@ const SQL_STATUS: Record<Extract<Activity, { kind: 'sql' }>['status'], string> =
 
 const seconds = (ms?: number) => (ms == null ? '' : ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} 秒`);
 
-export function SqlBlock({ a }: { a: Extract<Activity, { kind: 'sql' }> }) {
+export function SqlBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'sql' }>; onAllowWrite?: () => void }) {
   const [open, setOpen] = useState(false);
   const first = a.sql.replace(/\s+/g, ' ').trim();
   const done = a.status === 'done';
@@ -435,7 +452,12 @@ export function SqlBlock({ a }: { a: Extract<Activity, { kind: 'sql' }> }) {
         {a.auto && <span className="cmd-auto" title={`Kaze 替你批准了：${a.auto}`}>已替你批准</span>}
         {a.readOnly && <span className="cmd-ro" title="只是查询，放在只读事务里执行，没问你">只看</span>}
       </button>
-      {(a.status === 'blocked' || a.status === 'skipped') && a.note && <div className="cmd-blocked"><span>{a.note}</span></div>}
+      {(a.status === 'blocked' || a.status === 'skipped') && a.note && (
+        <div className="cmd-blocked">
+          <span>{a.note}</span>
+          {a.blocked === 'readonly' && onAllowWrite && <button className="link" onClick={onAllowWrite}>这个对话改成「每步问我」</button>}
+        </div>
+      )}
       {open && (
         <div className="cmd-body">
           <div className="cmd-section">

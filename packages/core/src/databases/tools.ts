@@ -8,6 +8,7 @@ import type { ApprovalRequest } from '../agent/approvals.ts';
 import { MASK, maskSecrets } from '../ssh/policy.ts';
 import type { Activity } from '../workspace/tools.ts';
 import { DbQueryError, type Conn, type DbClients, type Rows } from './client.ts';
+import type { ServerPerm } from '../ssh/servers.ts';
 import { DB_LABEL, DatabaseError, type Databases, type DbInfo, type DbLogKind } from './databases.ts';
 import { classifySql, SECRET_COLUMN } from './sql.ts';
 
@@ -15,6 +16,10 @@ export type DbToolContext = {
   sessionId: string;
   databases: Databases;
   clients: DbClients;
+  /** 连着数据库的对话：只能用这一个（数据库 id），database 可以不填 */
+  only?: string;
+  /** 这个对话对这个数据库的权限（连着它的对话可以单独改）；不给就按数据库的设置 */
+  perm?: (d: DbInfo) => ServerPerm;
   /** 请用户确认；定时任务里没人在场时按任务的授权单 */
   confirm: (req: ApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   /** 用户在这个对话里勾过「不再询问」 */
@@ -46,9 +51,9 @@ function tool<P extends TSchema>(def: {
 }
 
 const DENIED = '用户没有同意，这条 SQL 没有执行。停下来告诉用户你本来打算做什么，不要换别的写法绕过去。';
-const READ_ONLY = (name: string) =>
+const READ_ONLY = (name: string, bound: boolean) =>
   `Kaze 已经拦下，这条 SQL 没有执行：数据库「${name}」现在是「只看」，只能执行查询。` +
-  '停下来告诉用户你想改什么、为什么；用户可以在「服务器 → 数据库」里把它改成「每步问我」。不要换别的写法绕过去。';
+  `停下来告诉用户你想改什么、为什么；用户可以${bound ? '在输入框下面把这个对话的权限换成' : '在「服务器 → 数据库」里把它改成'}「每步问我」。不要换别的写法绕过去。`;
 
 // ---------- 结果 ----------
 
@@ -175,7 +180,21 @@ async function describeTable(d: DbInfo, q: Q, name: string): Promise<string> {
 
 export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
   const names = () => ctx.databases.list().map((d) => `「${d.name}」`).join('、');
-  const find = (name: string): DbInfo | string => ctx.databases.find(name) ?? `没有叫「${name}」的数据库。可以用的：${names() || '（还没有添加数据库）'}`;
+  const find = (name?: string): DbInfo | string => {
+    const want = name?.trim();
+    if (ctx.only) {
+      const d = ctx.databases.get(ctx.only);
+      if (!d) return '这个对话连着的数据库已经从 Kaze 里删掉了，现在不能查。';
+      const other = want ? ctx.databases.find(want) : undefined;
+      if (other && other.id !== d.id) return `这个对话只连着数据库「${d.name}」，不能查「${other.name}」。要查别的数据库，请用户开一个普通对话，或者开一个连着那个数据库的对话。`;
+      return d;
+    }
+    if (!want) {
+      const all = ctx.databases.list();
+      return all.length === 1 ? all[0] : `要填 database：用哪个数据库。可以用的：${names() || '（还没有添加数据库）'}`;
+    }
+    return ctx.databases.find(want) ?? `没有叫「${want}」的数据库。可以用的：${names() || '（还没有添加数据库）'}`;
+  };
 
   const log = (d: DbInfo, kind: DbLogKind, sql: string, status: string, approved: string, extra: { rows?: number | null; durationMs?: number | null; output?: string } = {}) =>
     ctx.databases.log({ databaseId: d.id, sessionId: ctx.sessionId, kind, sql, status, approved, rows: extra.rows ?? null, durationMs: extra.durationMs ?? null, output: extra.output });
@@ -191,7 +210,7 @@ export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
         '看数据库里有哪些表，或者某几张表的结构（列、类型、注释、索引、外键）。写 SQL 之前先用它弄清楚表名和列名，不要猜。' +
         '不给 tables：列出表（MySQL 没有默认库时列出有哪些库）；给 tables：看这几张表的结构。',
       parameters: Type.Object({
-        database: Type.String({ description: '数据库的名字（用户在 Kaze 里起的名字）' }),
+        database: Type.Optional(Type.String({ description: '数据库的名字（用户在 Kaze 里起的名字）。对话连着数据库、或者只有一个数据库时可以不填' })),
         schema: Type.Optional(Type.String({ description: '只看这个库（MySQL）或 schema（PostgreSQL）里的表' })),
         tables: Type.Optional(Type.Array(Type.String(), { description: '要看结构的表，最多 10 张。可以带库名 / schema，比如 shop.orders', maxItems: 10 })),
       }),
@@ -222,7 +241,7 @@ export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
         'Kaze 会先试跑，告诉用户会改几行，用户同意了才真正执行。会改数据的必须写清楚 effect 和 impact。' +
         '先用 db_schema 看清表结构；大表查询带 WHERE 和 LIMIT，数行数用 COUNT(*)。结果里像密码、密钥的列会打码。',
       parameters: Type.Object({
-        database: Type.String({ description: '数据库的名字（用户在 Kaze 里起的名字）' }),
+        database: Type.Optional(Type.String({ description: '数据库的名字（用户在 Kaze 里起的名字）。对话连着数据库、或者只有一个数据库时可以不填' })),
         sql: Type.String({ description: '一条 SQL' }),
         reason: Type.String({ description: '为什么要执行，一句话，用户确认时会看到' }),
         effect: Type.Optional(Type.String({ description: '会改数据的必填：这条 SQL 做什么，用大白话说，不懂技术的人也能看懂' })),
@@ -272,10 +291,11 @@ export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
 
         // ---------- 会改数据 ----------
         const kind: DbLogKind = cls.kind === 'redline' ? 'redline' : 'write';
-        if (d.perm === 'read') {
+        const perm = ctx.perm?.(d) ?? d.perm;
+        if (perm === 'read') {
           log(d, kind, sql, 'blocked', '拦下：这个数据库是「只看」');
-          const activity: Activity = { ...base, status: 'blocked', blocked: 'readonly', note: `数据库「${d.name}」是「只看」，会改数据的 SQL 不执行` };
-          return text(READ_ONLY(d.name), { activity });
+          const activity: Activity = { ...base, status: 'blocked', blocked: 'readonly', note: `数据库「${d.name}」${ctx.only ? '在这个对话里' : ''}是「只看」，会改数据的 SQL 不执行` };
+          return text(READ_ONLY(d.name, !!ctx.only), { activity });
         }
         // MySQL 的表结构改动会自动提交，没法放进事务
         const noTxn = cls.noTxn || (d.kind === 'mysql' && !cls.dml);
@@ -314,7 +334,7 @@ export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
         };
         let approved: string;
         let auto: string | undefined;
-        if (d.perm === 'auto' && !redline && !ctx.unattended()) {
+        if (perm === 'auto' && !redline && !ctx.unattended()) {
           auto = '测试数据库，不是红线';
           approved = `替你批准：${auto}`;
         } else {
@@ -354,10 +374,11 @@ export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
 
 export function describeDbTool(name: string, args: Record<string, unknown>): string | null {
   const a = (k: string) => String(args?.[k] ?? '');
-  if (name === 'db_schema') return Array.isArray(args?.tables) && args.tables.length ? `看「${a('database')}」里 ${(args.tables as string[]).slice(0, 3).join('、')} 的表结构` : `看「${a('database')}」里有哪些表`;
+  const db = a('database') ? `「${a('database')}」` : '数据库';
+  if (name === 'db_schema') return Array.isArray(args?.tables) && args.tables.length ? `看${db}里 ${(args.tables as string[]).slice(0, 3).join('、')} 的表结构` : `看${db}里有哪些表`;
   if (name === 'db_query') {
     const sql = a('sql').replace(/\s+/g, ' ').trim();
-    return `在「${a('database')}」上执行 ${sql.length > 60 ? `${sql.slice(0, 60)}…` : sql}`;
+    return `在${db}上执行 ${sql.length > 60 ? `${sql.slice(0, 60)}…` : sql}`;
   }
   return null;
 }

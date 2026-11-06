@@ -27,6 +27,10 @@ export type Session = {
   server: string | null;
   /** 这个对话单独改过的服务器权限（read / ask / auto），null 跟着服务器的设置 */
   serverPerm: string | null;
+  /** 连着哪个数据库（数据库 id），null 是普通对话（普通对话也能查用户加的所有数据库） */
+  db: string | null;
+  /** 这个对话单独改过的数据库权限，null 跟着数据库的设置 */
+  dbPerm: string | null;
   /** 不带记忆的对话：不读常驻记忆和以前的对话，也不写记忆、不复盘；Agent 翻以前的对话时也翻不到它 */
   memoryOff: boolean;
 };
@@ -111,6 +115,9 @@ const MIGRATIONS = [
   SCHEDULE_GRANTS_MIGRATION,
   // 数据库
   DATABASES_MIGRATION,
+  // 对话连着哪个数据库、这个对话单独设的数据库权限
+  `ALTER TABLE sessions ADD COLUMN db TEXT;
+   ALTER TABLE sessions ADD COLUMN db_perm TEXT;`,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
@@ -215,12 +222,12 @@ export class Store {
     this.db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
   }
 
-  createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null, parentId: string | null = null, server: string | null = null): Session {
+  createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null, parentId: string | null = null, server: string | null = null, db: string | null = null): Session {
     const now = Date.now();
-    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId, server, serverPerm: null, memoryOff: false };
+    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId, server, serverPerm: null, db, dbPerm: null, memoryOff: false };
     this.db
-      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id, server) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId, server);
+      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id, server, db) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId, server, db);
     return s;
   }
 
@@ -241,6 +248,10 @@ export class Store {
 
   setSessionServerPerm(id: string, perm: string | null) {
     this.db.prepare('UPDATE sessions SET server_perm = ? WHERE id = ?').run(perm, id);
+  }
+
+  setSessionDbPerm(id: string, perm: string | null) {
+    this.db.prepare('UPDATE sessions SET db_perm = ? WHERE id = ?').run(perm, id);
   }
 
   setSessionApproval(id: string, approval: string | null) {
@@ -281,6 +292,7 @@ export class Store {
         'UPDATE usage SET session_id = NULL WHERE session_id = ?',
         // 服务器的操作记录留着（是服务器的记录），只是不再指向这个对话
         'UPDATE server_log SET session_id = NULL WHERE session_id = ?',
+        'UPDATE database_log SET session_id = NULL WHERE session_id = ?',
         'DELETE FROM sessions WHERE id = ?',
       ]) this.db.prepare(sql).run(id);
     });
@@ -397,7 +409,7 @@ export class Store {
 }
 
 function toSession(r: Record<string, never>): Session {
-  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null, parentId: r.parent_id ?? null, server: r.server ?? null, serverPerm: r.server_perm ?? null, memoryOff: !!r.memory_off };
+  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null, parentId: r.parent_id ?? null, server: r.server ?? null, serverPerm: r.server_perm ?? null, db: r.db ?? null, dbPerm: r.db_perm ?? null, memoryOff: !!r.memory_off };
 }
 
 /** 消息里给人看的文字：用户消息去掉时间标记，助手消息只取文字部分 */

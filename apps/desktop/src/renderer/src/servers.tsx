@@ -64,7 +64,7 @@ export function PermSeg({ env, perm, onChange, small, hints = PERM }: { env: Ser
 const TAB_KEY = 'kaze.serversTab';
 
 /** 「服务器」页：上面两栏，服务器和数据库 */
-export function ServersPage(props: { onNewChat: (serverId: string) => void; onOpenSession: (id: string) => void; onChanged: () => void }) {
+export function ServersPage({ onNewDbChat, onDbChanged, ...props }: { onNewChat: (serverId: string) => void; onNewDbChat: (dbId: string) => void; onOpenSession: (id: string) => void; onChanged: () => void; onDbChanged: () => void }) {
   const [tab, setTab] = useState<'servers' | 'databases'>(() => {
     try {
       return localStorage.getItem(TAB_KEY) === 'databases' ? 'databases' : 'servers';
@@ -87,7 +87,7 @@ export function ServersPage(props: { onNewChat: (serverId: string) => void; onOp
         <button role="tab" aria-selected={tab === 'databases'} className={`tab ${tab === 'databases' ? 'active' : ''}`} onClick={() => pick('databases')}><DbIcon size={13} /> 数据库</button>
       </div>
       <div hidden={tab !== 'servers'}><ServersPane {...props} onList={setServers} /></div>
-      {tab === 'databases' && <DatabasesPane servers={servers} onAddServer={() => setAdding(true)} />}
+      {tab === 'databases' && <DatabasesPane servers={servers} onAddServer={() => setAdding(true)} onNewChat={onNewDbChat} onChanged={onDbChanged} onOpenSession={props.onOpenSession} />}
       {adding && <AddServerDialog onClose={() => setAdding(false)} onAdded={() => { setAdding(false); props.onChanged(); void api.servers().then(setServers).catch(() => {}); }} />}
     </div>
   );
@@ -604,6 +604,15 @@ export function Masked({ text }: { text: string }) {
 // ---------- 对话里：权限选择、服务器标签 ----------
 
 export function ServerPermPicker({ server, disabled, onChange }: { server: Extract<SessionServer, { name: string }>; disabled?: boolean; onChange: (p: ServerPerm) => void }) {
+  return <PermPicker name={server.name} env={server.env} perm={server.perm} base={server.serverPerm} disabled={disabled} onChange={onChange}
+    words={{ base: '服务器默认', prodOff: '生产服务器没有这一档', foot: '只对这个对话生效；服务器的默认权限在「服务器」页改' }} />;
+}
+
+/** 输入框下面的权限选择（服务器、数据库共用）：base 是服务器 / 数据库本身的设置，hints 是每一档的说明 */
+export function PermPicker({ name, env, perm, base, disabled, onChange, hints = PERM, words }: {
+  name: string; env: ServerEnv; perm: ServerPerm; base: ServerPerm; disabled?: boolean; onChange: (p: ServerPerm) => void;
+  hints?: Record<ServerPerm, { label: string; hint: string }>; words: { base: string; prodOff: string; foot: string };
+}) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -617,31 +626,30 @@ export function ServerPermPicker({ server, disabled, onChange }: { server: Extra
       document.removeEventListener('keydown', esc);
     };
   }, [open]);
-  const perm = server.perm;
   return (
     <div className="ap" ref={ref}>
-      <button className={`ap-pill srv-${perm}`} disabled={disabled} title={`在 ${server.name} 上：${PERM[perm].label}`} onClick={() => setOpen(!open)}>
+      <button className={`ap-pill srv-${perm}`} disabled={disabled} title={`在 ${name} 上：${hints[perm].label}`} onClick={() => setOpen(!open)}>
         <PermIcon perm={perm} />
-        <span>{PERM[perm].label}</span>
+        <span>{hints[perm].label}</span>
         <svg className="mp-caret" width="10" height="10" viewBox="0 0 10 10"><path d="M2 6.5 5 3.5 8 6.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </button>
       {open && (
-        <div className="ap-pop" role="dialog" aria-label="服务器权限">
-          <div className="mp-section">在 {server.name} 上 · Kaze 能做什么</div>
+        <div className="ap-pop" role="dialog" aria-label="权限">
+          <div className="mp-section">在 {name} 上 · Kaze 能做什么</div>
           {PERMS.map((p) => {
-            const off = p === 'auto' && server.env === 'prod';
+            const off = p === 'auto' && env === 'prod';
             return (
               <button key={p} className={`ap-item srv-${p} ${p === perm ? 'on' : ''}`} disabled={off} onClick={() => { onChange(p); setOpen(false); }}>
                 <span className="ap-icon"><PermIcon perm={p} /></span>
                 <span className="ap-text">
-                  <span className="ap-name">{PERM[p].label}{p === server.serverPerm && <span className="ap-tag">服务器默认</span>}</span>
-                  <span className="ap-hint">{off ? '生产服务器没有这一档' : PERM[p].hint}</span>
+                  <span className="ap-name">{hints[p].label}{p === base && <span className="ap-tag">{words.base}</span>}</span>
+                  <span className="ap-hint">{off ? words.prodOff : hints[p].hint}</span>
                 </span>
                 {p === perm && <svg className="mp-check" viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
               </button>
             );
           })}
-          <div className="ap-foot muted small">只对这个对话生效；服务器的默认权限在「服务器」页改</div>
+          <div className="ap-foot muted small">{words.foot}</div>
         </div>
       )}
     </div>

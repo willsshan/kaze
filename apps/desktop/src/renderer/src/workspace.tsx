@@ -193,7 +193,7 @@ function TodoCard({ a }: { a: Extract<Activity, { kind: 'todo' }> }) {
 export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }: {
   items: Activity[]; changes: Map<number, ChangeSummary>;
   onView: (changeId: number) => void; onRevert: (changeId: number) => void;
-  /** 服务器「只看」拦下了命令：把这个对话改成「每步问我」（已经不是只看就不给） */
+  /** 服务器、数据库「只看」拦下了命令或 SQL：把这个对话改成「每步问我」（已经不是只看就不给） */
   onAllowWrite?: () => void;
 }) {
   return (
@@ -203,7 +203,7 @@ export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }:
         : a.kind === 'todo'
           ? <TodoCard key="todo" a={a} />
           : a.kind === 'sql'
-            ? <SqlBlock key={a.id} a={a} />
+            ? <SqlBlock key={a.id} a={a} onAllowWrite={onAllowWrite} />
             : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
     </div>
   );

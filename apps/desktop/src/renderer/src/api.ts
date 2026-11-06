@@ -18,6 +18,10 @@ export type ServerScan = { scanId: string; target: SshTarget; keyType: string; f
 export type SessionServer =
   | { id: string; missing: true }
   | { id: string; missing?: undefined; name: string; env: ServerEnv; host: string; user: string; port: number; alias: string | null; perm: ServerPerm; serverPerm: ServerPerm };
+/** 对话连着的数据库；perm 是这个对话现在的权限，dbPerm 是数据库本身的设置 */
+export type SessionDatabase =
+  | { id: string; missing: true }
+  | { id: string; missing?: undefined; name: string; kind: DbKind; version: string | null; env: ServerEnv; host: string; port: number; user: string; database: string | null; via: string | null; viaName: string | null; perm: ServerPerm; dbPerm: ServerPerm };
 export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill };
 export type NoteInfo = { vault: boolean; existing: string | null; folder: string; folders: string[]; kinds: Record<NoteKind, string> };
 export type NoteEvent = { type: 'delta'; text: string } | { type: 'draft'; draft: NoteDraft } | { type: 'error'; message: string } | { type: 'done' };
@@ -43,7 +47,7 @@ export type MemoryOverview =
       recentChanges: JournalEntry[];
     };
 export type SessionDetail = Omit<Session, 'server'> & {
-  server: SessionServer | null; model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null }; group?: Group;
+  server: SessionServer | null; database: SessionDatabase | null; model: string; thinking: Thinking; approval: ApprovalMode; workspaceMissing: boolean; usage: { tokens: number | null; costUsd: number | null }; group?: Group;
   /** 绑定的文件夹的项目记忆：在哪篇笔记、有几条 */
   project: { root: string; path: string; items: number } | null;
   /** 连着笔记文件夹才有记忆可带：欢迎页上才给「不带记忆」的开关 */
@@ -107,7 +111,7 @@ const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path
 
 export const api = {
   sessions: (agent: string) => json<Session[]>(`/sessions?agent=${encodeURIComponent(agent)}`),
-  createSession: (agent: string, workspace?: string, server?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}), ...(server ? { server } : {}) }) }),
+  createSession: (agent: string, workspace?: string, server?: string, db?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}), ...(server ? { server } : {}), ...(db ? { db } : {}) }) }),
   // 服务器
   servers: () => json<Server[]>('/servers'),
   sshHosts: () => json<SshTarget[]>('/servers/ssh-hosts'),
@@ -128,6 +132,7 @@ export const api = {
   testSavedDatabase: (id: string) => json<{ ok: boolean; error?: string; version?: string; tls?: boolean }>(`/databases/${id}/test`, { method: 'POST' }),
   databaseLog: (id: string, before?: number) => json<DbLog[]>(`/databases/${id}/log${before ? `?before=${before}` : ''}`),
   databaseLogOutput: (logId: number) => json<{ output: string }>(`/database-log/${logId}`),
+  setDbPerm: (sessionId: string, perm: ServerPerm) => json<{ perm: ServerPerm }>(`/sessions/${sessionId}/db-perm`, { method: 'PUT', body: JSON.stringify({ perm }) }),
   setServerPerm: (sessionId: string, perm: ServerPerm) => json<{ perm: ServerPerm }>(`/sessions/${sessionId}/server-perm`, { method: 'PUT', body: JSON.stringify({ perm }) }),
   agents: () => json<{ agents: Agent[]; templates: AgentTemplate[] }>('/agents'),
   createAgent: (b: { name: string; role?: string; avatar: string; color: string; template?: string }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),

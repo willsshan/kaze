@@ -29,7 +29,7 @@ import { groupSection, introOf, noticePath, type Groups } from '../group/groups.
 import { clampPerm, SERVER_PERMS, type ServerInfo, type ServerPerm, type Servers } from '../ssh/servers.ts';
 import type { Ssh } from '../ssh/ssh.ts';
 import { serverTools } from '../ssh/tools.ts';
-import type { Databases } from '../databases/databases.ts';
+import type { Databases, DbInfo } from '../databases/databases.ts';
 import type { DbClients } from '../databases/client.ts';
 import { databaseTools } from '../databases/tools.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
@@ -200,10 +200,11 @@ export class Runtime {
     // 绑定了工作文件夹：多一组看文件、改文件、执行命令的工具；文件夹不在了就只在提示词里说明
     // 没有绑定文件夹：整台电脑模式，从主目录开始，存密码、密钥的地方不碰
     const deny = sensitivePaths(homedir(), this.deps.dataDir ? [this.deps.dataDir] : []);
-    // 连着服务器的对话：只操作服务器，不碰用户的电脑
+    // 连着服务器的对话：只操作服务器，不碰用户的电脑；连着数据库的对话也一样，只操作这个数据库
     const server = session?.server ? this.deps.servers?.get(session.server) : undefined;
+    const boundDb = session?.db ? this.deps.databases?.get(session.db) : undefined;
     let workspace: Workspace | null = null;
-    if (session?.server) {
+    if (session?.server || session?.db) {
       workspace = null;
     } else if (session?.workspace) {
       try {
@@ -223,8 +224,8 @@ export class Runtime {
     // 项目记忆跟着绑定的文件夹走：只有绑了文件夹（而且文件夹还在）的对话才读、才能记
     const project = session?.workspace && workspace && !memoryOff ? workspace.root : undefined;
     const skills = this.deps.skills?.active() ?? [];
-    // 用户加了数据库：每个对话都能查（用名字指定哪一个）
-    const dbs = this.deps.databases?.list() ?? [];
+    // 用户加了数据库：每个对话都能查（用名字指定哪一个）；连着数据库的对话只查它
+    const dbs = session?.db ? (boundDb ? [boundDb] : []) : this.deps.databases?.list() ?? [];
     const tools = buildTools({
       sessionId,
       vault: () => this.deps.notes.vault,
@@ -263,6 +264,8 @@ export class Runtime {
       }) : [])
       .concat(dbs.length && this.deps.databases && this.deps.dbClients ? databaseTools({
         sessionId, databases: this.deps.databases, clients: this.deps.dbClients, confirm,
+        only: session?.db ?? undefined,
+        perm: (d) => this.dbPerm(sessionId, d),
         remembered: (req) => this.deps.approvals.isRemembered(sessionId, req),
         unattended: () => live.unattended,
       }) : [])
@@ -281,11 +284,12 @@ export class Runtime {
               ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace) }
               : { root: session.workspace, name: session.workspace, shell: '', missing: true }
             : undefined,
-          computer: !session?.workspace && !session?.server && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
+          computer: !session?.workspace && !session?.server && !session?.db && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
           server: session?.server
             ? server ? { name: server.name, address: `${server.user ? `${server.user}@` : ''}${server.host}${server.port !== 22 ? `:${server.port}` : ''}`, env: server.env } : { name: '已删除的服务器', address: '', env: 'prod', missing: true }
             : undefined,
-          databases: dbs.map((d) => ({ name: d.name, kind: d.kind, version: d.version, env: d.env, perm: d.perm, database: d.database })),
+          databases: dbs.map((d) => ({ name: d.name, kind: d.kind, version: d.version, env: d.env, perm: this.dbPerm(sessionId, d), database: d.database })),
+          dbBound: session?.db ? (boundDb ? 'ok' : 'missing') : undefined,
           group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo) ?? undefined : undefined,
           memoryOff,
         }, memoryOff ? personaOnly(memory) : this.snapshot(sessionId, day, memory, project)),
@@ -603,6 +607,13 @@ export class Runtime {
     if (!server) return 'read';
     const own = SERVER_PERMS.includes(s!.serverPerm as ServerPerm) ? (s!.serverPerm as ServerPerm) : server.perm;
     return clampPerm(server.env, own);
+  }
+
+  /** 这个对话对某个数据库的权限：连着这个数据库、单独改过的用对话的，否则跟着数据库；生产库最多「每步问我」 */
+  dbPerm(sessionId: string, d: DbInfo): ServerPerm {
+    const s = this.store.getSession(sessionId);
+    const own = s?.db === d.id && SERVER_PERMS.includes(s.dbPerm as ServerPerm) ? (s.dbPerm as ServerPerm) : d.perm;
+    return clampPerm(d.env, own);
   }
 
   approvalMode(sessionId: string): ApprovalMode {

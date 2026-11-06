@@ -1417,6 +1417,9 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .server-menu-item span:not(.env-badge) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .server-menu-item:hover { background: color-mix(in srgb, var(--surface) 80%, transparent); }
 .server-menu-item svg { color: var(--muted); flex-shrink: 0; }
+.server-menu { max-height: min(70vh, 520px); overflow-y: auto; }
+.server-menu .mp-section:not(:first-child) { margin-top: 4px; }
+.server-menu-sep { height: 1px; margin: 4px 6px; background: var(--border); }
 .project-name .env-badge { margin-left: 2px; }
 
 /* 数据库 */

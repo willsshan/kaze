@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api, formatCost, formatTokens, setCurrency, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
@@ -19,7 +19,7 @@ import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceAppro
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
-import { DbApproval } from './databases.tsx';
+import { DB_KIND, DatabaseDialog, DbApproval, DbIcon, DbPermPicker, dbAddress } from './databases.tsx';
 import { AgentAvatar, AgentDialog, CardExportDialog, CardImportDialog } from './agents.tsx';
 import { Rail, type RailView } from './rail.tsx';
 import { TodosPage } from './todos.tsx';
@@ -222,8 +222,8 @@ export function App() {
     void openSession(t.sessionId);
   };
 
-  const newChat = async (workspace?: string, server?: string) => {
-    const s = await api.createSession(agentRef.current, workspace, server);
+  const newChat = async (workspace?: string, server?: string, db?: string) => {
+    const s = await api.createSession(agentRef.current, workspace, server, db);
     await refreshSessions();
     void refreshAgents();
     setCurrent(s.id);
@@ -234,12 +234,21 @@ export function App() {
     const path = await window.kaze.pickFolder('选一个文件夹，Kaze 会在里面干活');
     if (path) await newChat(path);
   };
-  // 服务器：侧边栏按服务器分组要用名字；新对话按钮旁边可以直接连一台
+  // 服务器、数据库：侧边栏按服务器、数据库分组要用名字；新对话按钮旁边可以直接连一台服务器或一个数据库
   const [servers, setServers] = useState<Server[]>([]);
   const refreshServers = useCallback(() => { void api.servers().then(setServers).catch(() => {}); }, []);
   useEffect(() => { refreshServers(); }, [refreshServers]);
+  const [databases, setDatabases] = useState<Database[]>([]);
+  const refreshDatabases = useCallback(() => { void api.databases().then(setDatabases).catch(() => {}); }, []);
+  useEffect(() => { refreshDatabases(); }, [refreshDatabases]);
   const [serverMenu, setServerMenu] = useState(false);
   const [addServer, setAddServer] = useState(false);
+  const [addDb, setAddDb] = useState(false);
+  /** 「管理…」去「服务器」页的哪一栏（页面自己记着上次看的那栏） */
+  const manage = (tab: 'servers' | 'databases') => {
+    try { localStorage.setItem('kaze.serversTab', tab); } catch { /* 记不住就算了 */ }
+    setView('servers');
+  };
   // 侧边栏：绑定了文件夹的对话按项目分组，其余的放在「最近对话」
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   // 群聊的话题不按文件夹分组（整个群用同一个工作文件夹）
@@ -247,12 +256,16 @@ export function App() {
     if (s.workspace) m.set(s.workspace, [...(m.get(s.workspace) ?? []), s]);
     return m;
   }, new Map<string, Session[]>())];
-  // 连着服务器的对话按服务器分组
+  // 连着服务器的对话按服务器分组，连着数据库的按数据库分组
   const serverGroups = group ? [] : [...sessions.reduce((m, s) => {
     if (s.server) m.set(s.server, [...(m.get(s.server) ?? []), s]);
     return m;
   }, new Map<string, Session[]>())];
-  const plain = group ? sessions : sessions.filter((s) => !s.workspace && !s.server);
+  const dbGroups = group ? [] : [...sessions.reduce((m, s) => {
+    if (s.db) m.set(s.db, [...(m.get(s.db) ?? []), s]);
+    return m;
+  }, new Map<string, Session[]>())];
+  const plain = group ? sessions : sessions.filter((s) => !s.workspace && !s.server && !s.db);
   const deleteSession = async (s: Session) => {
     if (!confirm(`删除对话「${s.title}」？\n\n对话内容会彻底删掉，以后也搜不到；Kaze 在这个对话里改过的笔记不受影响。`)) return;
     try {
@@ -295,6 +308,32 @@ export function App() {
       </button>
     </div>
   );
+  /** 侧边栏里一台服务器、一个数据库下面的对话：可以收起，旁边的「+」在它上面开新对话；它被删掉了就用 gone 的名字、没有「+」 */
+  const connGroup = (key: string, list: Session[], icon: ReactNode, it: { name: string; env: Server['env']; title: string; addTitle: string; onAdd: () => void } | undefined, gone: { name: string; title: string }) => {
+    const shut = collapsed.has(key);
+    return (
+      <div key={key} className="project">
+        <div className="project-head">
+          <button
+            className="project-name"
+            title={it?.title ?? gone.title}
+            onClick={() => setCollapsed((c) => { const n = new Set(c); if (shut) n.delete(key); else n.add(key); return n; })}
+          >
+            <svg className={`project-caret ${shut ? '' : 'open'}`} width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+            {icon}
+            <span>{it?.name ?? gone.name}</span>
+            {it && <EnvBadge env={it.env} />}
+          </button>
+          {it && (
+            <button className="project-add" title={it.addTitle} onClick={it.onAdd}>
+              <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden><path d="M7 2.5v9M2.5 7h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+            </button>
+          )}
+        </div>
+        {!shut && list.map((s) => sessionButton(s, true))}
+      </div>
+    );
+  };
 
   if (onboarding === null) return <div className="app" />;
   if (onboarding) {
@@ -351,19 +390,27 @@ export function App() {
           </button>}
           {!group && (
             <div className="server-menu-wrap">
-              <button className="new-folder" title="连服务器：选一台服务器，Kaze 帮你查问题、改配置，每一步都在你手里" aria-expanded={serverMenu} onClick={() => (servers.length ? setServerMenu((v) => !v) : setAddServer(true))}>
+              <button className="new-folder" title="连服务器或数据库：选一台服务器或一个数据库开新对话，每一步都在你手里" aria-expanded={serverMenu} onClick={() => setServerMenu((v) => !v)}>
                 <ServerIcon size={15} />
               </button>
               {serverMenu && (
                 <div className="server-menu" role="menu" onMouseLeave={() => setServerMenu(false)}>
-                  <div className="mp-section">在哪台服务器上开新对话</div>
+                  <div className="mp-section">{servers.length ? '在哪台服务器上开新对话' : '服务器'}</div>
                   {servers.map((x) => (
-                    <button key={x.id} role="menuitem" className="server-menu-item" onClick={() => { setServerMenu(false); void newChat(undefined, x.id); }}>
+                    <button key={x.id} role="menuitem" className="server-menu-item" title={address(x)} onClick={() => { setServerMenu(false); void newChat(undefined, x.id); }}>
                       <ServerIcon /><span>{x.name}</span><EnvBadge env={x.env} />
                     </button>
                   ))}
                   <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); setAddServer(true); }}>＋ 添加服务器</button>
-                  <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); setView('servers'); }}>管理服务器…</button>
+                  <div className="mp-section">{databases.length ? '在哪个数据库上开新对话' : '数据库'}</div>
+                  {databases.map((x) => (
+                    <button key={x.id} role="menuitem" className="server-menu-item" title={`${DB_KIND[x.kind].label} · ${dbAddress(x)}`} onClick={() => { setServerMenu(false); void newChat(undefined, undefined, x.id); }}>
+                      <DbIcon /><span>{x.name}</span><EnvBadge env={x.env} />
+                    </button>
+                  ))}
+                  <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); setAddDb(true); }}>＋ 添加数据库</button>
+                  <div className="server-menu-sep" />
+                  <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); manage(servers.length || !databases.length ? 'servers' : 'databases'); }}>管理服务器和数据库…</button>
                 </div>
               )}
             </div>
@@ -374,36 +421,20 @@ export function App() {
           <span>搜索对话</span>
           <kbd>{mod('K')}</kbd>
         </button>
-        <div className="section-label">{group ? '话题' : serverGroups.length ? '服务器' : projects.length ? '项目' : '最近对话'}</div>
+        <div className="section-label">{group ? '话题' : serverGroups.length ? '服务器' : dbGroups.length ? '数据库' : projects.length ? '项目' : '最近对话'}</div>
         <div className="sessions">
           {serverGroups.map(([id, list]) => {
-            const key = `server:${id}`;
-            const shut = collapsed.has(key);
             const srv = servers.find((x) => x.id === id);
-            return (
-              <div key={key} className="project">
-                <div className="project-head">
-                  <button
-                    className="project-name"
-                    title={srv ? address(srv) : '这台服务器已经从 Kaze 里删掉了'}
-                    onClick={() => setCollapsed((c) => { const n = new Set(c); if (shut) n.delete(key); else n.add(key); return n; })}
-                  >
-                    <svg className={`project-caret ${shut ? '' : 'open'}`} width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                    <ServerIcon />
-                    <span>{srv?.name ?? '已删除的服务器'}</span>
-                    {srv && <EnvBadge env={srv.env} />}
-                  </button>
-                  {srv && (
-                    <button className="project-add" title="在这台服务器上开一个新对话" onClick={() => void newChat(undefined, id)}>
-                      <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden><path d="M7 2.5v9M2.5 7h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
-                    </button>
-                  )}
-                </div>
-                {!shut && list.map((s) => sessionButton(s, true))}
-              </div>
-            );
+            return connGroup(`server:${id}`, list, <ServerIcon />, srv && { name: srv.name, env: srv.env, title: address(srv), addTitle: '在这台服务器上开一个新对话', onAdd: () => void newChat(undefined, id) },
+              { name: '已删除的服务器', title: '这台服务器已经从 Kaze 里删掉了' });
           })}
-          {serverGroups.length > 0 && projects.length > 0 && <div className="section-label inline">项目</div>}
+          {serverGroups.length > 0 && dbGroups.length > 0 && <div className="section-label inline">数据库</div>}
+          {dbGroups.map(([id, list]) => {
+            const d = databases.find((x) => x.id === id);
+            return connGroup(`db:${id}`, list, <DbIcon />, d && { name: d.name, env: d.env, title: `${DB_KIND[d.kind].label} · ${dbAddress(d)}`, addTitle: '在这个数据库上开一个新对话', onAdd: () => void newChat(undefined, undefined, id) },
+              { name: '已删除的数据库', title: '这个数据库已经从 Kaze 里删掉了' });
+          })}
+          {serverGroups.length + dbGroups.length > 0 && projects.length > 0 && <div className="section-label inline">项目</div>}
           {projects.map(([path, list]) => {
             const shut = collapsed.has(path);
             return (
@@ -426,7 +457,7 @@ export function App() {
               </div>
             );
           })}
-          {projects.length + serverGroups.length > 0 && plain.length > 0 && <div className="section-label inline">{group ? '其他话题' : '最近对话'}</div>}
+          {projects.length + serverGroups.length + dbGroups.length > 0 && plain.length > 0 && <div className="section-label inline">{group ? '其他话题' : '最近对话'}</div>}
           {plain.map((s) => sessionButton(s))}
         </div>
         {showUpdateCard && <UpdateCard s={update!} onOpen={() => setUpdateOpen(true)} onDismiss={() => setDismissed(update!.info!.version)} />}
@@ -483,7 +514,7 @@ export function App() {
         ) : <Memory key={agentId} agent={agent} project={memoryProject} onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />)}
         {view === 'todos' && <TodosPage onGoSettings={() => setView('settings')} onDueCount={setTodoDue} />}
         {view === 'reminders' && <Reminders agents={agents} agentId={agentId} onOpenSession={(id) => void openSession(id)} />}
-        {view === 'servers' && <ServersPage onNewChat={(id) => void newChat(undefined, id)} onOpenSession={(id) => void openSession(id)} onChanged={refreshServers} />}
+        {view === 'servers' && <ServersPage onNewChat={(id) => void newChat(undefined, id)} onNewDbChat={(id) => void newChat(undefined, undefined, id)} onOpenSession={(id) => void openSession(id)} onChanged={refreshServers} onDbChanged={refreshDatabases} />}
         {view === 'extensions' && <Extensions />}
         {view === 'journal' && <Journal onOpenSession={(id) => void openSession(id)} onChanged={() => void refreshNotes()} />}
         {view === 'usage' && <Usage />}
@@ -502,6 +533,8 @@ export function App() {
         )}
       </main>
       {addServer && <AddServerDialog onClose={() => setAddServer(false)} onAdded={(x) => { setAddServer(false); refreshServers(); void newChat(undefined, x.id); }} />}
+      {addDb && <DatabaseDialog db={null} servers={servers} onClose={() => setAddDb(false)} onAddServer={() => { setAddDb(false); setAddServer(true); }}
+        onSaved={(x) => { setAddDb(false); refreshDatabases(); void newChat(undefined, undefined, x.id); }} />}
       {whatsNew && <WhatsNew releases={whatsNew.releases} current={whatsNew.current} onClose={() => { markSeen(whatsNew.current); setWhatsNew(null); }} />}
       <SearchPanel open={searching} onClose={() => setSearching(false)} onOpen={openHit} ownerName={(id) => agents.find((a) => a.id === id)?.name ?? groups.find((g) => g.id === id)?.name ?? 'Kaze'} />
       {agentDialog && (
@@ -579,6 +612,7 @@ function Empty({ agent, onNew, onFolder }: { agent?: Agent; onNew: () => void; o
 }
 
 const FOLDER_SUGGESTIONS = ['看看这个文件夹里都有什么，是做什么的', '跑一下测试，看看有没有失败的', '找找代码里的 TODO，列个清单'];
+const DB_SUGGESTIONS = ['有哪些表？每张表大概是存什么的', '数据最多的是哪几张表，各有多少行', '最近 7 天每天新增了多少条数据'];
 
 /** 不带记忆的对话：虚线的对话气泡 */
 function NoMemoryIcon({ size = 14, className }: { size?: number; className?: string }) {
@@ -593,13 +627,18 @@ function NoMemoryIcon({ size = 14, className }: { size?: number; className?: str
  * 新对话的欢迎页：头像、按时间打招呼、几个可以直接点的开场白；绑定了文件夹就说明能在里面做什么。
  * memory：还没聊过时可以换成不带记忆（连着笔记文件夹、不是群聊才有）
  */
-function Welcome({ onPick, folder, agent, memory }: { onPick?: (text: string) => void; folder?: string | null; agent?: Agent; memory?: { off: boolean; onToggle: (off: boolean) => void } }) {
+function Welcome({ onPick, folder, db, agent, memory }: { onPick?: (text: string) => void; folder?: string | null; db?: string; agent?: Agent; memory?: { off: boolean; onToggle: (off: boolean) => void } }) {
   const other = agent && !agent.isDefault;
   const off = !!memory?.off;
   return (
     <div className="welcome">
       <div className="welcome-mark"><AgentAvatar agent={agent} size={76} /></div>
-      {folder ? (
+      {db ? (
+        <>
+          <h2 className="welcome-title">在「{db}」上查数据</h2>
+          <p className="welcome-sub">我可以看表结构、查数据。要改数据，我先试跑一遍，告诉你会改几行、改的是哪些，你同意了才执行；能做到哪一步，在输入框下面选。</p>
+        </>
+      ) : folder ? (
         <>
           <h2 className="welcome-title">在「{folderName(folder)}」里干活</h2>
           <p className="welcome-sub">我可以看这个文件夹里的文件、改文件、执行命令。改过的文件都能撤销；哪些事要先问你，在输入框下面选。</p>
@@ -629,7 +668,7 @@ function Welcome({ onPick, folder, agent, memory }: { onPick?: (text: string) =>
       {off && <p className="welcome-hint">这次不看你的记忆和以前的对话，聊完也不会记下来。笔记照常能用。</p>}
       {onPick && (
         <div className="suggestions">
-          {(folder ? FOLDER_SUGGESTIONS : off ? NO_MEMORY_SUGGESTIONS : SUGGESTIONS).map((s, i) => (
+          {(db ? DB_SUGGESTIONS : folder ? FOLDER_SUGGESTIONS : off ? NO_MEMORY_SUGGESTIONS : SUGGESTIONS).map((s, i) => (
             <button key={s} className="suggestion" style={{ animationDelay: `${200 + i * 60}ms` }} onClick={() => onPick(s)}>{s}</button>
           ))}
         </div>
@@ -734,6 +773,15 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
     setDetail((d) => (d?.server && !d.server.missing ? { ...d, server: { ...d.server, perm } } : d));
     try {
       await api.setServerPerm(sessionId, perm);
+    } catch (e) {
+      setError((e as Error).message);
+      void load();
+    }
+  };
+  const changeDbPerm = async (perm: ServerPerm) => {
+    setDetail((d) => (d?.database && !d.database.missing ? { ...d, database: { ...d.database, perm } } : d));
+    try {
+      await api.setDbPerm(sessionId, perm);
     } catch (e) {
       setError((e as Error).message);
       void load();
@@ -1016,6 +1064,13 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
                   <ServerIcon />{detail.server.name}<EnvBadge env={detail.server.env} />
                 </span>
           )}
+          {detail?.database && (
+            detail.database.missing
+              ? <span className="chip-btn folder-chip missing" title="这个数据库已经从 Kaze 里删掉了"><DbIcon />数据库已删除</span>
+              : <span className="chip-btn server-chip" title={`${DB_KIND[detail.database.kind].label}${detail.database.version ? ` ${detail.database.version}` : ''} · ${dbAddress(detail.database)}${detail.database.viaName ? `\n经过服务器「${detail.database.viaName}」连` : ''}`}>
+                  <DbIcon />{detail.database.name}<EnvBadge env={detail.database.env} />
+                </span>
+          )}
           {detail?.workspace && (
             <button
               className={`chip-btn folder-chip ${detail.workspaceMissing ? 'missing' : ''}`}
@@ -1081,6 +1136,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
           : <Welcome
               agent={agent}
               folder={detail?.workspace}
+              db={detail?.database && !detail.database.missing ? detail.database.name : undefined}
               onPick={(t) => { setInput(t); inputRef.current?.focus(); }}
               memory={detail?.memoryAvailable ? { off: detail.memoryOff, onToggle: (off) => void toggleMemory(off) } : undefined}
             />)}
@@ -1117,7 +1173,8 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
               {!!t.thinking && <ThinkingBlock text={t.thinking} live={!!t.streaming && !t.text} />}
               {!!t.tools?.length && <ToolTrail tools={t.tools} />}
               {!!t.activity?.length && <ActivityList items={t.activity} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)}
-                onAllowWrite={detail?.server && !detail.server.missing && detail.server.perm === 'read' ? () => void changeServerPerm('ask') : undefined} />}
+                onAllowWrite={detail?.server && !detail.server.missing && detail.server.perm === 'read' ? () => void changeServerPerm('ask')
+                  : detail?.database && !detail.database.missing && detail.database.perm === 'read' ? () => void changeDbPerm('ask') : undefined} />}
               <div className="answer find-scope">
                 {t.text ? (
                   <Markdown remarkPlugins={[remarkGfm]} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a> }}>
@@ -1221,6 +1278,8 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
             )}
             {detail?.server && !detail.server.missing
               ? <ServerPermPicker server={detail.server} onChange={(p) => void changeServerPerm(p)} />
+              : detail?.database && !detail.database.missing
+              ? <DbPermPicker db={detail.database} onChange={(p) => void changeDbPerm(p)} />
               : detail && <ApprovalPicker mode={detail.approval} onChange={(m) => void changeApproval(m)} />}
             <span className="spacer" />
             {busy ? (
