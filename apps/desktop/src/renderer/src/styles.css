@@ -1419,6 +1419,43 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .server-menu-item svg { color: var(--muted); flex-shrink: 0; }
 .project-name .env-badge { margin-left: 2px; }
 
+/* 数据库 */
+.servers-tabs { margin: 2px 0 16px; border-bottom: 1px solid var(--border); }
+.servers-tabs .tab { display: inline-flex; align-items: center; gap: 6px; margin-bottom: -1px; }
+.db-kind { font-weight: 400; font-size: 12px; white-space: nowrap; }
+.server-name { flex-wrap: wrap; row-gap: 2px; }
+.server-name > .link-plain { white-space: nowrap; }
+.db-via { display: flex; align-items: center; gap: 5px; }
+.db-via svg { flex-shrink: 0; }
+.field select { font: inherit; font-size: 13.5px; color: inherit; background: var(--bg); border: 1px solid var(--border-strong); border-radius: 10px; padding: 8px 10px; outline: none; max-width: 100%; }
+.field select:focus { border-color: color-mix(in srgb, var(--accent) 50%, transparent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 8%, transparent); }
+.add-db .manual-grid { grid-template-columns: minmax(0, 1fr) 90px minmax(0, 0.8fr); }
+.add-db .manual-grid .field:nth-child(3) { grid-column: auto; }
+.add-db .manual-grid.db-login { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.add-db .field .link { margin: 0 2px; padding: 0; font-size: inherit; }
+@media (max-width: 560px) {
+  .add-db .manual-grid { grid-template-columns: minmax(0, 1fr) 90px; }
+  .add-db .manual-grid .field:nth-child(3) { grid-column: 1 / -1; }
+  .add-db .manual-grid.db-login { grid-template-columns: minmax(0, 1fr); }
+}
+.sql-result { padding-bottom: 10px; }
+.sql-result .cmd-label { padding: 6px 12px 4px; }
+.sql-table-wrap { margin: 0 12px; max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.sql-table { border-collapse: collapse; font: 11.5px/1.5 var(--mono); min-width: 100%; }
+.sql-table th, .sql-table td { padding: 4px 10px; text-align: left; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--border); }
+.sql-table th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-weight: 600; }
+.sql-table tr:last-child td { border-bottom: none; }
+.sql-table tbody tr:hover td { background: color-mix(in srgb, var(--surface) 60%, transparent); }
+.sql-null { color: var(--muted); font-style: italic; }
+.sql-empty { padding: 8px 10px; }
+.cmd.sql .cmd-note { margin: 0 12px 10px; }
+.cmd-note.error-text { color: var(--danger); }
+.db-approval .sql-result { padding: 0; }
+.db-approval .sql-result .cmd-label { padding: 0 0 4px; }
+.db-approval .sql-table-wrap { margin: 0; max-height: 200px; }
+.db-approval .facts dd b { font-weight: 600; }
+.db-approval .facts dd .muted { margin-left: 4px; }
+
 /* 服务器上操作的确认弹窗 */
 .dialog.server-approval { width: min(620px, calc(100vw - 48px)); overflow-y: auto; }
 .dialog.server-approval.red { border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); }

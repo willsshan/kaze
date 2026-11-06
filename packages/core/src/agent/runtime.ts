@@ -29,6 +29,9 @@ import { groupSection, introOf, noticePath, type Groups } from '../group/groups.
 import { clampPerm, SERVER_PERMS, type ServerInfo, type ServerPerm, type Servers } from '../ssh/servers.ts';
 import type { Ssh } from '../ssh/ssh.ts';
 import { serverTools } from '../ssh/tools.ts';
+import type { Databases } from '../databases/databases.ts';
+import type { DbClients } from '../databases/client.ts';
+import { databaseTools } from '../databases/tools.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
 
 export type ChatEvent =
@@ -125,6 +128,8 @@ export type RuntimeDeps = {
   todos?: Todos;
   /** 连服务器：服务器名单和操作记录、ssh 连接 */
   servers?: Servers; ssh?: Ssh;
+  /** 数据库：名单、操作记录和连接 */
+  databases?: Databases; dbClients?: DbClients;
   /** 看图：当前模型看不了图时，找一个能看图的模型替它看 */
   vision?: Vision;
   /** Kaze 自己的数据目录：Kaze 看电脑上的文件时不能碰（里面有对话库和加密的密钥） */
@@ -218,6 +223,8 @@ export class Runtime {
     // 项目记忆跟着绑定的文件夹走：只有绑了文件夹（而且文件夹还在）的对话才读、才能记
     const project = session?.workspace && workspace && !memoryOff ? workspace.root : undefined;
     const skills = this.deps.skills?.active() ?? [];
+    // 用户加了数据库：每个对话都能查（用名字指定哪一个）
+    const dbs = this.deps.databases?.list() ?? [];
     const tools = buildTools({
       sessionId,
       vault: () => this.deps.notes.vault,
@@ -254,6 +261,11 @@ export class Runtime {
         review: (input, signal) => this.reviewServer(sessionId, live, input, signal),
         unattended: () => live.unattended,
       }) : [])
+      .concat(dbs.length && this.deps.databases && this.deps.dbClients ? databaseTools({
+        sessionId, databases: this.deps.databases, clients: this.deps.dbClients, confirm,
+        remembered: (req) => this.deps.approvals.isRemembered(sessionId, req),
+        unattended: () => live.unattended,
+      }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
     const model = this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null);
     const agent = new Agent({
@@ -273,6 +285,7 @@ export class Runtime {
           server: session?.server
             ? server ? { name: server.name, address: `${server.user ? `${server.user}@` : ''}${server.host}${server.port !== 22 ? `:${server.port}` : ''}`, env: server.env } : { name: '已删除的服务器', address: '', env: 'prod', missing: true }
             : undefined,
+          databases: dbs.map((d) => ({ name: d.name, kind: d.kind, version: d.version, env: d.env, perm: d.perm, database: d.database })),
           group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo) ?? undefined : undefined,
           memoryOff,
         }, memoryOff ? personaOnly(memory) : this.snapshot(sessionId, day, memory, project)),

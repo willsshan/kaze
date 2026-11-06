@@ -39,6 +39,7 @@ Most AI assistants keep their "memory" on someone else's server. You can't see w
 | **Use your computer** | No plugins or setup: in any chat, ask Kaze to find files, read them (including Word, PDF and Excel), edit them, or run commands. It asks before changing files, every change can be undone, and it stays away from places that hold passwords, keys and browser data |
 | **Work in a folder** | Pick a folder (a code project, say) and Kaze can read and edit files and run commands inside it. Each changed file can be undone, and an `AGENTS.md` in the project is followed automatically |
 | **Servers (SSH)** | Connect with the SSH keys or passwords your computer already uses, and let Kaze investigate problems and fix configs. Each server is marked production or test, with permissions of read-only, ask every step, or approve for me (test servers only). Red-line actions such as deleting lots of files, rebooting, changing the firewall or SSH settings, or dropping databases require typing the server's name. Passwords in output are masked before the AI sees them, files are backed up before edits and can be undone, and every step goes into the server's activity log |
+| **Databases** | Add MySQL or PostgreSQL databases and let Kaze query or change data from any chat; databases only reachable from a server connect through a server you've already added. Queries run in a read-only transaction. Changes are dry-run first, so you see how many rows and which rows will change before you approve, and nothing is committed if the count no longer matches. Red-line statements such as unfiltered updates or deletes, dropping tables, or altering schemas require typing the database's name; passwords in results are masked before the AI sees them, and every statement goes into the activity log |
 | **Approval modes** | Ask every time / approve for me / allow everything, chosen per conversation. With "approve for me", Kaze judges first: harmless commands just run; deleting files, changing system settings or sending things to the internet still ask you |
 | **Turn a chat into a note** | One click turns a conversation (say, a whole production-bug investigation) into a structured note in your vault, with secrets removed and related notes linked |
 | **Skills** | Compatible with the `SKILL.md` format. When you correct how something should be done, Kaze writes it into a skill and follows it next time |
@@ -101,6 +102,7 @@ packages/core      Kaze Core: agent runtime, memory, notes, search, tools, MCP, 
   src/search       full-text search over notes and past chats (CJK n-grams + SQLite FTS5)
   src/llm          model providers and usage accounting
   src/ssh          servers: command classification, masking, activity log
+  src/databases    databases: SQL classification, read-only execution, dry runs, activity log
   src/vision       looking at images for models that can't
 apps/desktop       Electron desktop app
   src/main         main process: starts the core, tray, global shortcut, system notifications
@@ -130,6 +132,7 @@ The core runs in an Electron utilityProcess, listens only on `127.0.0.1` and req
 - [x] Work in a folder (read and write files, run commands) with approval modes
 - [x] Use your computer without picking a folder (find, read and write files, run commands)
 - [x] Servers over SSH: permission levels, red-line confirmation, masking, backups and undo, activity log
+- [x] Databases (MySQL, PostgreSQL): read-only queries, dry runs before changes, red-line confirmation, masking, activity log
 - [x] Images: paste or drop screenshots; models that can't see images get a transcription
 - [x] To-dos: groups, due reminders, subtasks, repeats, stored in your notes folder
 - [ ] System-level sandbox for running commands

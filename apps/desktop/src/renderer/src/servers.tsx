@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CopyButton, RenameInput } from './bits.tsx';
 import { api, type ApprovalEvent, type Server, type ServerEnv, type ServerLog, type ServerLogin, type ServerPerm, type ServerScan, type SessionServer, type SshTarget } from './api.ts';
 import { Diff } from './pages.tsx';
+import { DatabasesPane, DbIcon } from './databases.tsx';
 
-// 连服务器：「服务器」页（添加、编辑、用途和权限、操作记录）、输入框下面的权限选择、服务器上操作的确认弹窗。
+// 连服务器：「服务器」页（添加、编辑、用途和权限、操作记录；另一栏是数据库，见 databases.tsx）、输入框下面的权限选择、服务器上操作的确认弹窗。
 
 export const ENV: Record<ServerEnv, { label: string; hint: string }> = {
   prod: { label: '生产', hint: '线上在用，出了错会影响真实用户' },
@@ -44,14 +45,14 @@ function PermIcon({ perm }: { perm: ServerPerm }) {
   );
 }
 
-/** 三档权限的分段按钮；生产服务器的「替我审批」点不了 */
-function PermSeg({ env, perm, onChange, small }: { env: ServerEnv; perm: ServerPerm; onChange: (p: ServerPerm) => void; small?: boolean }) {
+/** 三档权限的分段按钮；生产服务器（生产库）的「替我审批」点不了。hints：数据库用自己的说明 */
+export function PermSeg({ env, perm, onChange, small, hints = PERM }: { env: ServerEnv; perm: ServerPerm; onChange: (p: ServerPerm) => void; small?: boolean; hints?: Record<ServerPerm, { label: string; hint: string }> }) {
   return (
     <div className={`seg-ctl ${small ? 'small' : ''}`} role="radiogroup" aria-label="权限">
       {PERMS.map((p) => (
         <button key={p} role="radio" aria-checked={perm === p} className={perm === p ? 'on' : ''} disabled={p === 'auto' && env === 'prod'}
-          title={p === 'auto' && env === 'prod' ? '生产服务器没有这一档' : PERM[p].hint} onClick={() => onChange(p)}>
-          {PERM[p].label}
+          title={p === 'auto' && env === 'prod' ? '生产环境没有这一档' : hints[p].hint} onClick={() => onChange(p)}>
+          {hints[p].label}
         </button>
       ))}
     </div>
@@ -60,7 +61,39 @@ function PermSeg({ env, perm, onChange, small }: { env: ServerEnv; perm: ServerP
 
 // ---------- 「服务器」页 ----------
 
-export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat: (serverId: string) => void; onOpenSession: (id: string) => void; onChanged: () => void }) {
+const TAB_KEY = 'kaze.serversTab';
+
+/** 「服务器」页：上面两栏，服务器和数据库 */
+export function ServersPage(props: { onNewChat: (serverId: string) => void; onOpenSession: (id: string) => void; onChanged: () => void }) {
+  const [tab, setTab] = useState<'servers' | 'databases'>(() => {
+    try {
+      return localStorage.getItem(TAB_KEY) === 'databases' ? 'databases' : 'servers';
+    } catch {
+      return 'servers';
+    }
+  });
+  const pick = (t: 'servers' | 'databases') => {
+    setTab(t);
+    try { localStorage.setItem(TAB_KEY, t); } catch { /* 记不住就算了 */ }
+  };
+  const [servers, setServers] = useState<Server[]>([]);
+  const [adding, setAdding] = useState(false);
+  return (
+    <div className="page servers-page">
+      <div className="drag page-drag" />
+      <h1>{tab === 'servers' ? '服务器' : '数据库'}</h1>
+      <div className="tabs servers-tabs" role="tablist">
+        <button role="tab" aria-selected={tab === 'servers'} className={`tab ${tab === 'servers' ? 'active' : ''}`} onClick={() => pick('servers')}><ServerIcon size={13} /> 服务器</button>
+        <button role="tab" aria-selected={tab === 'databases'} className={`tab ${tab === 'databases' ? 'active' : ''}`} onClick={() => pick('databases')}><DbIcon size={13} /> 数据库</button>
+      </div>
+      <div hidden={tab !== 'servers'}><ServersPane {...props} onList={setServers} /></div>
+      {tab === 'databases' && <DatabasesPane servers={servers} onAddServer={() => setAdding(true)} />}
+      {adding && <AddServerDialog onClose={() => setAdding(false)} onAdded={() => { setAdding(false); props.onChanged(); void api.servers().then(setServers).catch(() => {}); }} />}
+    </div>
+  );
+}
+
+function ServersPane({ onNewChat, onOpenSession, onChanged, onList }: { onNewChat: (serverId: string) => void; onOpenSession: (id: string) => void; onChanged: () => void; onList: (l: Server[]) => void }) {
   const [list, setList] = useState<Server[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
@@ -69,11 +102,13 @@ export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat
   const [testing, setTesting] = useState<Record<string, string>>({});
   const reload = useCallback(async () => {
     try {
-      setList(await api.servers());
+      const l = await api.servers();
+      setList(l);
+      onList(l);
     } catch (e) {
       setError((e as Error).message);
     }
-  }, []);
+  }, [onList]);
   useEffect(() => { void reload(); }, [reload]);
 
   const update = async (s: Server, patch: { env?: ServerEnv; perm?: ServerPerm; name?: string }) => {
@@ -109,11 +144,9 @@ export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat
   const [renaming, setRenaming] = useState<string | null>(null);
 
   return (
-    <div className="page servers-page">
-      <div className="drag page-drag" />
+    <>
       <div className="page-title-row">
         <div>
-          <h1>服务器</h1>
           <p className="muted">让 Kaze 帮你看服务器、修服务器，每一步都在你手里。开一个连着服务器的对话，说说遇到了什么问题。</p>
         </div>
         <button className="btn-primary" onClick={() => setAdding(true)}>＋ 添加服务器</button>
@@ -182,7 +215,7 @@ export function ServersPage({ onNewChat, onOpenSession, onChanged }: { onNewChat
       {adding && <AddServerDialog onClose={() => setAdding(false)} onAdded={() => { setAdding(false); onChanged(); void reload(); }} />}
       {editing && <EditServerDialog server={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); setTesting((t) => ({ ...t, [editing.id]: '' })); onChanged(); void reload(); }} />}
       {logOf && <ServerLogDialog server={logOf} onClose={() => setLogOf(null)} onOpenSession={(id) => { setLogOf(null); onOpenSession(id); }} />}
-    </div>
+    </>
   );
 }
 

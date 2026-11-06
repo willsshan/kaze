@@ -38,6 +38,9 @@ import type { Servers, ServerPerm } from './ssh/servers.ts';
 import { SERVER_PERMS } from './ssh/servers.ts';
 import type { Ssh } from './ssh/ssh.ts';
 import { serverRoutes } from './ssh/routes.ts';
+import { databaseRoutes } from './databases/routes.ts';
+import type { Databases } from './databases/databases.ts';
+import type { DbClients } from './databases/client.ts';
 import { TodoError, viewOf, ymd, type TodoInput, type TodoPatch, type TodoRef, type Todos } from './todos/todos.ts';
 
 export type AppDeps = {
@@ -45,10 +48,11 @@ export type AppDeps = {
   memory: MemoryService; background: Background; gateway: ModelGateway; skills: Skills; mcp: McpManager; scheduler: Scheduler; todos: Todos;
   changes: Changes; agents: Agents; groups: Groups; groupChat: GroupChat;
   servers: Servers; ssh: Ssh;
+  databases: Databases; dbClients: DbClients;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients } = deps;
   /** 请求里带的 agent（查询参数或请求体）对应的记忆；没带或找不到就是 Kaze */
   const memoryFor = (id: string | null | undefined) => runtime.memoryOf(agents.resolve(id));
   const app = new Hono();
@@ -176,6 +180,7 @@ export function createApp(deps: AppDeps) {
     return c.json({ perm: runtime.serverPerm(id) });
   });
   serverRoutes(app, { servers, ssh, onChanged: () => runtime.invalidate() });
+  databaseRoutes(app, { databases, clients: dbClients, servers, onChanged: () => runtime.invalidate() });
 
   // 这个对话的审批方式，立刻生效（包括正在等的下一次操作）
   app.put('/sessions/:id/approval', async (c) => {

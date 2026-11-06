@@ -1,11 +1,17 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+import type { DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
 /** 服务器：busy 表示有对话正在改它 */
 export type Server = ServerInfo & { busy: boolean };
 export type ServerLog = ServerLogEntry & { sessionTitle: string | null };
+/** 数据库：viaName 是经过的那台服务器的名字（服务器删了是 null） */
+export type Database = DbInfo & { viaName: string | null };
+export type { DbKind };
+export type DbLog = DbLogEntry & { sessionTitle: string | null };
+/** 填的连接方式（添加、编辑、测试连接时用） */
+export type DbTargetInput = { kind: DbKind; host: string; port: number | string; user: string; database: string | null; via: string | null };
 /** 第一次连接取回的身份指纹；known：和这台电脑以前连接时记下的比 */
 export type ServerScan = { scanId: string; target: SshTarget; keyType: string; fingerprint: string; known: 'match' | 'mismatch' | 'unknown' };
 /** 对话连着的服务器；perm 是这个对话现在的权限，serverPerm 是服务器本身的设置 */
@@ -113,6 +119,15 @@ export const api = {
   testServer: (id: string) => json<{ ok: boolean; error?: string }>(`/servers/${id}/test`, { method: 'POST' }),
   serverLog: (id: string, before?: number) => json<ServerLog[]>(`/servers/${id}/log${before ? `?before=${before}` : ''}`),
   serverLogOutput: (logId: number) => json<{ output: string }>(`/server-log/${logId}`),
+  databases: () => json<Database[]>('/databases'),
+  /** id：编辑时没填密码就用存着的 */
+  testDatabase: (b: DbTargetInput & { password?: string; id?: string }) => json<{ ok: boolean; error?: string; version?: string; tls?: boolean }>('/databases/test', { method: 'POST', body: JSON.stringify(b) }),
+  addDatabase: (b: DbTargetInput & { name: string; env: ServerEnv; perm: ServerPerm; password?: string }) => json<DbInfo>('/databases', { method: 'POST', body: JSON.stringify(b) }),
+  updateDatabase: (id: string, b: { name?: string; env?: ServerEnv; perm?: ServerPerm; target?: DbTargetInput; password?: string }) => json<DbInfo>(`/databases/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  deleteDatabase: (id: string) => json<{ ok: boolean }>(`/databases/${id}`, { method: 'DELETE' }),
+  testSavedDatabase: (id: string) => json<{ ok: boolean; error?: string; version?: string; tls?: boolean }>(`/databases/${id}/test`, { method: 'POST' }),
+  databaseLog: (id: string, before?: number) => json<DbLog[]>(`/databases/${id}/log${before ? `?before=${before}` : ''}`),
+  databaseLogOutput: (logId: number) => json<{ output: string }>(`/database-log/${logId}`),
   setServerPerm: (sessionId: string, perm: ServerPerm) => json<{ perm: ServerPerm }>(`/sessions/${sessionId}/server-perm`, { method: 'PUT', body: JSON.stringify({ perm }) }),
   agents: () => json<{ agents: Agent[]; templates: AgentTemplate[] }>('/agents'),
   createAgent: (b: { name: string; role?: string; avatar: string; color: string; template?: string }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),

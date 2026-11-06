@@ -13,6 +13,7 @@ import { parseSkill, renderSkill, SKILLS_DIR, type Skills } from '../skills/skil
 import { parseLocal, repeatText, whenText, type Repeat, type Scheduler } from '../schedule/schedule.ts';
 import { describeWorkspaceTool, type TodoItem } from '../workspace/tools.ts';
 import { describeServerTool } from '../ssh/tools.ts';
+import { describeDbTool } from '../databases/tools.ts';
 import { DEFAULT_GROUP, TodoError, dueLabel, listForModel, ymd, type TodoFilter, type TodoRepeat, type Todos } from '../todos/todos.ts';
 
 export type ToolContext = {
@@ -627,7 +628,7 @@ export function describeTool(name: string, args: Record<string, unknown>): strin
       return `更新计划（做完 ${todos.filter((t) => t?.status === 'completed').length}/${todos.length}）`;
     }
     default: {
-      const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args);
+      const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args) ?? describeDbTool(name, args);
       if (w) return w;
       const m = /^mcp__(.+?)__(.+)$/.exec(name);
       return m ? `调用 ${m[1]} 的 ${m[2]}` : name;

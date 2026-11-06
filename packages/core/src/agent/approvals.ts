@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { sep } from 'node:path';
 import { commandPrefix, isSafeCommand } from '../workspace/command.ts';
 import type { ServerEnv } from '../ssh/servers.ts';
+import type { DbKind } from '../databases/databases.ts';
 
 export type ApprovalRequest =
   | { kind: 'edit_note'; path: string; summary: string; reason: string; diff: string; isNew: boolean }
@@ -25,7 +26,14 @@ export type ApprovalRequest =
    */
   | { kind: 'server_command'; server: string; serverName: string; env: ServerEnv; command: string; reason: string; effect?: string; impact?: string; undo?: string; prefix: string; redline?: string; why?: string }
   /** 改服务器上的文件；check 是改完用来检查的命令（比如 nginx -t），检查不过自动改回去 */
-  | { kind: 'server_file'; server: string; serverName: string; env: ServerEnv; path: string; summary: string; reason: string; diff: string; isNew: boolean; check?: string; redline?: string };
+  | { kind: 'server_file'; server: string; serverName: string; env: ServerEnv; path: string; summary: string; reason: string; diff: string; isNew: boolean; check?: string; redline?: string }
+  /**
+   * 在数据库上执行会改数据的 SQL。op 是给人看的「UPDATE orders」，「不再询问」按它记；
+   * affected：试跑时影响几行（没试跑是 null，dryRun 说为什么）；sample：会改到的前几行（改之前的样子，打过码）；
+   * redline：红线的原因，要用户输入数据库名才执行
+   */
+  | { kind: 'db_sql'; database: string; databaseName: string; env: ServerEnv; dbKind: DbKind; sql: string; op: string; reason: string; effect?: string; impact?: string;
+      affected: number | null; sample?: { columns: string[]; rows: (string | null)[][]; total: number; truncated: boolean }; dryRun?: string; redline?: string };
 
 /**
  * 审批方式：ask 每次问我（只有读不问）；
@@ -38,8 +46,8 @@ export const APPROVAL_MODES: ApprovalMode[] = ['ask', 'auto', 'full'];
 
 /** 这个操作在这种审批方式下要不要问用户 */
 export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean {
-  // 服务器上的操作由服务器自己的权限决定（工具里已经判断过），电脑上的审批方式管不到，「完全放行」也不例外
-  if (req.kind === 'server_command' || req.kind === 'server_file') return true;
+  // 服务器、数据库上的操作由它们自己的权限决定（工具里已经判断过），电脑上的审批方式管不到，「完全放行」也不例外
+  if (req.kind === 'server_command' || req.kind === 'server_file' || req.kind === 'db_sql') return true;
   if (mode === 'full') return false;
   switch (req.kind) {
     case 'edit_note': return true;
@@ -62,6 +70,7 @@ function rememberKey(req: ApprovalRequest): string | null {
     // 红线、连着好几步的命令、改服务器上的文件，每次都问
     case 'server_command': return req.redline || /[;&|<>`$\n\r]/.test(req.command) ? null : `server_command:${req.server}:${req.prefix}`;
     case 'server_file': return null;
+    case 'db_sql': return req.redline ? null : `db_sql:${req.database}:${req.op}`;
   }
 }
 
@@ -90,6 +99,8 @@ export function taskGrant(req: ApprovalRequest, dir: string | null = null): Omit
     case 'file_write': return { key: rememberKey(req)!, what: '改文件', target: req.outside ? req.path : '工作文件夹里的文件' };
     case 'server_command':
     case 'server_file': return null;
+    // 数据库按整条 SQL 原文记；红线不能提前允许
+    case 'db_sql': return req.redline ? null : { key: `db_sql:${req.database}\n${req.sql.trim()}`, what: '在数据库上执行', target: req.sql.trim(), where: req.databaseName };
   }
 }
 
@@ -115,7 +126,7 @@ export class Approvals {
       };
       const onAbort = () => done(false);
       signal?.addEventListener('abort', onAbort, { once: true });
-      const confirm = (req.kind === 'server_command' || req.kind === 'server_file') && req.redline ? req.serverName : undefined;
+      const confirm = (req.kind === 'server_command' || req.kind === 'server_file') && req.redline ? req.serverName : req.kind === 'db_sql' && req.redline ? req.databaseName : undefined;
       this.pending.set(id, { sessionId, key, confirm, resolve: done });
       emit({ type: 'approval', id, ...req });
     });

@@ -10,6 +10,7 @@ import { AGENTS_MIGRATION } from './agent/agents.ts';
 import { GROUPS_MIGRATION } from './group/groups.ts';
 import { SERVER_KEY_MIGRATION, SERVERS_MIGRATION } from './ssh/servers.ts';
 import { VISION_MIGRATION } from './vision/vision.ts';
+import { DATABASES_MIGRATION } from './databases/databases.ts';
 
 export type Session = {
   id: string; agentId: string; title: string; createdAt: number; updatedAt: number;
@@ -108,6 +109,8 @@ const MIGRATIONS = [
   SERVER_KEY_MIGRATION,
   // 定时任务的授权单
   SCHEDULE_GRANTS_MIGRATION,
+  // 数据库
+  DATABASES_MIGRATION,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */

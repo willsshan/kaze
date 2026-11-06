@@ -30,7 +30,16 @@ export type Activity =
       /** 改的是哪台服务器上的文件（服务器名）；backup：改之前备份到了哪里 */
       server?: string; backup?: string }
   /** 模型列的步骤清单（todo_write）：一轮里只显示最新的那份 */
-  | { kind: 'todo'; id: string; items: TodoItem[] };
+  | { kind: 'todo'; id: string; items: TodoItem[] }
+  /**
+   * 在数据库上执行的一条 SQL：查到的行（界面上最多显示一百行，打过码）、改了几行。
+   * skipped：试跑一行都不改，没执行；error：没成功的原因
+   */
+  | { kind: 'sql'; id: string; database: string; env: 'prod' | 'test'; sql: string;
+      status: 'done' | 'failed' | 'timeout' | 'stopped' | 'denied' | 'blocked' | 'skipped';
+      readOnly?: boolean; auto?: string; note?: string; error?: string; blocked?: 'readonly';
+      columns?: string[]; rows?: (string | null)[][]; total?: number; truncated?: boolean;
+      affected?: number | null; durationMs?: number };
 
 export type TodoItem = { content: string; status: 'pending' | 'in_progress' | 'completed' };
 

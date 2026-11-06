@@ -1,8 +1,9 @@
 // 用电脑自带的 ssh 连服务器：读电脑上的 SSH 配置（~/.ssh/config）列出能连的服务器，
 // 第一次连接先取服务器的身份指纹给用户核对，之后只认核对过的那一个；执行命令、读写文件、停止。
 // 连接时关掉所有转发（钥匙转发、端口转发、X11），也不复用别的连接；Kaze 不读用户的私钥文件，登录交给 ssh 自己（指定了密钥文件的也只把位置告诉 ssh）。
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createServer, type Socket } from 'node:net';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -251,14 +252,63 @@ export type RemoteResult = CommandResult & {
 export class Ssh {
   constructor(private readonly servers: Servers) {}
 
-  private connection(s: ServerInfo): { args: string[]; env: NodeJS.ProcessEnv } {
+  /** extra：放在服务器地址前面的参数（ssh 读到地址就不再认参数了） */
+  private connection(s: ServerInfo, extra: string[] = []): { args: string[]; env: NodeJS.ProcessEnv } {
     const password = s.hasPassword ? this.servers.password(s.id) : null;
     if (s.hasPassword && !password) throw new ServerError('存的密码解不开了（系统钥匙串换过），到「服务器」里点「编辑」重新填一下密码');
     const keyPass = s.hasKeyPass ? this.servers.keyPass(s.id) : null;
     if (s.hasKeyPass && !keyPass) throw new ServerError('存的密钥密码解不开了（系统钥匙串换过），到「服务器」里点「编辑」重新填一下');
     if (s.keyFile && !existsSync(s.keyFile)) throw new ServerError(`找不到密钥文件 ${s.keyFile}，可能被挪走或删掉了。到「服务器」里点「编辑」重新选一下`);
     const auth = authOptions(this.servers.dir, { password, keyFile: s.keyFile, keyPass });
-    return { args: [...baseOptions(this.servers.knownHosts, `kaze-${s.id}`), ...auth.args, ...destination(s)], env: auth.env };
+    return { args: [...baseOptions(this.servers.knownHosts, `kaze-${s.id}`), ...auth.args, ...extra, ...destination(s)], env: auth.env };
+  }
+
+  /**
+   * 经过这台服务器连另一个地址（比如只在服务器上连得到的数据库）：在本机 127.0.0.1 开一个临时端口，
+   * 每来一个连接就起一个 ssh -W 接到服务器上看到的 host:port。只有 Kaze 自己连这个端口，用完 close()。
+   * error()：ssh 说了什么（连不上时用它说清楚原因）
+   */
+  async forward(s: ServerInfo, host: string, port: number): Promise<{ port: number; error: () => string | null; close: () => void }> {
+    const { args, env } = this.connection(s, ['-W', `${host.includes(':') ? `[${host}]` : host}:${port}`]);
+    const children = new Set<ChildProcess>();
+    let stderr = '';
+    const server = createServer((sock: Socket) => {
+      const child = spawn('ssh', args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      children.add(child);
+      child.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-4_000); });
+      sock.pipe(child.stdin!);
+      child.stdout!.pipe(sock);
+      const done = () => { sock.destroy(); if (child.exitCode === null) child.kill(); children.delete(child); };
+      // ssh 已经退出时再往里写会报 EPIPE：不处理的话整个 Core 会崩
+      child.stdin!.on('error', done);
+      child.stdout!.on('error', done);
+      child.on('exit', () => { sock.end(); children.delete(child); });
+      child.on('error', (e) => { stderr += `\n${e.message}`; done(); });
+      sock.on('error', done);
+      sock.on('close', done);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    return {
+      port: (server.address() as { port: number }).port,
+      error: () => {
+        const t = stderr.trim();
+        if (!t) return null;
+        const open = /open failed: (?:connect failed: )?(.+)/i.exec(t);
+        if (open && /administratively prohibited/i.test(open[1])) return `服务器「${s.name}」不允许转发连接（它的 sshd 设置了 AllowTcpForwarding no），Kaze 没法经过它连数据库`;
+        if (open) return `在服务器「${s.name}」上连不到 ${host}:${port}（${open[1].trim()}）：数据库的地址或端口不对，或者数据库没在运行`;
+        // 新版 ssh 只说这一句，分不清是哪种
+        if (/stdio forwarding failed/i.test(t)) return `经过服务器「${s.name}」连不到 ${host}:${port}：要么服务器不允许转发连接（sshd 设置了 AllowTcpForwarding no），要么从服务器上连不到这个地址（地址、端口不对，或者数据库没在运行）`;
+        return explainSshError(t, s) ?? `经过服务器「${s.name}」连不上：${t.split('\n').pop()}`;
+      },
+      close: () => {
+        server.close();
+        for (const c of children) c.kill();
+        children.clear();
+      },
+    };
   }
 
   /** 试连一次：添加服务器时检查能不能登录 */

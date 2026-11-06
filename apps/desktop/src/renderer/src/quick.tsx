@@ -194,11 +194,11 @@ export function Quick() {
             {!!state.tools.length && <div className="muted small">{state.tools.at(-1)}{state.tools.length > 1 ? ` 等 ${state.tools.length} 步` : ''}</div>}
             {approval && (
               <div className="quick-approval">
-                <span>{approval.kind === 'mcp_tool' ? `Kaze 想使用「${approval.server}」的 ${approval.tool}` : approval.kind === 'command' ? `Kaze 想执行 ${approval.command}` : approval.kind === 'fetch_url' ? `Kaze 想打开 ${approval.host} 上的网页（${approval.why}）` : approval.kind === 'server_command' ? `Kaze 想在服务器 ${approval.serverName} 上执行 ${approval.command}` : `Kaze 想修改 ${approval.kind === 'server_file' ? `服务器 ${approval.serverName} 上的 ` : ''}${approval.path}`}</span>
+                <span>{approval.kind === 'mcp_tool' ? `Kaze 想使用「${approval.server}」的 ${approval.tool}` : approval.kind === 'command' ? `Kaze 想执行 ${approval.command}` : approval.kind === 'fetch_url' ? `Kaze 想打开 ${approval.host} 上的网页（${approval.why}）` : approval.kind === 'server_command' ? `Kaze 想在服务器 ${approval.serverName} 上执行 ${approval.command}` : approval.kind === 'db_sql' ? `Kaze 想改数据库 ${approval.databaseName} 里的数据（${approval.op}${approval.affected != null ? `，${approval.affected} 行` : ''}）` : `Kaze 想修改 ${approval.kind === 'server_file' ? `服务器 ${approval.serverName} 上的 ` : ''}${approval.path}`}</span>
                 <button className="btn-outline" onClick={() => { void api.answerApproval(approval.id, false, false); setApproval(null); }}>不要</button>
-                {/* 服务器上的红线操作要输入服务器名，小窗里不能确认 */}
-                {(approval.kind === 'server_command' || approval.kind === 'server_file') && approval.redline
-                  ? <span className="muted small">红线操作，请到主窗口确认</span>
+                {/* 服务器上的红线操作要输入服务器名、改数据要看会改到哪几行，小窗里不能确认 */}
+                {((approval.kind === 'server_command' || approval.kind === 'server_file') && approval.redline) || approval.kind === 'db_sql'
+                  ? <span className="muted small">{approval.kind === 'db_sql' ? '要看会改到哪几行' : '红线操作'}，请到主窗口确认</span>
                   : <button className="btn-primary" onClick={() => { void api.answerApproval(approval.id, true, false); setApproval(null); }}>允许</button>}
               </div>
             )}

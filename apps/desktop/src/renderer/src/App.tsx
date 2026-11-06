@@ -19,6 +19,7 @@ import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceAppro
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
+import { DbApproval } from './databases.tsx';
 import { AgentAvatar, AgentDialog, CardExportDialog, CardImportDialog } from './agents.tsx';
 import { Rail, type RailView } from './rail.tsx';
 import { TodosPage } from './todos.tsx';
@@ -31,7 +32,7 @@ function LiveDot({ id }: { id: string }) {
 }
 
 type View = RailView;
-const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', todos: '待办', reminders: '提醒', servers: '服务器', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
+const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', todos: '待办', reminders: '提醒', servers: '服务器和数据库', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
 
 /** 任意一家服务商有 Key 就算连上了 */
 const anyKey = () => api.providers().then((r) => r.providers.some((p) => p.hasKey)).catch(() => true);
@@ -1232,6 +1233,8 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
       </div>
       {approval && (approval.kind === 'server_command' || approval.kind === 'server_file'
         ? <ServerApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
+        : approval.kind === 'db_sql'
+        ? <DbApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
         : approval.kind === 'file_write' || approval.kind === 'command'
         ? <WorkspaceApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} folder={detail?.workspace ? folderName(detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
         : <ApprovalDialog req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />)}
