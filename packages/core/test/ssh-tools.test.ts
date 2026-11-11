@@ -290,6 +290,9 @@ describe('服务器对话里用户电脑上的文件', () => {
     // 终端里拖出来的路径空格前面带反斜杠
     expect(mentionsPath(['/Users/me/My\\ Files/a.sql'], '/Users/me/My Files/a.sql', home)).toBe(true);
     expect(mentionsPath(['"/Users/me/a.sql"'], '/Users/me/a.sql', home)).toBe(true);
+    // Windows：\ 和 / 都认
+    expect(mentionsPath(['看看 C:\\Users\\me\\a.sql'], 'C:\\Users\\me\\a.sql', 'C:\\Users\\me')).toBe(true);
+    expect(mentionsPath(['看看 ~/work/a.sql'], 'C:\\Users\\me\\work\\a.sql', 'C:\\Users\\me')).toBe(true);
   });
 
   it('电脑上已经有同名文件就加 (1)、(2)', () => {
