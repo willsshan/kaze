@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CopyButton, RenameInput } from './bits.tsx';
+import { CopyButton, RenameInput, formatBytes } from './bits.tsx';
 import { api, type ApprovalEvent, type Server, type ServerEnv, type ServerLog, type ServerLogin, type ServerPerm, type ServerScan, type SessionServer, type SshTarget } from './api.ts';
 import { Diff } from './pages.tsx';
 import { DatabasesPane, DbIcon } from './databases.tsx';
@@ -673,6 +673,7 @@ export function ServerApproval({ req, who = 'Kaze', error, onAnswer }: {
   const red = !!req.redline;
   const ok = !red || typed.trim() === req.serverName;
   const compound = req.kind === 'server_command' && /[;&|<>`$\n\r]/.test(req.command);
+  const upload = req.kind === 'server_file' ? req.upload : undefined;
   return (
     <div className="overlay">
       <div className={`dialog server-approval ${red ? 'red' : ''}`} role="dialog" aria-modal="true" aria-labelledby="srv-approval-title">
@@ -680,11 +681,13 @@ export function ServerApproval({ req, who = 'Kaze', error, onAnswer }: {
           <div className={`dialog-icon ${red ? 'red-icon' : 'cmd-icon'}`}>
             {req.kind === 'server_command'
               ? <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m3 4.5 3.5 3.5L3 11.5M8.5 12h4.5" /></svg>
+              : upload
+              ? <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M8 10.5V2.5M4.75 5.5 8 2.25l3.25 3.25" /><path d="M2.75 10v2.25c0 .83.67 1.5 1.5 1.5h7.5c.83 0 1.5-.67 1.5-1.5V10" /></svg>
               : <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>}
           </div>
           <div>
             <div className="dialog-title" id="srv-approval-title">
-              {red ? '这是一条红线操作' : req.kind === 'server_command' ? `${who} 想在服务器上执行一条命令` : req.isNew ? `${who} 想在服务器上新建一个文件` : `${who} 想改服务器上的一个文件`}
+              {red ? '这是一条红线操作' : req.kind === 'server_command' ? `${who} 想在服务器上执行一条命令` : upload ? (req.isNew ? `${who} 想把电脑上的一个文件传到服务器上` : `${who} 想用电脑上的文件换掉服务器上的一个文件`) : req.isNew ? `${who} 想在服务器上新建一个文件` : `${who} 想改服务器上的一个文件`}
             </div>
             <div className="muted small"><ServerIcon size={12} /> 在 <b>{req.serverName}</b> 上 <EnvBadge env={req.env} /></div>
           </div>
@@ -712,6 +715,19 @@ export function ServerApproval({ req, who = 'Kaze', error, onAnswer }: {
             </dl>
             <div className="muted small">上面的说明是 {who} 自己写的，以命令本身为准。</div>
           </>
+        ) : upload ? (
+          <>
+            <dl className="facts">
+              <dt>电脑上的文件</dt><dd className="mono">{upload.from}<span className="muted">（{formatBytes(upload.size)}）</span></dd>
+              <dt>传到服务器上</dt><dd className="mono">{req.path}</dd>
+              <dt>为什么</dt><dd>{req.reason || <span className="muted">没有说明</span>}</dd>
+            </dl>
+            <div className="muted small">
+              {upload.replaces != null ? `服务器上已经有这个文件（${formatBytes(upload.replaces)}），会先备份到 ~/.kaze-backup/ 再换掉。` : '服务器上还没有这个文件。'}
+              {upload.sudo ? '这个位置只有管理员能写，会用 sudo。' : ''}
+              传完会核对和电脑上的一模一样才放上去；中途停止或出错，服务器上什么都不留。
+            </div>
+          </>
         ) : (
           <>
             {req.reason && <p className="approval-reason">{req.reason}</p>}
@@ -726,7 +742,7 @@ export function ServerApproval({ req, who = 'Kaze', error, onAnswer }: {
         )}
         {red ? (
           <label className="field">
-            <span>确定要{req.kind === 'server_command' ? '执行' : '改'}，请输入服务器名 <code>{req.serverName}</code></span>
+            <span>确定要{req.kind === 'server_command' ? '执行' : upload ? '传' : '改'}，请输入服务器名 <code>{req.serverName}</code></span>
             <input autoFocus className="mono" autoComplete="off" spellCheck={false} placeholder={req.serverName} value={typed} onChange={(e) => setTyped(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && ok) onAnswer(true, false, typed); }} />
           </label>
@@ -740,8 +756,8 @@ export function ServerApproval({ req, who = 'Kaze', error, onAnswer }: {
         <div className="dialog-foot">
           <span className="muted small">{req.kind === 'server_command' ? '命令的效果没法在 Kaze 里撤销，看清楚再允许' : ''}</span>
           <div className="dialog-actions">
-            <button className="btn-outline" autoFocus={!red} onClick={() => onAnswer(false, false)}>{red ? '让 Kaze 换个办法' : req.kind === 'server_command' ? '不要执行' : '不要改'}</button>
-            <button className={red ? 'btn-danger' : 'btn-primary'} disabled={!ok} onClick={() => onAnswer(true, remember, red ? typed : undefined)}>{req.kind === 'server_command' ? '执行' : '允许修改'}</button>
+            <button className="btn-outline" autoFocus={!red} onClick={() => onAnswer(false, false)}>{red ? '让 Kaze 换个办法' : req.kind === 'server_command' ? '不要执行' : upload ? '不要传' : '不要改'}</button>
+            <button className={red ? 'btn-danger' : 'btn-primary'} disabled={!ok} onClick={() => onAnswer(true, remember, red ? typed : undefined)}>{req.kind === 'server_command' ? '执行' : upload ? '开始上传' : '允许修改'}</button>
           </div>
         </div>
       </div>

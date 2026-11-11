@@ -2,6 +2,16 @@ import { useState } from 'react';
 
 // 几处都用得到的小部件：复制按钮、改名输入框、引用文件的标签。
 
+/** 文件大小给人看 */
+export function formatBytes(n: number): string {
+  if (n < 1024) return `${n} 字节`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, '')} ${units[i]}`;
+}
+
 /** 写进剪贴板；navigator.clipboard 不可用时退回老办法 */
 async function writeClipboard(text: string) {
   try {

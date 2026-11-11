@@ -3,7 +3,7 @@
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, type IpcMainInvokeEvent, Menu, nativeTheme, Notification, safeStorage, screen, shell, Tray, utilityProcess, type UtilityProcess } from 'electron';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Updater } from './updater.ts';
 
@@ -460,7 +460,8 @@ if (!app.requestSingleInstanceLock()) {
     if (statSync(r.filePaths[0]).size > 3_000_000) throw new Error('这个文件太大了，不像是角色卡');
     return readFileSync(r.filePaths[0], 'utf-8');
   });
-  handle('shell:showFile', (_e, path: string) => (/\.kaze$/i.test(path) && existsSync(path) ? shell.showItemInFolder(path) : undefined));
+  // 在访达里选中一个文件（导出的角色卡、从服务器下载的文件）：只是显示，不打开
+  handle('shell:showFile', (_e, path: string) => (typeof path === 'string' && isAbsolute(path) && existsSync(path) ? shell.showItemInFolder(path) : undefined));
   // 只打开笔记文件（.md / .txt），交给系统默认应用（比如 Obsidian、Typora）
   handle('shell:openNote', (_e, path: string) => (/\.(md|markdown|txt)$/i.test(path) ? shell.openPath(path) : '只能打开笔记文件'));
   handle('shell:openFolder', (_e, path: string) => (existsSync(path) && statSync(path).isDirectory() ? shell.openPath(path) : '只能打开文件夹'));

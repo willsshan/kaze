@@ -29,6 +29,7 @@ import { groupSection, introOf, noticePath, type Groups } from '../group/groups.
 import { clampPerm, SERVER_PERMS, type ServerInfo, type ServerPerm, type Servers } from '../ssh/servers.ts';
 import type { Ssh } from '../ssh/ssh.ts';
 import { serverTools } from '../ssh/tools.ts';
+import { mentionsPath } from '../ssh/local.ts';
 import type { Databases, DbInfo } from '../databases/databases.ts';
 import type { DbClients } from '../databases/client.ts';
 import { databaseTools } from '../databases/tools.ts';
@@ -41,6 +42,8 @@ export type ChatEvent =
   | { type: 'tool'; id: string; name: string; label: string; state: 'start' | 'end'; isError?: boolean; activity?: Activity }
   /** 命令执行中的新输出 */
   | { type: 'output'; id: string; text: string }
+  /** 进行中的一步有了新进展（往服务器传文件的进度），整个换掉 */
+  | { type: 'activity'; activity: Activity }
   | ({ type: 'approval'; id: string } & ApprovalRequest)
   | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
   /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
@@ -94,6 +97,11 @@ type Live = {
   task?: TaskRun;
   /** 用户在这个对话里用「+」引用过的文件：绑定了文件夹的对话也能读这些（文件夹外的） */
   referenced: Set<string>;
+  /**
+   * 用户自己在这个对话里说的话：里面写出了路径的电脑上的文件，和「+」选的一样算点过名。
+   * 定时任务的开场说明和群聊里转过来的话不算（里面可能有模型写的路径）
+   */
+  said: string[];
   /** 「替我审批」在这个对话里放行过的命令，一模一样的再来就不用再判断 */
   autoAllowed: Set<string>;
   /** 这一轮的停止信号：还没交给模型（比如正在压缩上下文）时点停止，也要能停下 */
@@ -170,8 +178,15 @@ export class Runtime {
     // 这个对话属于哪个 Agent：用它的人格、记忆和近况；「关于我」大家共享
     const agentInfo = this.agentOf(session?.agentId);
     const memory = this.memoryOf(agentInfo);
-    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false, referenced: new Set(), autoAllowed: new Set() };
-    for (const m of stored) if (m.role === 'user') for (const p of splitRefs(stripTime(textOf(m.content))).refs) live.referenced.add(resolve(p));
+    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false, referenced: new Set(), said: [], autoAllowed: new Set() };
+    for (const m of stored) {
+      if (m.role !== 'user') continue;
+      const t = stripTime(textOf(m.content));
+      for (const p of splitRefs(t).refs) live.referenced.add(resolve(p));
+      if (!session?.parentId && stripTaskPrefix(t) === t) live.said.push(t);
+    }
+    /** 用户点过名的电脑上的位置：「+」选过、拖进来的，或者在自己的话里写出了路径 */
+    const named = (abs: string) => live.referenced.has(abs) || mentionsPath(live.said, abs, homedir());
     // 先按审批方式判断要不要问；定时任务没人在场，按「替我审批」的规则判断（不找小模型），
     // 要问的只做授权单上允许的，其余拦下记在任务上，等用户在「提醒」页处理
     const confirm = async (req: ApprovalRequest, signal?: AbortSignal) => {
@@ -251,7 +266,7 @@ export class Runtime {
         // 模型有时写成相对文件夹的路径（../资料/报告.pdf），也按文件夹换算后再比
         readOutside: (p) => {
           const abs = isAbsolute(p) ? resolve(p) : resolve(workspace.root, p);
-          return live.referenced.has(abs) ? new Workspace(homedir(), { computer: true, deny }).resolve(abs) : null;
+          return named(abs) ? new Workspace(homedir(), { computer: true, deny }).resolve(abs) : null;
         },
       }) : [])
       .concat(server && this.deps.servers && this.deps.ssh && this.deps.changes ? serverTools({
@@ -261,6 +276,8 @@ export class Runtime {
         remembered: (req) => this.deps.approvals.isRemembered(sessionId, req),
         review: (input, signal) => this.reviewServer(sessionId, live, input, signal),
         unattended: () => live.unattended,
+        // 电脑上的文件只碰用户点过名的（存密钥的地方照样不行），下载默认放到「下载」文件夹
+        local: { ws: new Workspace(homedir(), { computer: true, deny }), named, downloads: join(homedir(), 'Downloads') },
       }) : [])
       .concat(dbs.length && this.deps.databases && this.deps.dbClients ? databaseTools({
         sessionId, databases: this.deps.databases, clients: this.deps.dbClients, confirm,
@@ -395,6 +412,7 @@ export class Runtime {
     live.unattended = !!opts.unattended;
     live.task = opts.unattended ? opts.task : undefined;
     for (const p of splitRefs(text).refs) live.referenced.add(resolve(p));
+    if (!opts.unattended && !opts.hidden && stripTaskPrefix(text) === text) live.said.push(text);
     const purpose = opts.purpose ?? 'chat';
 
     const unsubscribe = agent.subscribe((e: AgentEvent) => {
@@ -409,8 +427,9 @@ export class Runtime {
           : undefined;
         emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: this.describe(e.toolName, e.args), state: 'start', ...(activity ? { activity } : {}) });
       } else if (e.type === 'tool_execution_update') {
-        const out = (e.partialResult as { details?: { output?: string } } | undefined)?.details?.output;
-        if (out) emit({ type: 'output', id: e.toolCallId, text: out });
+        const d = (e.partialResult as { details?: { output?: string; activity?: Activity } } | undefined)?.details;
+        if (d?.output) emit({ type: 'output', id: e.toolCallId, text: d.output });
+        if (d?.activity) emit({ type: 'activity', activity: d.activity });
       } else if (e.type === 'tool_execution_end') {
         const activity = (e.result as { details?: { activity?: Activity } } | undefined)?.details?.activity;
         emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: '', state: 'end', isError: e.isError, ...(activity ? { activity } : {}) });

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { UpdateState } from '../main/updater.ts';
 
 export type CoreConnection = { port: number; token: string };
@@ -11,6 +11,8 @@ const api = {
   setApiKey: (provider: string, key: string): Promise<CoreConnection> => ipcRenderer.invoke('secrets:set', provider, key),
   pickFolder: (title: string): Promise<string | null> => ipcRenderer.invoke('dialog:pickFolder', title),
   pickFiles: (defaultPath?: string): Promise<string[]> => ipcRenderer.invoke('dialog:pickFiles', defaultPath),
+  /** 拖进输入框的文件在电脑上的位置（不是电脑上的文件时是空字符串） */
+  pathOf: (file: File): string => webUtils.getPathForFile(file),
   /** 选服务器登录用的 SSH 私钥文件：只返回位置，不读内容 */
   pickKeyFile: (): Promise<string | null> => ipcRenderer.invoke('dialog:pickKeyFile'),
   /** 「+」选的图片文件：读出内容（base64） */

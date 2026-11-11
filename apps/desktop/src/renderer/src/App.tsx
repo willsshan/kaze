@@ -899,6 +899,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
     }
     else if (e.type === 'output')
       patchLast((t) => ({ ...t, activity: t.activity?.map((a) => (a.id === e.id && a.kind === 'command' ? { ...a, output: (a.output + e.text).slice(-20_000) } : a)) }));
+    else if (e.type === 'activity') patchLast((t) => ({ ...t, activity: upsert(t.activity, e.activity) }));
     else if (e.type === 'approval') setApproval(e);
     else if (e.type === 'compact') patchLast((t) => ({ ...t, compacting: e.state === 'start' }));
     else if (e.type === 'vision') {
@@ -1214,14 +1215,20 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
           onDrop={(e) => {
             setDragging(false);
-            const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'));
             if (!e.dataTransfer.files.length) return;
             e.preventDefault();
-            if (files.length) void addImages(files);
-            else setError('拖进来的不是图片。要让 Kaze 看文件，用左下角的「+」选');
+            const all = [...e.dataTransfer.files];
+            const pics = all.filter((f) => f.type.startsWith('image/'));
+            if (pics.length) void addImages(pics);
+            // 别的文件跟「+」选的一样，当引用的文件（群聊没有「+」，只收图片）
+            const paths = group ? [] : all.filter((f) => !f.type.startsWith('image/')).map((f) => window.kaze.pathOf(f)).filter(Boolean);
+            if (paths.length) {
+              setRefs((r) => [...r, ...paths.filter((p) => !r.includes(p))]);
+              inputRef.current?.focus();
+            } else if (!pics.length) setError(group ? '群聊里只能拖图片进来' : '拖进来的文件找不到位置，用左下角的「+」选');
           }}
         >
-          {dragging && <div className="drop-hint">松手，把图片放进来</div>}
+          {dragging && <div className="drop-hint">{group ? '松手，把图片放进来' : '松手，把文件放进来'}</div>}
           <ImageStrip images={images} onRemove={(id) => setImages((l) => l.filter((x) => x.id !== id))} />
           <RefChips refs={refs} onRemove={(p) => setRefs((r) => r.filter((x) => x !== p))} />
           <textarea
@@ -1254,7 +1261,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
           <div className="composer-bar">
             {!group && <button
               className="composer-plus"
-              title="引用文件：选几个文件让 Kaze 看"
+              title={detail?.server ? '选电脑上的文件：Kaze 可以把它传到服务器上' : '引用文件：选几个文件让 Kaze 看'}
               aria-label="引用文件"
               onClick={() => void window.kaze.pickFiles(detail?.workspace ?? undefined).then(async (paths) => {
                 // 选的是图片就当图片发，别的文件照旧引用

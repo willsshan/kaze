@@ -29,6 +29,14 @@ export type Activity =
   | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean;
       /** 改的是哪台服务器上的文件（服务器名）；backup：改之前备份到了哪里 */
       server?: string; backup?: string }
+  /**
+   * 在电脑和服务器之间传文件：upload 把电脑上的文件传上去，download 把服务器上的文件下载到电脑。
+   * local 是电脑上的完整路径（localShow 是给人看的 ~/… 写法），remote 是服务器上的完整路径；
+   * size 是文件大小（下载时开始前还不知道是 null），sent 是已经传了多少字节。
+   * backup：上传时服务器上原来的同名文件备份到了哪里；blocked 和命令的一样
+   */
+  | { kind: 'transfer'; direction: 'upload' | 'download'; id: string; server: string; local: string; localShow: string; remote: string; size: number | null; sent: number;
+      status: 'running' | 'done' | 'failed' | 'stopped' | 'denied' | 'blocked'; durationMs?: number; backup?: string; note?: string; blocked?: 'readonly' | 'busy' }
   /** 模型列的步骤清单（todo_write）：一轮里只显示最新的那份 */
   | { kind: 'todo'; id: string; items: TodoItem[] }
   /**
@@ -70,6 +78,26 @@ function tool<P extends TSchema>(def: {
   execute: (params: Static<P>, signal: AbortSignal | undefined, id: string, onUpdate?: AgentToolUpdateCallback<unknown>) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
   return { ...def, executionMode: 'sequential', execute: (id, params, signal, onUpdate) => def.execute(params, signal, id, onUpdate) };
+}
+
+/** 读到的文件交给模型：每行前面带行号，从 offset 行开始最多 limit 行，太长的行和太多的字截掉 */
+export function numberLines(f: { rel: string; text: string }, offset?: number, limit?: number): string {
+  const lines = f.text.split('\n');
+  const start = Math.max(1, Math.floor(offset ?? 1));
+  const count = Math.min(Math.max(1, Math.floor(limit ?? READ_LINES)), READ_LINES);
+  if (start > lines.length) return `${f.rel} 只有 ${lines.length} 行。`;
+  const out: string[] = [];
+  let chars = 0;
+  let end = start - 1;
+  for (let i = start - 1; i < Math.min(lines.length, start - 1 + count); i++) {
+    const line = lines[i].length > LONG_LINE ? `${lines[i].slice(0, LONG_LINE)}…（这一行太长，后面省略）` : lines[i];
+    if (chars + line.length > READ_CHARS && out.length) break;
+    out.push(`${String(i + 1).padStart(5)}\t${line}`);
+    chars += line.length;
+    end = i + 1;
+  }
+  const rest = end < lines.length ? `\n…（共 ${lines.length} 行，读到第 ${end} 行；接着读用 offset: ${end + 1}）` : '';
+  return (out.join('\n') || '（空文件）') + rest;
 }
 
 /** 换行跟原文件一致：原来是 CRLF 就写回 CRLF */
@@ -171,22 +199,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         if (DOCUMENT_EXT.test(path)) f = existsSync(target.abs) ? { rel: target.rel, text: await readDocument(target.abs) } : null;
         else f = ws.read(path, target);
         if (!f) throw new WorkspaceError(`没有这个文件：${path}`);
-        const lines = f.text.split('\n');
-        const start = Math.max(1, Math.floor(offset ?? 1));
-        const count = Math.min(Math.max(1, Math.floor(limit ?? READ_LINES)), READ_LINES);
-        if (start > lines.length) return text(`${f.rel} 只有 ${lines.length} 行。`);
-        const out: string[] = [];
-        let chars = 0;
-        let end = start - 1;
-        for (let i = start - 1; i < Math.min(lines.length, start - 1 + count); i++) {
-          const line = lines[i].length > LONG_LINE ? `${lines[i].slice(0, LONG_LINE)}…（这一行太长，后面省略）` : lines[i];
-          if (chars + line.length > READ_CHARS && out.length) break;
-          out.push(`${String(i + 1).padStart(5)}\t${line}`);
-          chars += line.length;
-          end = i + 1;
-        }
-        const rest = end < lines.length ? `\n…（共 ${lines.length} 行，读到第 ${end} 行；接着读用 offset: ${end + 1}）` : '';
-        return text((out.join('\n') || '（空文件）') + rest);
+        return text(numberLines(f, offset, limit));
       },
     }),
     tool({

@@ -1184,6 +1184,15 @@ kbd { font-family: inherit; font-size: 11px; line-height: 1; padding: 3px 5px; b
 .file-stat .add { color: var(--sage); }
 .file-stat .del { color: var(--danger); }
 .file-row.reverted .file-path { text-decoration: line-through; color: var(--muted); }
+.transfer-row { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); font-size: 12.5px; overflow: hidden; }
+.transfer-row.blocked, .transfer-row.denied { background: var(--surface); }
+.transfer-line { display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
+.transfer-line > svg { flex-shrink: 0; color: var(--accent); }
+.transfer-bar { height: 3px; margin: 0 12px 8px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 14%, transparent); overflow: hidden; }
+.transfer-bar span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .3s; }
+.transfer-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 0 12px 8px 34px; font-size: 12px; color: var(--muted); }
+.transfer-row.failed .transfer-note { color: var(--danger); }
+.transfer-note .link, .transfer-line .link { margin-left: 0; font-size: 12px; }
 .todo-card { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); padding: 8px 12px 10px; font-size: 12.5px; }
 .todo-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
 .todo-head > svg { flex-shrink: 0; color: var(--accent); }

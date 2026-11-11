@@ -1,12 +1,14 @@
 // 用电脑自带的 ssh 连服务器：读电脑上的 SSH 配置（~/.ssh/config）列出能连的服务器，
-// 第一次连接先取服务器的身份指纹给用户核对，之后只认核对过的那一个；执行命令、读写文件、停止。
+// 第一次连接先取服务器的身份指纹给用户核对，之后只认核对过的那一个；执行命令、读写文件、在电脑和服务器之间传文件、停止。
 // 连接时关掉所有转发（钥匙转发、端口转发、X11），也不复用别的连接；Kaze 不读用户的私钥文件，登录交给 ssh 自己（指定了密钥文件的也只把位置告诉 ssh）。
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type Socket } from 'node:net';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, createReadStream, createWriteStream, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { Writable, type Readable } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import { commandEnv, runCommand, type CommandResult } from '../workspace/command.ts';
 import { ServerError, type Servers, type ServerInfo } from './servers.ts';
 
@@ -237,10 +239,10 @@ const PID_MARK = /\x1eKZ:(\d+)\x1e\r?\n?/;
 
 /**
  * 包一层：用 bash（没有就 sh）执行，开头报进程号。sshd 不分配终端时会给命令开一个新会话，
- * 所以这个进程号也是整组程序的组号。
+ * 所以这个进程号也是整组程序的组号。标准输出要原样拿走（下载文件）时，进程号报在错误输出里
  */
-function wrap(command: string): string {
-  const inner = `printf '\\036KZ:%s\\036\\n' "$$"; export PAGER=cat SYSTEMD_PAGER=cat GIT_PAGER=cat TERM=dumb; ${command}`;
+function wrap(command: string, markOnStderr = false): string {
+  const inner = `printf '\\036KZ:%s\\036\\n' "$$"${markOnStderr ? ' >&2' : ''}; export PAGER=cat SYSTEMD_PAGER=cat GIT_PAGER=cat TERM=dumb; ${command}`;
   return `if command -v bash >/dev/null 2>&1; then exec bash -c ${shq(inner)}; else exec sh -c ${shq(inner)}; fi`;
 }
 
@@ -248,6 +250,23 @@ export type RemoteResult = CommandResult & {
   /** 没连上服务器（命令没有执行）：原因 */
   connectError?: string;
 };
+
+/**
+ * 上传之前在服务器上看到的：最终放到哪（完整路径）、那里原来有什么（文件的大小 / 是文件夹 / 没有）、
+ * 所在磁盘还剩多少字节（看不出来是 null）、自己能不能写（不能写就要用 sudo）
+ */
+export type UploadProbe = { path: string; existing: number | 'dir' | null; free: number | null; writable: boolean };
+
+/** 备份文件夹的名字：同一秒里改两次也不能互相覆盖，带上毫秒和一小段随机字符 */
+const backupStamp = () => `${new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').replace('.', '_').slice(0, 19)}_${Math.random().toString(36).slice(2, 6)}`;
+
+/** 上传时 sudo、磁盘这类常见的失败换成用户看得懂的话 */
+function uploadError(output: string, dir: string): string {
+  if (/sudo: .*(password|terminal) is required/i.test(output)) return `服务器上 ${dir} 只有管理员能写，但这台服务器用 sudo 要输密码，Kaze 用不了。换一个自己能写的位置（比如 ~/ 或 /tmp），或者先在服务器上给这个文件夹开权限`;
+  if (/No space left on device/i.test(output)) return '服务器的磁盘满了';
+  if (/Permission denied|Operation not permitted/i.test(output)) return `没有权限写 ${dir}`;
+  return output.replace(/__KZ_\w+__.*\n?/g, '').trim().slice(0, 300);
+}
 
 export class Ssh {
   constructor(private readonly servers: Servers) {}
@@ -322,14 +341,14 @@ export class Ssh {
    * 在服务器上执行一条命令。输出边跑边交给 onOutput（去掉了开头的进程号）。
    * 超时或点停止：结束本地的 ssh，再另外连一次把服务器上那一组程序结束掉。
    */
-  async exec(s: ServerInfo, command: string, opts: { timeoutMs: number; signal?: AbortSignal; onOutput?: (t: string) => void; input?: string }): Promise<RemoteResult> {
+  async exec(s: ServerInfo, command: string, opts: { timeoutMs: number; signal?: AbortSignal; onOutput?: (t: string) => void; input?: string | Readable; stdout?: Writable }): Promise<RemoteResult> {
     const { args, env } = this.connection(s);
     let pid: number | null = null;
     let head = '';
     let seen = false;
     const r = await runCommand({
-      command, cwd: homedir(), timeoutMs: opts.timeoutMs, signal: opts.signal, input: opts.input,
-      program: { file: 'ssh', args: [...args, wrap(command)], env },
+      command, cwd: homedir(), timeoutMs: opts.timeoutMs, signal: opts.signal, input: opts.input, stdout: opts.stdout,
+      program: { file: 'ssh', args: [...args, wrap(command, !!opts.stdout)], env },
       onOutput: (t) => {
         if (seen) { opts.onOutput?.(t); return; }
         // 进程号那一行可能被拆成几块到达，攒齐了再往外交
@@ -405,8 +424,7 @@ export class Ssh {
     const p = rq(path);
     const dir = rq(path.includes('/') ? path.replace(/\/[^/]*$/, '') || '/' : '.');
     const name = shq(path.split('/').pop() || 'file');
-    // 同一秒里改两次也不能互相覆盖备份：带上毫秒和一小段随机字符
-    const stamp = `${new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').replace('.', '_').slice(0, 19)}_${Math.random().toString(36).slice(2, 6)}`;
+    const stamp = backupStamp();
     const backup =
       `if ${S}test -e ${p}; then b="$HOME/.kaze-backup/${stamp}"; mkdir -p "$b" 2>/dev/null || ${S}mkdir -p "$b"; ` +
       `${S}cp -p -- ${p} "$b/"${name} || exit 4; echo "__KZ_BACKUP__ $b/"${name}; fi; `;
@@ -422,5 +440,162 @@ export class Ssh {
       throw new ServerError(`没有写成：${why || `退出码 ${r.exitCode}`}${sudo ? '' : '（没有权限的话可以设 sudo: true）'}`);
     }
     return { backup: /__KZ_BACKUP__ (.+)/.exec(r.output)?.[1]?.trim() ?? null };
+  }
+  // ---------- 把电脑上的文件传上去 ----------
+
+  /** 上传之前看一眼（只看不改）。path 是已有的文件夹时放进去、用原来的文件名 name */
+  async probeUpload(s: ServerInfo, path: string, name: string, signal?: AbortSignal): Promise<UploadProbe> {
+    const script =
+      `p=${rq(path)}; if [ -d "$p" ]; then p="\${p%/}/"${shq(name)}; fi; echo "__KZ_PATH__ $p"; ` +
+      `if [ -d "$p" ]; then echo __KZ_ISDIR__; elif [ -e "$p" ]; then echo "__KZ_SIZE__ $(stat -c %s -- "$p" 2>/dev/null || wc -c < "$p")"; fi; ` +
+      // 要放的文件夹可能还没有：看离它最近的、已经有的上层文件夹
+      `d=$(dirname -- "$p"); while [ ! -d "$d" ]; do d=$(dirname -- "$d"); done; ` +
+      `echo "__KZ_FREE__ $(df -Pk -- "$d" 2>/dev/null | awk 'NR==2{print $4}')"; if [ -w "$d" ]; then echo __KZ_W__; fi`;
+    const r = await this.exec(s, script, { timeoutMs: 30_000, signal });
+    if (r.connectError) throw new ServerError(r.connectError);
+    if (r.status === 'stopped') throw new ServerError('已停止');
+    const at = /__KZ_PATH__ (.+)/.exec(r.output)?.[1];
+    if (!at) throw new ServerError(`没法在服务器上查看 ${path}：${r.output.trim().slice(0, 300) || `退出码 ${r.exitCode}`}`);
+    const size = /__KZ_SIZE__ *(\d*)/.exec(r.output);
+    const free = /__KZ_FREE__ (\d+)/.exec(r.output);
+    return {
+      path: at, existing: r.output.includes('__KZ_ISDIR__') ? 'dir' : size ? Number(size[1] || 0) : null,
+      free: free ? Number(free[1]) * 1024 : null, writable: r.output.includes('__KZ_W__'),
+    };
+  }
+
+  /**
+   * 把电脑上的文件 local 传到服务器的 path（完整路径，probeUpload 给的）。不管多大都是边读边传，不进内存。
+   * 先传成同一个文件夹里的临时文件，大小和 SHA-256 跟电脑上的对上了，才换成正式的名字；
+   * 原来有同名文件就先备份到 ~/.kaze-backup/<时间>/，新文件沿用它的属主和权限。
+   * 停止、出错、核对不上：删掉临时文件，服务器上原来的文件不动。
+   */
+  async upload(s: ServerInfo, local: string, path: string, opts: { sudo: boolean; signal?: AbortSignal; onProgress?: (sent: number) => void }): Promise<{ status: 'done' | 'stopped'; backup: string | null; durationMs: number }> {
+    const started = Date.now();
+    const S = opts.sudo ? 'sudo -n ' : '';
+    const dir = path.replace(/\/[^/]*$/, '') || '/';
+    const name = path.split('/').pop() || 'file';
+    const P = shq(path);
+    const T = shq(`${dir === '/' ? '' : dir}/.${name}.kaze-upload-${randomBytes(4).toString('hex')}`);
+    const size = statSync(local).size;
+    const src = createReadStream(local);
+    const hash = createHash('sha256');
+    let sent = 0;
+    let readError: string | null = null;
+    src.on('error', (e) => { readError = e.message; });
+    src.on('data', (c: string | Buffer) => {
+      hash.update(c);
+      sent += c.length;
+      opts.onProgress?.(sent);
+    });
+    const receive =
+      `${S}mkdir -p -- ${shq(dir)} || exit 5; ${opts.sudo ? `sudo -n tee -- ${T} > /dev/null` : `cat > ${T}`} || exit 5; ` +
+      `n=$(stat -c %s -- ${T} 2>/dev/null || wc -c < ${T}); ` +
+      `h=$({ sha256sum -- ${T} 2>/dev/null || shasum -a 256 -- ${T} 2>/dev/null; } | cut -d' ' -f1); echo "__KZ_GOT__ $n $h"`;
+    // 按每秒 50 KB 的慢网算超时，最少 10 分钟、最多 12 小时；用户随时能停
+    const timeoutMs = Math.min(12 * 3600_000, Math.max(10 * 60_000, (size / 50_000) * 1000));
+    const r = await this.exec(s, receive, { timeoutMs, signal: opts.signal, input: src });
+    src.destroy();
+    const fail = async (why: string): Promise<never> => {
+      await this.exec(s, `${S}rm -f -- ${T}`, { timeoutMs: 30_000 }).catch(() => null);
+      throw new ServerError(why);
+    };
+    if (r.connectError) throw new ServerError(r.connectError);
+    if (r.status === 'stopped') {
+      await this.exec(s, `${S}rm -f -- ${T}`, { timeoutMs: 30_000 }).catch(() => null);
+      return { status: 'stopped', backup: null, durationMs: Date.now() - started };
+    }
+    if (r.status === 'timeout') return fail(`传了 ${Math.round(timeoutMs / 60_000)} 分钟还没传完，已经停掉，删掉了传了一半的文件。网络太慢的话可以先压缩再传`);
+    if (readError) return fail(`读电脑上的文件出错了：${readError}。服务器上没有留下文件`);
+    // 没有 GNU stat 时 wc -c 的结果前面可能带空格
+    const got = /__KZ_GOT__ +(\d+) *([0-9a-f]*)/.exec(r.output);
+    if (!got) return fail(`没有传成：${uploadError(r.output, dir) || `退出码 ${r.exitCode}`}。服务器上没有留下文件`);
+    const digest = hash.digest('hex');
+    if (sent !== size) return fail('电脑上的文件在传的过程中变了（可能还在下载或导出），服务器上没有留下文件。等它写完再传');
+    if (Number(got[1]) !== sent || (got[2] && got[2] !== digest)) return fail('传到服务器上的文件和电脑上的对不上（可能传的时候网络出了问题），已经删掉，没有放上去。可以再传一次');
+    const stamp = backupStamp();
+    const B = `"$b/"${shq(name)}`;
+    const place =
+      // 先备份：同一块磁盘上用硬链接，不占空间；不行再复制一份
+      `if [ -e ${P} ]; then b="$HOME/.kaze-backup/${stamp}"; mkdir -p "$b" 2>/dev/null || ${S}mkdir -p "$b"; ` +
+      `{ ${S}ln -- ${P} ${B} 2>/dev/null || ${S}cp -p -- ${P} ${B}; } || exit 4; echo "__KZ_BACKUP__ $b/"${shq(name)}; ` +
+      `${S}chown --reference=${P} -- ${T} 2>/dev/null; ${S}chmod --reference=${P} -- ${T} 2>/dev/null; fi; ` +
+      `${S}mv -f -- ${T} ${P} || exit 5; echo __KZ_PLACED__`;
+    const m = await this.exec(s, place, { timeoutMs: 10 * 60_000 });
+    if (m.connectError) return fail(m.connectError);
+    if (!m.output.includes('__KZ_PLACED__')) return fail(`传上去了，但没能放到 ${path}：${uploadError(m.output, dir) || `退出码 ${m.exitCode}`}。传上去的文件已经删掉，原来的文件没动`);
+    return { status: 'done', backup: /__KZ_BACKUP__ (.+)/.exec(m.output)?.[1]?.trim() ?? null, durationMs: Date.now() - started };
+  }
+  /**
+   * 把服务器上的文件 path 下载到电脑上的 local（完整路径）。边下边写，不进内存；先写成同一个文件夹里的临时文件，
+   * 服务器那边 cat 完整结束了才换成正式的名字。停止、出错：删掉临时文件。只读服务器，不改服务器上的任何东西。
+   * room：电脑上还剩多少字节，知道文件大小时放不下就不下了
+   */
+  async download(s: ServerInfo, path: string, local: string, opts: { sudo: boolean; signal?: AbortSignal; onProgress?: (got: number, size: number | null) => void; room?: number | null }): Promise<{ status: 'done' | 'stopped'; size: number; durationMs: number }> {
+    const started = Date.now();
+    const S = opts.sudo ? 'sudo -n ' : '';
+    const p = rq(path);
+    const tmp = join(dirname(local), `.${basename(local)}.kaze-download-${randomBytes(4).toString('hex')}`);
+    const file = createWriteStream(tmp);
+    // 写本机文件出错（磁盘满了之类）：停下服务器那边
+    const ac = new AbortController();
+    const onAbort = () => ac.abort();
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    let writeError: string | null = null;
+    file.on('error', (e) => { writeError = e.message; ac.abort(); });
+    let got = 0;
+    let size: number | null = null;
+    const sink = new Writable({
+      write(chunk: Buffer, _enc, cb) {
+        got += chunk.length;
+        opts.onProgress?.(got, size);
+        if (file.write(chunk)) cb();
+        else file.once('drain', () => cb());
+      },
+      final(cb) { file.end(() => cb()); },
+    });
+    sink.on('error', () => { /* 停止时管道断开 */ });
+    const script =
+      `if ! ${S}test -e ${p}; then echo __KZ_NOFILE__ >&2; exit 3; fi; if ! ${S}test -f ${p}; then echo __KZ_NOTFILE__ >&2; exit 3; fi; ` +
+      `echo "__KZ_SIZE__ $(${S}stat -c %s -- ${p} 2>/dev/null || ${S}wc -c < ${p})" >&2; ${S}cat -- ${p} || exit 4; echo __KZ_DONE__ >&2`;
+    const r = await this.exec(s, script, {
+      timeoutMs: 12 * 3600_000, signal: ac.signal, stdout: sink,
+      onOutput: (t) => {
+        const m = /__KZ_SIZE__ +(\d+)/.exec(t);
+        if (!m || size !== null) return;
+        size = Number(m[1]);
+        opts.onProgress?.(got, size);
+        if (opts.room != null && size > opts.room) {
+          writeError = `电脑上的磁盘只剩 ${(opts.room / 1024 / 1024).toFixed(0)} MB，放不下 ${(size / 1024 / 1024).toFixed(0)} MB 的文件，先清理出空间`;
+          ac.abort();
+        }
+      },
+    });
+    opts.signal?.removeEventListener('abort', onAbort);
+    if (!sink.writableEnded) sink.end();
+    await finished(sink).catch(() => null);
+    const fail = (why: string): never => {
+      rmSync(tmp, { force: true });
+      throw new ServerError(why);
+    };
+    if (writeError) fail(/^电脑上的磁盘/.test(writeError) ? writeError : `写电脑上的文件出错了：${writeError}`);
+    if (r.connectError) fail(r.connectError);
+    if (r.status === 'stopped') {
+      rmSync(tmp, { force: true });
+      return { status: 'stopped', size: got, durationMs: Date.now() - started };
+    }
+    if (r.status === 'timeout') fail('下载了 12 个小时还没下完，已经停掉，删掉了下了一半的文件');
+    if (r.output.includes('__KZ_NOFILE__')) fail(`服务器上没有这个文件：${path}`);
+    if (r.output.includes('__KZ_NOTFILE__')) fail(`服务器上的 ${path} 是文件夹，一次只能下载一个文件。可以先在服务器上把它打包成 .tar.gz（那是另一条命令，会单独确认），再下载压缩包`);
+    if (!r.output.includes('__KZ_DONE__') || r.exitCode !== 0) {
+      const out = r.output.replace(/__KZ_\w+__.*\n?/g, '');
+      const why =
+        /sudo: .*(password|terminal) is required/i.test(out) ? '这台服务器用 sudo 要输密码，Kaze 用不了' :
+        /Permission denied/i.test(out) ? `没有权限读 ${path}${opts.sudo ? '' : '（只有管理员能读的文件可以设 sudo: true）'}` :
+        out.trim().slice(0, 300) || `退出码 ${r.exitCode}`;
+      fail(`没有下载完：${why}。电脑上没有留下文件`);
+    }
+    renameSync(tmp, local);
+    return { status: 'done', size: got, durationMs: Date.now() - started };
   }
 }

@@ -1,5 +1,5 @@
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/store.ts';
@@ -8,12 +8,36 @@ import { Changes } from '../src/workspace/changes.ts';
 import { Servers, type ServerEnv, type ServerPerm } from '../src/ssh/servers.ts';
 import type { Ssh } from '../src/ssh/ssh.ts';
 import { serverTools } from '../src/ssh/tools.ts';
+import { mentionsPath, uniqueName } from '../src/ssh/local.ts';
+import { Workspace } from '../src/workspace/workspace.ts';
+import { ServerError } from '../src/ssh/servers.ts';
 
-/** 假的 ssh：记下执行了什么，返回给定的输出；文件存在内存里 */
-function fakeSsh(output = 'ok\n') {
+/** 假的 ssh：记下执行了什么，返回给定的输出；文件存在内存里，dirs 是服务器上已有的文件夹 */
+function fakeSsh(output = 'ok\n', free = 1e12) {
   const ran: string[] = [];
   const files = new Map<string, string>();
+  const dirs = new Set(['/data']);
+  const uploads: { local: string; path: string; sudo: boolean }[] = [];
   const ssh = {
+    probeUpload: async (_s: unknown, path: string, name: string) => {
+      const p = dirs.has(path.replace(/\/$/, '')) ? `${path.replace(/\/$/, '')}/${name}` : path;
+      return { path: p, existing: dirs.has(p) ? 'dir' : files.has(p) ? files.get(p)!.length : null, free, writable: !p.startsWith('/etc/') };
+    },
+    upload: async (_s: unknown, local: string, path: string, o: { sudo: boolean; onProgress?: (n: number) => void }) => {
+      const content = readFileSync(local, 'utf-8');
+      o.onProgress?.(content.length);
+      uploads.push({ local, path, sudo: o.sudo });
+      const had = files.has(path);
+      files.set(path, content);
+      return { status: 'done', backup: had ? `/home/deploy/.kaze-backup/x/${path.split('/').pop()}` : null, durationMs: 12 };
+    },
+    download: async (_s: unknown, path: string, local: string, o: { onProgress?: (n: number, size: number | null) => void }) => {
+      const content = files.get(path);
+      if (content === undefined) throw new ServerError(`服务器上没有这个文件：${path}`);
+      o.onProgress?.(content.length, content.length);
+      writeFileSync(local, content);
+      return { status: 'done', size: content.length, durationMs: 7 };
+    },
     exec: async (_s: unknown, command: string) => { ran.push(command); return { exitCode: /nginx -t/.test(command) && files.get('/etc/nginx/nginx.conf')?.includes('broken') ? 1 : 0, output, status: 'done', durationMs: 5 }; },
     readFile: async (_s: unknown, path: string) => files.get(path) ?? null,
     writeFile: async (_s: unknown, path: string, content: string | null) => {
@@ -23,15 +47,19 @@ function fakeSsh(output = 'ok\n') {
       return { backup: had ? `/home/deploy/.kaze-backup/x/${path.split('/').pop()}` : null };
     },
   } as unknown as Ssh;
-  return { ssh, ran, files };
+  return { ssh, ran, files, dirs, uploads };
 }
 
-function setup(opts: { env?: ServerEnv; perm?: ServerPerm; output?: string; answer?: boolean; review?: boolean } = {}) {
+function setup(opts: { env?: ServerEnv; perm?: ServerPerm; output?: string; answer?: boolean; review?: boolean; refs?: string[]; free?: number } = {}) {
   const store = new Store(':memory:');
   const servers = new Servers(store.db, mkdtempSync(join(tmpdir(), 'kaze-ssh-')));
   const srv = servers.add({ name: 'web-prod', alias: null, host: '203.0.113.10', user: 'deploy', port: 22, env: opts.env ?? 'prod', perm: opts.perm ?? 'ask', hostKey: 'ssh-ed25519 AAAA', fingerprint: 'SHA256:x' });
   const session = store.createSession('kaze', '新对话', null, null, srv.id);
-  const { ssh, ran, files } = fakeSsh(opts.output);
+  const { ssh, ran, files, uploads } = fakeSsh(opts.output, opts.free);
+  const refs = new Set(opts.refs ?? []);
+  // 临时文件夹在 macOS 上经过链接（/var → /private/var），正好检查「下载」文件夹按真实路径比
+  const downloads = mkdtempSync(join(tmpdir(), 'kaze-dl-'));
+  const updates: unknown[] = [];
   const approvals = new Approvals();
   const asked: ApprovalRequest[] = [];
   const reviewed: string[] = [];
@@ -48,12 +76,13 @@ function setup(opts: { env?: ServerEnv; perm?: ServerPerm; output?: string; answ
     remembered: (req) => approvals.isRemembered(session.id, req),
     review: async ({ command }) => { reviewed.push(command); return { allow: opts.review ?? false, why: opts.review ? '只是重启测试服务' : '拿不准' }; },
     unattended: () => false,
+    local: { ws: new Workspace(homedir(), { computer: true, deny: [join(homedir(), '.ssh')] }), named: (abs) => refs.has(abs), downloads },
   }).map((t) => [t.name, t]));
   const run = async (name: string, args: Record<string, unknown>) => {
-    const r = await tools[name].execute('call-1', args as never);
+    const r = await tools[name].execute('call-1', args as never, undefined, (u) => updates.push(u.details));
     return { text: (r.content[0] as { text: string }).text, activity: (r.details as { activity?: Record<string, unknown> } | null)?.activity };
   };
-  return { store, servers, srv, session, run, ran, files, asked, reviewed, changes, setPerm: (p: ServerPerm) => { perm = p; } };
+  return { store, servers, srv, session, run, ran, files, uploads, updates, downloads: realpathSync(downloads), asked, reviewed, changes, setPerm: (p: ServerPerm) => { perm = p; } };
 }
 
 describe('服务器工具：权限', () => {
@@ -172,5 +201,150 @@ describe('服务器工具：改文件', () => {
     const env = setup({ perm: 'ask' });
     env.files.set('/srv/app/.env', 'DB_PASSWORD=real\n');
     await expect(env.run('server_write_file', { path: '/srv/app/.env', content: 'DB_PASSWORD=••••••（已打码）\nX=1\n', reason: 'r' })).rejects.toThrow(/占位符/);
+  });
+});
+
+describe('服务器工具：把电脑上的文件传上去', () => {
+  const localFile = (name = 'app-dump.sql', content = 'INSERT INTO t VALUES (1);\n') => {
+    const p = join(mkdtempSync(join(tmpdir(), 'kaze-up-')), name);
+    writeFileSync(p, content);
+    return p;
+  };
+
+  it('只能传用户在这个对话里选过的文件', async () => {
+    const env = setup();
+    const r = await env.run('server_upload', { local_path: localFile(), path: '/data', reason: '导入' });
+    expect(r.text).toMatch(/完整路径/);
+    expect(env.asked).toHaveLength(0);
+    expect(env.uploads).toHaveLength(0);
+  });
+
+  it('先问，传到文件夹里用原来的文件名；进度推给界面，记进操作记录', async () => {
+    const f = localFile();
+    const env = setup({ refs: [f] });
+    const r = await env.run('server_upload', { local_path: f, path: '/data', reason: '导入数据库' });
+    expect(env.asked[0]).toMatchObject({ kind: 'server_file', path: '/data/app-dump.sql', isNew: true, diff: '', upload: { size: 26 } });
+    expect(env.asked[0]).not.toHaveProperty('upload.sudo');
+    expect(env.files.get('/data/app-dump.sql')).toBe('INSERT INTO t VALUES (1);\n');
+    expect(r.activity).toMatchObject({ kind: 'transfer', direction: 'upload', status: 'done', server: 'web-prod', local: realpathSync(f), remote: '/data/app-dump.sql', size: 26, sent: 26 });
+    expect(env.updates).toContainEqual({ activity: expect.objectContaining({ status: 'running', sent: 0 }) });
+    expect(env.servers.logs(env.srv.id)[0]).toMatchObject({ kind: 'file', status: 'done', approved: '你' });
+  });
+
+  it('服务器上已经有同名文件：不设 overwrite 不传；设了先问、备份再换', async () => {
+    const f = localFile();
+    const env = setup({ refs: [f] });
+    env.files.set('/data/app-dump.sql', 'old');
+    const r1 = await env.run('server_upload', { local_path: f, path: '/data/app-dump.sql', reason: '导入' });
+    expect(r1.text).toMatch(/overwrite/);
+    expect(env.asked).toHaveLength(0);
+    const r2 = await env.run('server_upload', { local_path: f, path: '/data/app-dump.sql', reason: '导入', overwrite: true });
+    expect(env.asked[0]).toMatchObject({ isNew: false, upload: { replaces: 3 } });
+    expect(r2.text).toMatch(/备份在/);
+    expect(r2.activity).toMatchObject({ backup: expect.stringContaining('.kaze-backup') });
+  });
+
+  it('只看拦下；不同意不传；放不下、目标是文件夹都不传；只有管理员能写的位置用 sudo；改 SSH 设置是红线', async () => {
+    const f = localFile();
+    const ro = setup({ perm: 'read', refs: [f] });
+    const r1 = await ro.run('server_upload', { local_path: f, path: '/data', reason: '导入' });
+    expect(r1.activity).toMatchObject({ status: 'blocked', blocked: 'readonly' });
+    const no = setup({ answer: false, refs: [f] });
+    const r2 = await no.run('server_upload', { local_path: f, path: '/data', reason: '导入' });
+    expect(r2.activity).toMatchObject({ status: 'denied' });
+    expect(no.uploads).toHaveLength(0);
+    const full = setup({ refs: [f], free: 10 });
+    await expect(full.run('server_upload', { local_path: f, path: '/data', reason: '导入' })).rejects.toThrow(/放不下/);
+    const env = setup({ refs: [f] });
+    await expect(env.run('server_upload', { local_path: f, path: '/data/', reason: 'r' })).resolves.toBeTruthy();
+    await expect(env.run('server_upload', { local_path: f, path: 'data/x.sql', reason: 'r' })).rejects.toThrow(/完整/);
+    await env.run('server_upload', { local_path: f, path: '/etc/ssh/sshd_config', reason: '换配置', overwrite: true });
+    expect(env.asked.at(-1)).toMatchObject({ redline: expect.stringMatching(/SSH/), upload: { sudo: true } });
+    expect(env.uploads.at(-1)).toMatchObject({ path: '/etc/ssh/sshd_config', sudo: true });
+  });
+
+  it('文件夹传不了；私钥的位置不能写', async () => {
+    const f = localFile();
+    const env = setup({ refs: [f, tmpdir()] });
+    await expect(env.run('server_upload', { local_path: tmpdir(), path: '/data', reason: 'r' })).rejects.toThrow(/压缩/);
+    const r = await env.run('server_upload', { local_path: f, path: '/root/.ssh/id_rsa', reason: 'r' });
+    expect(r.text).toMatch(/不读也不改/);
+    expect(env.uploads).toHaveLength(0);
+  });
+});
+
+describe('服务器对话里用户电脑上的文件', () => {
+  it('用户的话里写出了路径才算点过名：完整路径或 ~/ 写法，前后不能是更长路径的一部分', () => {
+    const home = '/Users/me';
+    const said = ['把 /Users/me/Downloads/app-dump 2026.sql传上去，再看看~/work/app.conf。'];
+    expect(mentionsPath(said, '/Users/me/Downloads/app-dump 2026.sql', home)).toBe(true);
+    expect(mentionsPath(said, '/Users/me/work/app.conf', home)).toBe(true);
+    // 写的文件所在的文件夹也算（下载时放进去）
+    expect(mentionsPath(said, '/Users/me/Downloads', home)).toBe(true);
+    expect(mentionsPath(said, '/Users/me/Downloads/yx-fir', home)).toBe(false);
+    expect(mentionsPath(said, '/Users/me/work/app', home)).toBe(false);
+    expect(mentionsPath(['看看 /private/Users/me/a.txt'], '/Users/me/a.txt', home)).toBe(false);
+    // 主目录、根目录太宽，不算
+    expect(mentionsPath(['在 ~/ 和 / 下面'], '/Users/me', home)).toBe(false);
+    expect(mentionsPath(['在 / 下面'], '/', home)).toBe(false);
+    // 终端里拖出来的路径空格前面带反斜杠
+    expect(mentionsPath(['/Users/me/My\\ Files/a.sql'], '/Users/me/My Files/a.sql', home)).toBe(true);
+    expect(mentionsPath(['"/Users/me/a.sql"'], '/Users/me/a.sql', home)).toBe(true);
+  });
+
+  it('电脑上已经有同名文件就加 (1)、(2)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kaze-uniq-'));
+    expect(uniqueName(dir, 'a.sql')).toBe('a.sql');
+    writeFileSync(join(dir, 'a.sql'), '');
+    writeFileSync(join(dir, 'a (1).sql'), '');
+    expect(uniqueName(dir, 'a.sql')).toBe('a (2).sql');
+    writeFileSync(join(dir, '.env'), '');
+    expect(uniqueName(dir, '.env')).toBe('.env (1)');
+  });
+
+  it('读电脑上的文件：只读用户给的', async () => {
+    const f = join(mkdtempSync(join(tmpdir(), 'kaze-lr-')), 'notes.txt');
+    writeFileSync(f, 'line one\nline two\n');
+    const no = setup();
+    expect((await no.run('local_read_file', { path: f })).text).toMatch(/不是用户在这个对话里给你的/);
+    const env = setup({ refs: [f] });
+    const r = await env.run('local_read_file', { path: f });
+    expect(r.text).toMatch(/1\tline one/);
+  });
+
+  it('下载：默认放到「下载」文件夹，不覆盖同名文件；只看也能下；私钥不下', async () => {
+    const env = setup({ perm: 'read' });
+    env.files.set('/var/log/app.log', 'boom\n');
+    const r1 = await env.run('server_download', { path: '/var/log/app.log' });
+    expect(r1.activity).toMatchObject({ kind: 'transfer', direction: 'download', status: 'done', remote: '/var/log/app.log', size: 5, local: join(env.downloads, 'app.log') });
+    expect(readFileSync(join(env.downloads, 'app.log'), 'utf-8')).toBe('boom\n');
+    const r2 = await env.run('server_download', { path: '/var/log/app.log', local_path: join(env.downloads, 'logs/') });
+    expect(r2.activity).toMatchObject({ local: join(env.downloads, 'logs', 'app.log') });
+    const r3 = await env.run('server_download', { path: '/var/log/app.log' });
+    expect(r3.activity).toMatchObject({ local: join(env.downloads, 'app (1).log') });
+    expect(r3.text).toMatch(/改叫 app \(1\)\.log/);
+    expect(env.servers.logs(env.srv.id)[0]).toMatchObject({ kind: 'read', status: 'done' });
+    const r4 = await env.run('server_download', { path: '/root/.ssh/id_ed25519' });
+    expect(r4.text).toMatch(/不读也不改/);
+    const r5 = await env.run('server_download', { path: '/nope.log' });
+    expect(r5.activity).toMatchObject({ status: 'failed', note: expect.stringMatching(/没有这个文件/) });
+    expect(env.asked).toHaveLength(0);
+  });
+
+  it('下载到别处：只能是用户说过的位置；存密钥的地方不行', async () => {
+    const other = mkdtempSync(join(tmpdir(), 'kaze-dest-'));
+    const env = setup();
+    env.files.set('/data/dump.sql', 'x');
+    const r1 = await env.run('server_download', { path: '/data/dump.sql', local_path: other });
+    expect(r1.text).toMatch(/没在对话里说过这个位置/);
+    expect(readdirSync(other)).toEqual([]);
+    const ok = setup({ refs: [other] });
+    ok.files.set('/data/dump.sql', 'x');
+    const r2 = await ok.run('server_download', { path: '/data/dump.sql', local_path: join(other, 'renamed.sql') });
+    expect(r2.activity).toMatchObject({ status: 'done' });
+    expect(existsSync(join(other, 'renamed.sql'))).toBe(true);
+    const ssh = setup({ refs: [join(homedir(), '.ssh')] });
+    ssh.files.set('/data/dump.sql', 'x');
+    await expect(ssh.run('server_download', { path: '/data/dump.sql', local_path: '~/.ssh/' })).rejects.toThrow(/密钥/);
   });
 });

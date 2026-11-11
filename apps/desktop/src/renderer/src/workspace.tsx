@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { CopyButton } from './bits.tsx';
+import { CopyButton, formatBytes as bytes } from './bits.tsx';
 import { api, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary } from './api.ts';
 import { Diff } from './pages.tsx';
 import { Masked, ServerIcon } from './servers.tsx';
 import { SqlBlock } from './databases.tsx';
+import { isMac } from './platform.ts';
 
 // 在文件夹里干活：审批方式选择、执行过的命令、改过的文件（能查看、撤销）、改文件和执行命令的确认弹窗。数据库上执行的 SQL 见 databases.tsx。
 
@@ -162,6 +163,47 @@ function FileRow({ a, change, onView, onRevert }: {
   );
 }
 
+const TRANSFER_STATUS: Record<Extract<Activity, { kind: 'transfer' }>['status'], string> = {
+  running: '正在传', done: '完成', failed: '没有成功', stopped: '已停止', denied: '你没有同意，没有传', blocked: '已拦下，没有传',
+};
+
+/** 电脑和服务器之间传的一个文件：一行（从哪 → 到哪），传的时候下面一条进度；下载好的能在访达里找到 */
+function TransferRow({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'transfer' }>; onAllowWrite?: () => void }) {
+  const running = a.status === 'running';
+  const up = a.direction === 'upload';
+  const pct = a.size ? Math.min(100, Math.floor((a.sent / a.size) * 100)) : null;
+  const note = a.status === 'done' ? (a.backup ? `服务器上原来的同名文件备份在 ${a.backup}` : '') : a.note;
+  const verb = running ? (up ? '正在上传' : '正在下载') : a.status === 'done' ? (up ? '上传了' : '下载了') : a.status === 'blocked' ? '拦下了' : up ? '没有上传' : '没有下载';
+  const name = (p: string) => p.split(/[\\/]/).pop();
+  return (
+    <div className={`transfer-row ${a.status}`}>
+      <div className="transfer-line">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          {up ? <path d="M8 10.5V2.5M4.75 5.5 8 2.25l3.25 3.25" /> : <path d="M8 2.5v8M4.75 7.5 8 10.75l3.25-3.25" />}
+          <path d="M2.75 10v2.25c0 .83.67 1.5 1.5 1.5h7.5c.83 0 1.5-.67 1.5-1.5V10" />
+        </svg>
+        <span className="cmd-server" title={`${up ? '传到' : '来自'}服务器 ${a.server}`}><ServerIcon size={12} />{a.server}</span>
+        <span className="file-verb">{verb}</span>
+        <code className="file-path" title={`电脑上：${a.localShow}\n服务器上：${a.remote}`}>{up ? `${name(a.localShow)} → ${a.remote}` : `${a.remote} → ${a.localShow}`}</code>
+        <span className="spacer" />
+        <span className={`cmd-status ${a.status}`}>
+          {running && <span className="cmd-spin" />}
+          {running ? (a.size != null ? `${bytes(a.sent)} / ${bytes(a.size)} · ${pct}%` : bytes(a.sent)) : a.status === 'done' && a.size != null ? bytes(a.size) : TRANSFER_STATUS[a.status]}
+          {a.status === 'done' && a.durationMs != null && <span className="cmd-time"> · {seconds(a.durationMs)}</span>}
+        </span>
+        {!up && a.status === 'done' && <button className="link" onClick={() => void window.kaze.showFile(a.local)}>{isMac ? '在访达中显示' : '在文件夹中显示'}</button>}
+      </div>
+      {running && <div className="transfer-bar"><span style={{ width: `${pct ?? 0}%` }} /></div>}
+      {!running && note && (
+        <div className="transfer-note">
+          <span>{note}</span>
+          {a.blocked === 'readonly' && onAllowWrite && <button className="link" onClick={onAllowWrite}>这个对话改成「每步问我」</button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const TODO_STATUS = { pending: '还没开始', in_progress: '正在做', completed: '做完了' } as const;
 
 /** Kaze 列的步骤清单：做完的打勾，正在做的那一步加粗 */
@@ -204,7 +246,9 @@ export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }:
           ? <TodoCard key="todo" a={a} />
           : a.kind === 'sql'
             ? <SqlBlock key={a.id} a={a} onAllowWrite={onAllowWrite} />
-            : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
+            : a.kind === 'transfer'
+              ? <TransferRow key={a.id} a={a} onAllowWrite={onAllowWrite} />
+              : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
     </div>
   );
 }

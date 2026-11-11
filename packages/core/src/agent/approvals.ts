@@ -25,8 +25,13 @@ export type ApprovalRequest =
    * redline：红线的原因，要用户输入服务器名才执行；why：替我审批时为什么还是要问用户
    */
   | { kind: 'server_command'; server: string; serverName: string; env: ServerEnv; command: string; reason: string; effect?: string; impact?: string; undo?: string; prefix: string; redline?: string; why?: string }
-  /** 改服务器上的文件；check 是改完用来检查的命令（比如 nginx -t），检查不过自动改回去 */
-  | { kind: 'server_file'; server: string; serverName: string; env: ServerEnv; path: string; summary: string; reason: string; diff: string; isNew: boolean; check?: string; redline?: string }
+  /**
+   * 改服务器上的文件；check 是改完用来检查的命令（比如 nginx -t），检查不过自动改回去。
+   * upload：把电脑上的文件传上来（这时没有 diff）：from 是电脑上的位置，size 是大小，
+   * replaces 是服务器上被替换掉的同名文件的大小，sudo 是那个位置只有管理员能写
+   */
+  | { kind: 'server_file'; server: string; serverName: string; env: ServerEnv; path: string; summary: string; reason: string; diff: string; isNew: boolean; check?: string; redline?: string;
+      upload?: { from: string; size: number; replaces?: number; sudo?: boolean } }
   /**
    * 在数据库上执行会改数据的 SQL。op 是给人看的「UPDATE orders」，「不再询问」按它记；
    * affected：试跑时影响几行（没试跑是 null，dryRun 说为什么）；sample：会改到的前几行（改之前的样子，打过码）；

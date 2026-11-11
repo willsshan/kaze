@@ -1,6 +1,7 @@
 // 在工作文件夹里执行命令：macOS 用用户的 shell，Windows 用 PowerShell。
 // 不能交互（没有输入）、有超时、点停止会连子进程一起结束；输出边跑边推给界面，交给模型的部分掐头去尾控制长度。
 import { execFileSync, spawn } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { shellPath } from '../shell-env.ts';
 
 const WIN = process.platform === 'win32';
@@ -79,8 +80,10 @@ export function runCommand(opts: {
   onOutput?: (text: string) => void;
   /** 不用 shell，直接跑这个程序（连服务器时是 ssh） */
   program?: { file: string; args: string[]; env?: NodeJS.ProcessEnv };
-  /** 从标准输入喂给程序的内容；不给就没有输入 */
-  input?: string;
+  /** 从标准输入喂给程序的内容（文字，或者一个文件流：往服务器上传文件时）；不给就没有输入 */
+  input?: string | Readable;
+  /** 标准输出原样写进这里、不当成文字（从服务器下载文件时）；这时 output 里只有错误输出 */
+  stdout?: Writable;
   /** 超时或被停止时，除了结束本地进程还要做的事（连服务器时：把服务器上的那条命令也结束掉） */
   onStop?: () => void;
 }): Promise<CommandResult> {
@@ -106,12 +109,19 @@ export function runCommand(opts: {
     };
     let status: CommandResult['status'] | null = null;
     const child = spawn(file, args, { cwd: opts.cwd, env: opts.program?.env ?? commandEnv(), stdio: [opts.input == null ? 'ignore' : 'pipe', 'pipe', 'pipe'], detached: !WIN, windowsHide: true });
-    if (opts.input != null) {
+    if (typeof opts.input === 'string') {
       child.stdin!.on('error', () => { /* 对方提前退出，没读完 */ });
       child.stdin!.end(opts.input);
+    } else if (opts.input) {
+      // 文件流：对方提前退出就不再读；文件读出错就结束输入（读错的原因由传进来的一方自己记）
+      const src = opts.input;
+      child.stdin!.on('error', () => src.destroy());
+      src.on('error', () => child.stdin!.end());
+      src.pipe(child.stdin!);
     }
     const decoders = [new TextDecoder('utf-8'), new TextDecoder('utf-8')];
-    child.stdout!.on('data', (d: Buffer) => take(decoders[0].decode(d, { stream: true })));
+    if (opts.stdout) child.stdout!.pipe(opts.stdout);
+    else child.stdout!.on('data', (d: Buffer) => take(decoders[0].decode(d, { stream: true })));
     child.stderr!.on('data', (d: Buffer) => take(decoders[1].decode(d, { stream: true })));
     let finished = false;
     /** 结果交出去之后，后台程序再有输出也不要了 */
