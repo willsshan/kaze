@@ -1,7 +1,7 @@
 // 群聊的发言规则：谁被 @ 谁说；没 @ 时让小模型挑一个最合适的；一次只有一个人说话，后说的看得到前面所有人的发言；
 // 发言里 @ 了别的成员就排到队尾接着做，一条消息最多接力 relayCap 次，到了停下来问用户。
 // 每个成员用它在这个话题里背后的对话（Runtime 里的一个普通对话）发言，人格、记忆、模型、工具、审批都照旧。
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runtime, ChatEvent, DisplayMessage } from '../agent/runtime.ts';
@@ -18,6 +18,11 @@ import {
   GroupError, ROUTE_PROMPT, introOf, isPass, label, noticePath, noticeTemplate, parseMentions, renderDelta, routeInput,
   type GroupInfo, type GroupMode, type Groups, type TurnReason,
 } from './groups.ts';
+import {
+  MAX_REWORKS, formatActivitySummary, parsePlan, parseVerdict, pickLeader, pickReviewer,
+  renderPlanBrief, renderReviewBrief, renderReworkBrief, renderSummaryBrief, renderWorkerBrief,
+  type OrchestrateStage, type TaskPlan,
+} from './orchestrator.ts';
 
 type Queued = { id: string; reason: TurnReason };
 type Running = { stop: boolean; current: string | null };
@@ -87,6 +92,9 @@ export class GroupChat {
       note('没有 @ 人：这个群设成了只回应 @ 的，在消息里 @ 一个成员就行');
       emit({ type: 'done' });
       return;
+    } else if (group.mode === 'lead') {
+      await this.orchestrate(topicId, group, members, text, images, emit);
+      return;
     } else {
       const r = await this.route(topicId, members, text);
       store.appendGroupMessage(topicId, { speaker: r.id, kind: 'route', text: r.why });
@@ -94,6 +102,278 @@ export class GroupChat {
       queue = [{ id: r.id, reason: { kind: 'route', why: r.why } }];
     }
     await this.loop(topicId, group, queue, everyone, emit);
+  }
+
+  /**
+   * 组长拆任务编排：
+   * 1. 组长在只读会话里拆解任务单（若只是简单问答，平滑退化为直接回答）；
+   * 2. 每个子任务在独立隔离的子上下文里执行（只带目标、要求、验收标准和前置依赖产出）；
+   * 3. 每步完成后交给严格不同于执行者的独立验收人（只读会话）逐条验收，不通过最多打回同一子上下文返工 MAX_REWORKS 次；
+   * 4. 全部完成后由组长在只读会话里做最终汇总交付。
+   */
+  private async orchestrate(
+    topicId: string,
+    group: GroupInfo,
+    members: AgentInfo[],
+    text: string,
+    images: ImageContent[],
+    emit: (e: ChatEvent) => void,
+  ): Promise<void> {
+    const { store, runtime } = this.deps;
+    const state: Running = { stop: false, current: null };
+    this.running.set(topicId, state);
+    const topic = store.getSession(topicId)!;
+    const leader = pickLeader(group, members);
+    const runId = randomUUID().slice(0, 8);
+    const byId = new Map(members.map((m) => [m.id, m]));
+    const notice = this.readNoticeRaw(group);
+    const recent = store
+      .loadGroupMessages(topicId)
+      .filter((m) => m.kind === 'user' || m.kind === 'agent')
+      .slice(-7, -1)
+      .map((m) => `${m.kind === 'user' ? '用户' : label(byId.get(m.speaker) ?? { id: m.speaker, name: '成员', role: '' })}：${m.text.replace(/\s+/g, ' ').slice(0, 160)}`);
+
+    const invoke = async (
+      sessionId: string,
+      prompt: string,
+      opts: { readOnly?: boolean; images?: ImageContent[]; hideDelta?: boolean },
+    ): Promise<{ reply: DisplayMessage | null; text: string; error: string | null }> => {
+      state.current = sessionId;
+      let error: string | null = null;
+      const before = runtime.displayMessages(sessionId).length;
+      try {
+        await runtime.chat(
+          sessionId,
+          prompt,
+          (e) => {
+            if (e.type === 'done') return;
+            if (opts.hideDelta && e.type === 'delta') return;
+            if (e.type === 'error') error = e.message;
+            emit(e);
+          },
+          { hidden: true, ...(opts.readOnly ? { readOnly: true } : {}), ...(opts.images?.length ? { images: opts.images } : {}) },
+        );
+      } catch (e) {
+        error = (e as Error).message;
+        emit({ type: 'error', message: error });
+      }
+      state.current = null;
+      const turns = runtime.displayMessages(sessionId);
+      const added = turns.slice(before);
+      const reply = added.at(-1)?.role === 'assistant' ? added.at(-1)! : null;
+      return { reply, text: reply?.text.trim() ?? '', error };
+    };
+
+    const saveAgent = (agent: AgentInfo, reply: DisplayMessage | null, body: string, extra: Record<string, unknown>) =>
+      store.appendGroupMessage(topicId, {
+        speaker: agent.id,
+        kind: 'agent',
+        text: body,
+        label: label(agent),
+        meta: {
+          ...extra,
+          ...(reply?.activity?.length ? { activity: reply.activity } : {}),
+          ...(reply?.tools?.length ? { tools: reply.tools } : {}),
+          ...(reply?.thinking ? { thinking: reply.thinking } : {}),
+          ...(reply?.usage ? { usage: reply.usage } : {}),
+        },
+      });
+
+    let plan: TaskPlan | null = null;
+    let planSeq = -1;
+    const syncPlan = () => {
+      if (!plan || planSeq < 0) return;
+      const snap: TaskPlan = { ...plan, steps: plan.steps.map((s) => ({ ...s, criteria: [...s.criteria], dependsOn: [...s.dependsOn], ...(s.issues ? { issues: [...s.issues] } : {}) })) };
+      store.setGroupMessageMeta(topicId, planSeq, { plan: snap });
+      emit({ type: 'plan', seq: planSeq, speaker: leader.id, plan: snap });
+    };
+
+    const isFatalApiError = (err: string | null) => !!err && /\b(401|402|403)\b|insufficient[_ ]balance|invalid[_ ]api[_ ]key|authentication/i.test(err);
+    let fatalError: string | null = null;
+
+    try {
+      // ---------- 阶段一：组长只读规划 ----------
+      const planSession = store.createSession(leader.id, `[plan:${runId}]`, topic.workspace, topicId).id;
+      emit({ type: 'turn', speaker: leader.id, stage: 'plan' });
+      const planned = await invoke(planSession, renderPlanBrief({ userText: text, recent, notice }), { readOnly: true, images, hideDelta: true });
+      if (state.stop) {
+        const t = '已停止，未开始执行任务';
+        store.appendGroupMessage(topicId, { speaker: 'kaze', kind: 'notice', text: t });
+        emit({ type: 'notice', text: t });
+        return;
+      }
+      if (planned.error || !planned.text) {
+        const t = `${leader.name} 规划失败：${planned.error || '没有返回内容'}`;
+        store.appendGroupMessage(topicId, { speaker: leader.id, kind: 'notice', text: t });
+        emit({ type: 'notice', text: t });
+        return;
+      }
+      const parsed = parsePlan(planned.text, members, leader);
+      if (parsed.kind === 'direct') {
+        emit({ type: 'delta', text: parsed.reply });
+        saveAgent(leader, planned.reply, parsed.reply, {});
+        return;
+      }
+
+      plan = { runId, goal: parsed.goal, leader: leader.id, status: 'running', steps: parsed.steps };
+      planSeq = store.appendGroupMessage(topicId, { speaker: leader.id, kind: 'plan', text: plan.goal, meta: { plan } });
+      syncPlan();
+
+      // ---------- 阶段二 & 三：子上下文隔离执行 + 独立只读验收（最多返工 1 次） ----------
+      const outputs = new Map<string, { text: string; activity: string }>();
+      for (let i = 0; i < plan.steps.length; i++) {
+        if (state.stop || fatalError) break;
+        const step = plan.steps[i];
+        const worker = byId.get(step.assignee) ?? members[0];
+        const reviewer = pickReviewer(group, members, leader.id, worker.id);
+        step.reviewer = reviewer?.id;
+        step.status = 'running';
+        syncPlan();
+
+        const workerSession = store.createSession(worker.id, `[task:${runId}:${step.id}] ${step.title}`, topic.workspace, topicId).id;
+        const deps = step.dependsOn
+          .map((depId) => {
+            const prev = plan!.steps.find((s) => s.id === depId);
+            const out = outputs.get(depId);
+            if (!prev || !out) return null;
+            const prevAgent = byId.get(prev.assignee);
+            return { id: prev.id, title: prev.title, assigneeName: prevAgent ? label(prevAgent) : '成员', output: out.text, activity: out.activity };
+          })
+          .filter((x): x is NonNullable<typeof x> => !!x);
+
+        emit({ type: 'turn', speaker: worker.id, stage: 'work', stepTitle: step.title, ...(reviewer ? { next: reviewer.id } : {}) });
+        const workerBrief = renderWorkerBrief({ goal: plan.goal, userText: text, step, stepIndex: i, totalSteps: plan.steps.length, deps, notice });
+        const worked = await invoke(workerSession, workerBrief, { images });
+        if (state.stop) break;
+        if (worked.error) {
+          step.status = 'failed';
+          step.verdict = `执行出错：${worked.error}`;
+          syncPlan();
+          const t = `${worker.name} 执行「${step.title}」出错：${worked.error}`;
+          store.appendGroupMessage(topicId, { speaker: worker.id, kind: 'notice', text: t });
+          emit({ type: 'notice', text: t });
+          if (isFatalApiError(worked.error)) fatalError = worked.error;
+          continue;
+        }
+        const workBody = worked.text || (worked.reply?.activity?.length ? '已完成操作，详见下方记录。' : '');
+        if (workBody) saveAgent(worker, worked.reply, workBody, { stage: 'work' as OrchestrateStage, planSeq, stepId: step.id, stepTitle: step.title });
+
+        outputs.set(step.id, { text: workBody, activity: formatActivitySummary(worked.reply?.activity) });
+
+        if (!reviewer) {
+          step.status = workBody ? 'passed' : 'failed';
+          syncPlan();
+          continue;
+        }
+
+        const reviewSession = store.createSession(reviewer.id, `[review:${runId}:${step.id}] ${step.title}`, topic.workspace, topicId).id;
+        let attempt = 1;
+        while (!state.stop && !fatalError) {
+          step.status = 'reviewing';
+          syncPlan();
+          emit({ type: 'turn', speaker: reviewer.id, stage: 'review', stepTitle: step.title });
+          const curOut = outputs.get(step.id) ?? { text: '', activity: '' };
+          const reviewBrief = renderReviewBrief({
+            goal: plan.goal, userText: text, step, workerName: label(worker),
+            workerOutput: curOut.text, activitySummary: curOut.activity, attempt,
+          });
+          const reviewed = await invoke(reviewSession, reviewBrief, { readOnly: true, hideDelta: true });
+          if (state.stop) break;
+          // 只要验收调用本身出错，一律按失败处理，绝不能把「（出错了：…）」送进 parseVerdict 误判成验收通过
+          if (reviewed.error || !reviewed.text) {
+            const errMsg = reviewed.error || '验收人没有返回结论';
+            step.status = 'failed';
+            step.verdict = `验收出错：${errMsg}`;
+            syncPlan();
+            const t = `${reviewer.name} 验收「${step.title}」出错：${errMsg}`;
+            store.appendGroupMessage(topicId, { speaker: reviewer.id, kind: 'notice', text: t });
+            emit({ type: 'notice', text: t });
+            if (isFatalApiError(reviewed.error)) fatalError = reviewed.error;
+            break;
+          }
+          const verdict = parseVerdict(reviewed.text);
+          step.verdict = verdict.summary;
+          step.issues = verdict.issues;
+          const reviewSeq = store.appendGroupMessage(topicId, {
+            speaker: reviewer.id,
+            kind: 'review',
+            text: verdict.summary,
+            meta: { planSeq, stepId: step.id, stepTitle: step.title, worker: worker.id, pass: verdict.pass, summary: verdict.summary, issues: verdict.issues, attempt },
+          });
+          emit({ type: 'review', seq: reviewSeq, speaker: reviewer.id, stepId: step.id, stepTitle: step.title, worker: worker.id, pass: verdict.pass, summary: verdict.summary, issues: verdict.issues, attempt });
+
+          if (verdict.pass) {
+            step.status = 'passed';
+            syncPlan();
+            break;
+          }
+          if (attempt > MAX_REWORKS) {
+            step.status = 'failed';
+            syncPlan();
+            break;
+          }
+          // 独立验收不通过：打回到同一个隔离执行会话定向返工，保留执行者刚读过的文件上下文
+          step.reworks = (step.reworks ?? 0) + 1;
+          step.status = 'rework';
+          syncPlan();
+          emit({ type: 'turn', speaker: worker.id, stage: 'rework', stepTitle: step.title, next: reviewer.id });
+          const reworked = await invoke(workerSession, renderReworkBrief({ reviewerName: label(reviewer), verdict, attempt }), {});
+          if (state.stop) break;
+          if (reworked.error) {
+            step.status = 'failed';
+            step.verdict = `返工出错：${reworked.error}`;
+            syncPlan();
+            const t = `${worker.name} 返工「${step.title}」出错：${reworked.error}`;
+            store.appendGroupMessage(topicId, { speaker: worker.id, kind: 'notice', text: t });
+            emit({ type: 'notice', text: t });
+            if (isFatalApiError(reworked.error)) fatalError = reworked.error;
+            break;
+          }
+          const reworkBody = reworked.text || (reworked.reply?.activity?.length ? '已按验收意见修改，详见下方记录。' : '');
+          if (reworkBody) saveAgent(worker, reworked.reply, reworkBody, { stage: 'rework' as OrchestrateStage, planSeq, stepId: step.id, stepTitle: step.title });
+          const reworkActivity = formatActivitySummary(reworked.reply?.activity);
+          outputs.set(step.id, {
+            text: reworkBody || curOut.text,
+            activity: [curOut.activity, reworkActivity].filter(Boolean).join('\n'),
+          });
+          attempt++;
+        }
+      }
+
+      // ---------- 阶段四：停止/致命错误收尾 或 组长只读汇总 ----------
+      if (state.stop || fatalError) {
+        let left = 0;
+        for (const s of plan.steps) {
+          if (s.status !== 'passed' && s.status !== 'failed') {
+            s.status = 'stopped';
+            left++;
+          }
+        }
+        plan.status = fatalError ? 'partial' : 'stopped';
+        syncPlan();
+        const t = fatalError
+          ? `模型调用中止，后续步骤未继续执行（${fatalError.slice(0, 120)}）`
+          : left ? `已停止，剩余 ${left} 个子任务不再执行` : '已停止';
+        store.appendGroupMessage(topicId, { speaker: 'kaze', kind: 'notice', text: t });
+        emit({ type: 'notice', text: t });
+        return;
+      }
+
+      plan.status = plan.steps.every((s) => s.status === 'passed') ? 'done' : 'partial';
+      syncPlan();
+      emit({ type: 'turn', speaker: leader.id, stage: 'summary' });
+      const summarized = await invoke(planSession, renderSummaryBrief({ plan, members, outputs }), { readOnly: true });
+      if (!summarized.error && summarized.text) saveAgent(leader, summarized.reply, summarized.text, { stage: 'summary' as OrchestrateStage, planSeq });
+      else if (summarized.error) {
+        const t = `${leader.name} 汇总失败：${summarized.error}`;
+        store.appendGroupMessage(topicId, { speaker: leader.id, kind: 'notice', text: t });
+        emit({ type: 'notice', text: t });
+      }
+    } finally {
+      this.running.delete(topicId);
+      emit({ type: 'done' });
+      this.deps.onRoundEnd?.(topicId);
+    }
   }
 
   /** 接力到上限后，用户点了「继续接力」 */
@@ -198,11 +478,20 @@ export class GroupChat {
     }
   }
 
-  /** 成员在这个话题里背后的对话，没有就建一个（绑定话题的工作文件夹） */
+  /** 成员在这个话题里背后的对话（跳过编排用的隔离任务子会话），没有就建一个 */
   private memberSession(topicId: string, agent: AgentInfo, group: GroupInfo, workspace: string | null): string {
-    const found = this.deps.store.childSessions(topicId).find((s) => s.agentId === agent.id);
+    const found = this.deps.store.childSessions(topicId).find((s) => s.agentId === agent.id && !s.title.startsWith('['));
     if (found) return found.id;
     return this.deps.store.createSession(agent.id, `群聊「${group.name}」`, workspace, topicId).id;
+  }
+
+  /** 读取当前群公告原文（供隔离任务子上下文使用，不更新持久会话的已读哈希） */
+  private readNoticeRaw(group: GroupInfo): { path: string; text: string } | null {
+    const vault = this.deps.notes.vault;
+    if (!vault) return null;
+    const path = noticePath(group.folder);
+    const text = (vault.read(path)?.text ?? '').slice(0, 4000);
+    return { path, text };
   }
 
   /** 群公告有变化（或这个成员还没看过）就附上全文 */
@@ -254,17 +543,32 @@ export class GroupChat {
   /** 给界面看的群聊话题 */
   display(topicId: string): DisplayMessage[] {
     return this.deps.store.loadGroupMessages(topicId).map((m): DisplayMessage => {
-      const meta = m.meta as { relayFrom?: string; activity?: DisplayMessage['activity']; tools?: string[]; usage?: DisplayMessage['usage']; thinking?: string; queue?: { id: string }[]; count?: number; done?: string };
+      const meta = m.meta as {
+        relayFrom?: string; stage?: OrchestrateStage; stepTitle?: string;
+        activity?: DisplayMessage['activity']; tools?: string[]; usage?: DisplayMessage['usage']; thinking?: string;
+        queue?: { id: string }[]; count?: number; done?: string;
+        plan?: TaskPlan;
+        stepId?: string; worker?: string; pass?: boolean; summary?: string; issues?: string[]; attempt?: number;
+      };
       switch (m.kind) {
         case 'user': return { role: 'user', seq: m.seq, text: m.text, ...(Array.isArray(m.meta.images) ? { images: (m.meta.images as ImageContent[]).map((i) => `data:${i.mimeType};base64,${i.data}`) } : {}) };
         case 'agent': return {
           role: 'assistant', seq: m.seq, speaker: m.speaker, text: m.text,
-          ...(meta.relayFrom ? { relayFrom: meta.relayFrom } : {}), ...(meta.activity ? { activity: meta.activity } : {}),
+          ...(meta.relayFrom ? { relayFrom: meta.relayFrom } : {}), ...(meta.stage ? { stage: meta.stage } : {}),
+          ...(meta.stepTitle ? { stepTitle: meta.stepTitle } : {}), ...(meta.activity ? { activity: meta.activity } : {}),
           ...(meta.tools ? { tools: meta.tools } : {}), ...(meta.usage ? { usage: meta.usage } : {}), ...(meta.thinking ? { thinking: meta.thinking } : {}),
         };
         case 'route': return { role: 'notice', kind: 'route', seq: m.seq, speaker: m.speaker, text: m.text };
         case 'pass': return { role: 'notice', kind: 'pass', seq: m.seq, speaker: m.speaker, text: '没有补充' };
         case 'cap': return { role: 'notice', kind: 'cap', seq: m.seq, text: `已经接力 ${meta.count ?? 0} 次`, next: meta.queue?.[0]?.id, ...(meta.done ? { done: meta.done } : {}) };
+        case 'plan': return { role: 'notice', kind: 'plan', seq: m.seq, speaker: m.speaker, text: m.text, ...(meta.plan ? { plan: meta.plan } : {}) };
+        case 'review': return {
+          role: 'notice', kind: 'review', seq: m.seq, speaker: m.speaker, text: m.text,
+          review: {
+            stepId: meta.stepId ?? '', stepTitle: meta.stepTitle ?? '', worker: meta.worker ?? '',
+            pass: !!meta.pass, summary: meta.summary ?? m.text, issues: meta.issues ?? [], attempt: meta.attempt ?? 1,
+          },
+        };
         default: return { role: 'notice', seq: m.seq, text: m.text };
       }
     });
@@ -273,10 +577,10 @@ export class GroupChat {
   // ---------- 建群、删群 ----------
 
   /**
-   * 建群：template 是群模板（产品小组、写作工作室），模板里的角色按名字找已有的 Agent，没有就按角色模板新建；
+   * 建群：template 是群模板（产品小组、写作工作室、开发小队），模板里的角色按名字找已有的 Agent，没有就按角色模板新建；
    * 连着笔记文件夹就写好群公告。
    */
-  createGroup(input: { name: string; members?: string[]; template?: string; roles?: string[]; goal?: string; workspace?: string | null }): { group: GroupInfo; created: AgentInfo[] } {
+  createGroup(input: { name: string; members?: string[]; template?: string; roles?: string[]; goal?: string; workspace?: string | null; mode?: GroupMode; leader?: string | null; reviewer?: string | null }): { group: GroupInfo; created: AgentInfo[] } {
     const { agents, groups, notes } = this.deps;
     const created: AgentInfo[] = [];
     const members = [...(input.members ?? [])];
@@ -295,7 +599,7 @@ export class GroupChat {
     }
     for (const id of members) if (!agents.get(id)) throw new GroupError('有成员不存在了，刷新一下再试');
     const workspace = input.workspace ? new Workspace(input.workspace).root : null;
-    const group = groups.create({ name: input.name, members, workspace }, (f) => !!notes.vault && existsSync(join(notes.vault.root, noticePath(f))));
+    const group = groups.create({ name: input.name, members, workspace, mode: input.mode, leader: input.leader, reviewer: input.reviewer }, (f) => !!notes.vault && existsSync(join(notes.vault.root, noticePath(f))));
     this.writeNotice(group, noticeTemplate(group.name, input.goal), `新建群「${group.name}」`);
     return { group, created };
   }
@@ -339,7 +643,7 @@ export class GroupChat {
   }
 
   /** 改群的设置；改了成员，成员背后的对话下一轮按新名单重建提示词 */
-  updateGroup(id: string, patch: { name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number }): GroupInfo {
+  updateGroup(id: string, patch: { name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number; leader?: string | null; reviewer?: string | null }): GroupInfo {
     if (patch.members) for (const m of patch.members) if (!this.deps.agents.get(m)) throw new GroupError('有成员不存在了，刷新一下再试');
     const workspace = patch.workspace ? new Workspace(patch.workspace).root : patch.workspace;
     const g = this.deps.groups.update(id, { ...patch, ...(workspace !== undefined ? { workspace } : {}) });

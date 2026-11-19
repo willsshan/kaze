@@ -1310,6 +1310,55 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .pass-line { display: flex; align-items: center; gap: 8px; margin-left: 4px; font-size: 13px; color: var(--muted); }
 .relay-card { margin-left: 38px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 14px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); background: var(--warn-soft); }
 .relay-card p { margin: 0; flex: 1 1 220px; line-height: 1.6; }
+
+/* 群聊第二版：组长拆任务编排卡片与独立验收卡片 */
+.wrap-seg { flex-wrap: wrap; }
+.lead-row { display: flex; flex-direction: column; gap: 5px; }
+.stage-tag { font-size: 11px; font-weight: 500; padding: 1px 8px; border-radius: 999px; background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
+.stage-tag.st-plan, .stage-tag.st-summary { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.stage-tag.st-rework { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+.stage-tag.st-review { background: color-mix(in srgb, var(--sage) 16%, transparent); color: color-mix(in srgb, var(--sage) 75%, var(--text)); border-color: transparent; }
+
+.plan-card { margin-left: 38px; padding: 14px 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--border); box-shadow: 0 1px 2px color-mix(in srgb, var(--shade) 4%, transparent); display: flex; flex-direction: column; gap: 10px; }
+.plan-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.plan-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.plan-title { font-weight: 600; font-size: 13.5px; }
+.plan-state { font-size: 11px; font-weight: 500; padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+.plan-state.done { background: color-mix(in srgb, var(--sage) 18%, transparent); color: color-mix(in srgb, var(--sage) 75%, var(--text)); }
+.plan-state.partial, .plan-state.stopped { background: var(--warn-soft); color: var(--warn); }
+.plan-goal { font-size: 13.5px; line-height: 1.65; color: var(--text); padding: 8px 10px; border-radius: 10px; background: var(--surface); }
+.plan-steps { display: flex; flex-direction: column; gap: 6px; }
+.plan-step { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); overflow: hidden; }
+.plan-step.st-running, .plan-step.st-reviewing { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.plan-step.st-passed { border-color: color-mix(in srgb, var(--sage) 40%, var(--border)); }
+.plan-step.st-rework, .plan-step.st-failed { border-color: color-mix(in srgb, var(--warn) 42%, var(--border)); }
+.plan-step-row { width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 10px; text-align: left; font-size: 13px; color: var(--text); }
+.plan-step-row:hover { background: color-mix(in srgb, var(--surface) 60%, transparent); }
+.plan-num { width: 20px; height: 20px; flex-shrink: 0; border-radius: 999px; display: grid; place-items: center; font-size: 11px; font-weight: 600; background: var(--surface); color: var(--muted); }
+.plan-step.st-passed .plan-num { background: color-mix(in srgb, var(--sage) 20%, transparent); color: color-mix(in srgb, var(--sage) 78%, var(--text)); }
+.plan-step-title { flex: 1; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-who { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; font-size: 12px; }
+.plan-badge { flex-shrink: 0; font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 999px; background: var(--surface); color: var(--muted); }
+.plan-badge.running, .plan-badge.reviewing { background: var(--accent-soft); color: var(--accent); }
+.plan-badge.passed { background: color-mix(in srgb, var(--sage) 18%, transparent); color: color-mix(in srgb, var(--sage) 75%, var(--text)); }
+.plan-badge.rework, .plan-badge.failed, .plan-badge.stopped { background: var(--warn-soft); color: var(--warn); }
+.plan-step-detail { padding: 8px 12px 10px 38px; border-top: 1px solid var(--border); font-size: 12.5px; line-height: 1.65; color: color-mix(in srgb, var(--text) 86%, var(--muted)); display: flex; flex-direction: column; gap: 6px; }
+.plan-detail-label { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.plan-step-detail ul { margin: 0; padding-left: 18px; }
+.plan-detail-verdict { padding: 5px 8px; border-radius: 8px; font-size: 12px; }
+.plan-detail-verdict.ok { background: color-mix(in srgb, var(--sage) 14%, transparent); color: color-mix(in srgb, var(--sage) 78%, var(--text)); }
+.plan-detail-verdict.warn { background: var(--warn-soft); color: var(--warn); }
+
+.review-card { margin-left: 38px; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 1.6; }
+.review-card.pass { border-color: color-mix(in srgb, var(--sage) 42%, transparent); background: color-mix(in srgb, var(--sage) 10%, var(--card)); }
+.review-card.fail { border-color: color-mix(in srgb, var(--warn) 42%, transparent); background: var(--warn-soft); }
+.review-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.review-head b { font-size: 13px; }
+.review-badge { margin-left: auto; font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 999px; }
+.review-badge.pass { background: color-mix(in srgb, var(--sage) 20%, transparent); color: color-mix(in srgb, var(--sage) 78%, var(--text)); }
+.review-badge.fail { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
+.review-summary { color: var(--text); }
+.review-issues { margin: 2px 0 0; padding-left: 18px; font-size: 12.5px; color: color-mix(in srgb, var(--text) 86%, var(--muted)); }
 .relay-actions { display: flex; gap: 8px; }
 
 /* 输入框：发给谁、@ 选人 */

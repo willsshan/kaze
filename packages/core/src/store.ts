@@ -7,7 +7,7 @@ import { searchChats, type ChatSearchOptions } from './search/chats.ts';
 import { stripTaskPrefix, stripTime } from './agent/prompt.ts';
 import { SCHEDULE_GRANTS_MIGRATION, SCHEDULE_MIGRATION } from './schedule/schedule.ts';
 import { AGENTS_MIGRATION } from './agent/agents.ts';
-import { GROUPS_MIGRATION } from './group/groups.ts';
+import { GROUPS_MIGRATION, GROUPS_V2_MIGRATION } from './group/groups.ts';
 import { SERVER_KEY_MIGRATION, SERVERS_MIGRATION } from './ssh/servers.ts';
 import { VISION_MIGRATION } from './vision/vision.ts';
 import { DATABASES_MIGRATION } from './databases/databases.ts';
@@ -35,8 +35,8 @@ export type Session = {
   memoryOff: boolean;
 };
 
-/** 群聊话题里的一条：用户的话、成员的发言，以及「由谁回答」「没有补充」「接力到上限」这类提示 */
-export type GroupMessageKind = 'user' | 'agent' | 'route' | 'pass' | 'cap' | 'notice';
+/** 群聊话题里的一条：用户的话、成员的发言，以及「由谁回答」「没有补充」「接力到上限」「任务单」「独立验收」这类卡片 */
+export type GroupMessageKind = 'user' | 'agent' | 'route' | 'pass' | 'cap' | 'notice' | 'plan' | 'review';
 export type GroupMessage = { seq: number; speaker: string; kind: GroupMessageKind; text: string; meta: Record<string, unknown>; createdAt: number };
 
 export type UsageRecord = {
@@ -118,6 +118,8 @@ const MIGRATIONS = [
   // 对话连着哪个数据库、这个对话单独设的数据库权限
   `ALTER TABLE sessions ADD COLUMN db TEXT;
    ALTER TABLE sessions ADD COLUMN db_perm TEXT;`,
+  // 群聊第二版：组长拆任务与独立验收人
+  GROUPS_V2_MIGRATION,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */

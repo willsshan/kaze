@@ -23,7 +23,7 @@ import { DB_KIND, DatabaseDialog, DbApproval, DbIcon, DbPermPicker, dbAddress } 
 import { AgentAvatar, AgentDialog, CardExportDialog, CardImportDialog } from './agents.tsx';
 import { Rail, type RailView } from './rail.tsx';
 import { TodosPage } from './todos.tsx';
-import { GroupAvatar, GroupDialog, GroupSettings, GroupWelcome, RelayCard, mentionHint, nameOf, useMentions, withMentions } from './groups.tsx';
+import { GroupAvatar, GroupDialog, GroupSettings, GroupWelcome, PlanCard, RelayCard, ReviewCard, mentionHint, nameOf, stageLabel, useMentions, withMentions } from './groups.tsx';
 
 /** 侧边栏对话名后面的小点：在后台回答时一闪一闪，等你确认操作时变成强调色 */
 function LiveDot({ id }: { id: string }) {
@@ -877,7 +877,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
     const stopStreaming = (ts: Turn[]) => ts.map((t) => (t.streaming ? { ...t, streaming: false } : t));
     if (e.type === 'turn') {
       setNextUp(e.next ?? null);
-      setTurns((ts) => [...stopStreaming(ts), { role: 'assistant', speaker: e.speaker, relayFrom: e.relayFrom, text: '', thinking: '', streaming: true, tools: [] }]);
+      setTurns((ts) => [...stopStreaming(ts), { role: 'assistant', speaker: e.speaker, relayFrom: e.relayFrom, stage: e.stage, stepTitle: e.stepTitle, text: '', thinking: '', streaming: true, tools: [] }]);
     }
     else if (e.type === 'route') setTurns((ts) => [...ts, { role: 'notice', kind: 'route', speaker: e.speaker, text: e.why }]);
     else if (e.type === 'pass') setTurns((ts) => {
@@ -885,6 +885,21 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
       return i < 0 ? ts : [...ts.slice(0, i), { role: 'notice', kind: 'pass', speaker: e.speaker, text: '没有补充' }, ...ts.slice(i + 1)];
     });
     else if (e.type === 'cap') setTurns((ts) => [...stopStreaming(ts), { role: 'notice', kind: 'cap', seq: e.seq, next: e.next, text: `已经接力 ${e.count} 次` }]);
+    else if (e.type === 'plan') setTurns((ts) => {
+      const existing = ts.findIndex((t) => t.kind === 'plan' && t.seq === e.seq);
+      if (existing >= 0) return [...ts.slice(0, existing), { ...ts[existing], text: e.plan.goal, plan: e.plan }, ...ts.slice(existing + 1)];
+      const card: Turn = { role: 'notice', kind: 'plan', seq: e.seq, speaker: e.speaker, text: e.plan.goal, plan: e.plan };
+      const planning = ts.findLastIndex((t) => t.streaming && t.stage === 'plan');
+      return planning >= 0 ? [...ts.slice(0, planning), card, ...ts.slice(planning + 1)] : [...stopStreaming(ts), card];
+    });
+    else if (e.type === 'review') setTurns((ts) => {
+      const card: Turn = {
+        role: 'notice', kind: 'review', seq: e.seq, speaker: e.speaker, text: e.summary,
+        review: { stepId: e.stepId, stepTitle: e.stepTitle, worker: e.worker, pass: e.pass, summary: e.summary, issues: e.issues, attempt: e.attempt },
+      };
+      const reviewing = ts.findLastIndex((t) => t.streaming && t.stage === 'review');
+      return reviewing >= 0 ? [...ts.slice(0, reviewing), card, ...ts.slice(reviewing + 1)] : [...stopStreaming(ts), card];
+    });
     else if (e.type === 'notice') setTurns((ts) => [...stopStreaming(ts), { role: 'notice', text: e.text }]);
     else if (e.type === 'delta') patchLast((t) => ({ ...t, text: t.text + e.text }));
     else if (e.type === 'thinking') patchLast((t) => ({ ...t, thinking: (t.thinking ?? '') + e.text }));
@@ -1152,6 +1167,10 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
               <div key={i} className="pass-line"><AgentAvatar agent={who(t.speaker)} size={18} />{who(t.speaker)?.name ?? '成员'}：没有补充</div>
             ) : t.kind === 'cap' ? (
               <RelayCard key={i} count={t.text} next={who(t.next)} done={t.done} busy={busy} onContinue={() => void relay(t.seq!, true)} onEnd={() => void relay(t.seq!, false)} />
+            ) : t.kind === 'plan' && t.plan ? (
+              <PlanCard key={i} plan={t.plan} leader={who(t.speaker)} agents={agents} />
+            ) : t.kind === 'review' && t.review ? (
+              <ReviewCard key={i} reviewer={who(t.speaker)} worker={who(t.review.worker)} review={t.review} />
             ) : (
               <div key={i} className="notice-line"><span>{t.text}</span></div>
             )
@@ -1166,6 +1185,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
                   <b>{who(t.speaker)?.name ?? '已离开的成员'}</b>
                   {who(t.speaker)?.role && <span className="muted small">{who(t.speaker)!.role}</span>}
                   {t.relayFrom && <span className="relay-tag">接 {who(t.relayFrom)?.name ?? '成员'} 的话</span>}
+                  {!(t.stage === 'plan' && !t.streaming) && stageLabel(t.stage, t.stepTitle) && <span className={`stage-tag st-${t.stage}`}>{stageLabel(t.stage, t.stepTitle)}</span>}
                   {t.streaming && nextUp && <span className="next-tag">接下来：{who(nextUp)?.name}</span>}
                 </div>
               )}

@@ -408,12 +408,12 @@ export function createApp(deps: AppDeps) {
   app.get('/groups', (c) => c.json({
     groups: groups.list().map(groupView),
     templates: GROUP_TEMPLATES.map((t) => ({
-      key: t.key, name: t.name, intro: t.intro, goal: t.goal,
+      key: t.key, name: t.name, intro: t.intro, goal: t.goal, ...(t.mode ? { mode: t.mode } : {}),
       roles: t.roles.flatMap((k) => ROLE_TEMPLATES.filter((r) => r.key === k).map(({ key, name, role, avatar, color, intro }) => ({ key, name, role, avatar, color, intro }))),
     })),
   }));
   app.post('/groups', async (c) => {
-    const b = await c.req.json<{ name: string; members?: string[]; roles?: string[]; goal?: string; workspace?: string | null }>();
+    const b = await c.req.json<{ name: string; members?: string[]; roles?: string[]; goal?: string; workspace?: string | null; mode?: GroupMode; leader?: string | null; reviewer?: string | null }>();
     try {
       const r = groupChat.createGroup(b);
       return c.json({ group: groupView(r.group), created: r.created.map((a) => a.id) });
@@ -424,7 +424,7 @@ export function createApp(deps: AppDeps) {
   app.patch('/groups/:id', async (c) => {
     const id = c.req.param('id');
     if (!groups.get(id)) return c.json({ error: 'not found' }, 404);
-    const b = await c.req.json<{ name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number }>();
+    const b = await c.req.json<{ name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number; leader?: string | null; reviewer?: string | null }>();
     try {
       return c.json(groupView(groupChat.updateGroup(id, b)));
     } catch (e) {

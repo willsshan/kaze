@@ -1,5 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+import type { DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
@@ -58,8 +58,8 @@ export type ProjectMemory = { path: string; root: string; chars: number; items: 
 export type ProjectMemoryDetail = ProjectMemory & { body: string; exists: boolean };
 /** 群：带上有几个话题、群公告的位置 */
 export type Group = GroupInfo & { topics: number; noticePath: string | null };
-export type { GroupMode };
-export type GroupTemplate = { key: string; name: string; intro: string; goal: string; roles: { key: string; name: string; role: string; avatar: string; color: string; intro: string }[] };
+export type { GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep };
+export type GroupTemplate = { key: string; name: string; intro: string; goal: string; mode?: GroupMode; roles: { key: string; name: string; role: string; avatar: string; color: string; intro: string }[] };
 export type Thinking = 'off' | 'low' | 'medium' | 'high' | 'max';
 export type ModelInfo = {
   ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean;
@@ -143,9 +143,9 @@ export const api = {
   importCard: (b: { text: string; name: string; skills: string[]; memory: boolean }) =>
     json<{ agent: Agent; skills: string[]; warnings: string[] }>('/agent-cards/import', { method: 'POST', body: JSON.stringify(b) }),
   groups: () => json<{ groups: Group[]; templates: GroupTemplate[] }>('/groups'),
-  createGroup: (b: { name: string; members: string[]; roles?: string[]; goal?: string; workspace?: string | null }) =>
+  createGroup: (b: { name: string; members: string[]; roles?: string[]; goal?: string; workspace?: string | null; mode?: GroupMode; leader?: string | null; reviewer?: string | null }) =>
     json<{ group: Group; created: string[] }>('/groups', { method: 'POST', body: JSON.stringify(b) }),
-  updateGroup: (id: string, b: { name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number }) =>
+  updateGroup: (id: string, b: { name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number; leader?: string | null; reviewer?: string | null }) =>
     json<Group>(`/groups/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
   deleteGroup: (id: string) => json<{ ok: boolean; notice: string | null }>(`/groups/${id}`, { method: 'DELETE' }),
   groupNotice: (id: string) => json<{ path: string | null; content: string }>(`/groups/${id}/notice`),

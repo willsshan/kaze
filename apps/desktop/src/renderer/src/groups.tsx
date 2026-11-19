@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { AgentAvatar } from './agents.tsx';
-import { api, type Agent, type Group, type GroupMode, type GroupTemplate } from './api.ts';
+import { api, type Agent, type DisplayMessage, type Group, type GroupMode, type GroupTemplate, type OrchestrateStage, type StepStatus, type TaskPlan } from './api.ts';
 
 // 群聊：群头像、新建群、群设置、@ 选人、接力到上限的卡片。
 
@@ -26,19 +26,25 @@ export const nameOf = (a: Pick<Agent, 'name' | 'role'> | undefined) => (a ? (a.r
 
 const MODES: { key: GroupMode; label: string; hint: string }[] = [
   { key: 'auto', label: '挑一个最合适的', hint: 'Kaze 用小模型判断该谁回答，最省钱' },
+  { key: 'lead', label: '组长拆任务', hint: '组长只读规划拆步骤 → 成员隔离上下文执行 → 独立验收人挑刺把关，最后汇总' },
   { key: 'mention', label: '只回应 @ 的', hint: '没 @ 人就没人回答' },
   { key: 'all', label: '所有人', hint: '每个成员都说一次，最热闹也最贵' },
 ];
 
 const folderName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
+/** 当前群实际生效的组长 */
+export function leaderOf(group: Pick<Group, 'leader'>, members: Agent[]): Agent | undefined {
+  return (group.leader ? members.find((a) => a.id === group.leader) : undefined) ?? members[0];
+}
+
 /**
- * 新建群：先选模板（产品小组、写作工作室，或从已有的 Agent 里挑），再填群名、勾成员；
+ * 新建群：先选模板（产品小组、写作工作室、开发小队，或从已有的 Agent 里挑），再填群名、勾成员；
  * 模板里还没有的成员会一起建好（列表里标「新建」）。
  */
 export function GroupDialog({ agents, templates, onCreate, onClose }: {
   agents: Agent[]; templates: GroupTemplate[];
-  onCreate: (b: { name: string; members: string[]; roles: string[]; goal: string; workspace: string | null }) => Promise<void>;
+  onCreate: (b: { name: string; members: string[]; roles: string[]; goal: string; workspace: string | null; mode: GroupMode }) => Promise<void>;
   onClose: () => void;
 }) {
   const [tpl, setTpl] = useState<string>(templates[0]?.key ?? '');
@@ -49,11 +55,13 @@ export function GroupDialog({ agents, templates, onCreate, onClose }: {
     setTpl(key);
     setName(next?.name ?? '');
     setGoal(next?.goal ?? '');
+    setMode(next?.mode ?? 'auto');
     setRoles(new Set(next?.roles.map((r) => r.key) ?? []));
     setChosen(new Set(next ? next.roles.flatMap((r) => existing(r.name)?.id ?? []) : []));
   };
   const [name, setName] = useState(t?.name ?? '');
   const [goal, setGoal] = useState(t?.goal ?? '');
+  const [mode, setMode] = useState<GroupMode>(t?.mode ?? 'auto');
   /** 模板里勾着的角色（没有同名 Agent 的会新建） */
   const [roles, setRoles] = useState<Set<string>>(new Set(t?.roles.map((r) => r.key) ?? []));
   /** 勾着的已有 Agent */
@@ -73,7 +81,7 @@ export function GroupDialog({ agents, templates, onCreate, onClose }: {
     setBusy(true);
     setError(null);
     try {
-      await onCreate({ name, members: [...chosen], roles: newRoles.filter((r) => roles.has(r.key)).map((r) => r.key), goal, workspace });
+      await onCreate({ name, members: [...chosen], roles: newRoles.filter((r) => roles.has(r.key)).map((r) => r.key), goal, workspace, mode });
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -128,6 +136,13 @@ export function GroupDialog({ agents, templates, onCreate, onClose }: {
           <span className="agent-label">这个群做什么（可选，会写进群公告）</span>
           <input className="input" value={goal} maxLength={60} placeholder="比如：每周写一篇公众号文章" onChange={(e) => setGoal(e.target.value)} />
         </label>
+        <div className="agent-field">
+          <span className="agent-label">协作方式（没 @ 人时）</span>
+          <div className="seg-ctl small">
+            {MODES.map((m) => <button key={m.key} type="button" className={mode === m.key ? 'on' : ''} title={m.hint} onClick={() => setMode(m.key)}>{m.label}</button>)}
+          </div>
+          <span className="muted small">{MODES.find((m) => m.key === mode)?.hint}</span>
+        </div>
         <div className="agent-field">
           <span className="agent-label">工作文件夹（可选：群里写的文档、原型、代码都放在这里）</span>
           <div className="group-folder">
@@ -247,12 +262,31 @@ export function GroupSettings({ group, agents, onChanged, onAgentsChanged, onClo
           </div>
         </section>
         <section className="agent-field">
-          <div className="agent-label">没 @ 人时谁回答</div>
-          <div className="seg-ctl small">
+          <div className="agent-label">没 @ 人时怎么协作</div>
+          <div className="seg-ctl small wrap-seg">
             {MODES.map((m) => <button key={m.key} className={group.mode === m.key ? 'on' : ''} title={m.hint} onClick={() => void patch({ mode: m.key })}>{m.label}</button>)}
           </div>
           <span className="muted small">{MODES.find((m) => m.key === group.mode)?.hint}</span>
         </section>
+        {group.mode === 'lead' && (
+          <section className="agent-field">
+            <div className="agent-label row-label"><span>组长与独立验收人</span><span>选手与裁判自动分离</span></div>
+            <label className="lead-row">
+              <span className="muted small">组长（只读规划与汇总）</span>
+              <select className="input" value={group.leader ?? ''} aria-label="组长" onChange={(e) => void patch({ leader: e.target.value || null })}>
+                <option value="">默认第一位（{members[0]?.name ?? '成员'}）</option>
+                {members.map((a) => <option key={a.id} value={a.id}>{nameOf(a)}</option>)}
+              </select>
+            </label>
+            <label className="lead-row">
+              <span className="muted small">独立验收人（只读挑刺）</span>
+              <select className="input" value={group.reviewer ?? ''} aria-label="独立验收人" onChange={(e) => void patch({ reviewer: e.target.value || null })}>
+                <option value="">自动挑选（保证不是该步执行者）</option>
+                {members.map((a) => <option key={a.id} value={a.id}>{nameOf(a)}</option>)}
+              </select>
+            </label>
+          </section>
+        )}
         <section className="agent-field">
           <div className="agent-label row-label"><span>一条消息最多接力几次</span><span>到了先停下来问你</span></div>
           <div className="stepper">
@@ -343,6 +377,10 @@ export function mentionHint(text: string, group: Group, members: Agent[]): React
     if (a && !hits.includes(a)) hits.push(a);
   }
   if (hits.length) return <>发给 {hits.map((a, i) => <span key={a.id}>{i ? '、' : ''}<b>{a.name}</b></span>)}{hits.length > 1 ? '，按这个顺序回答' : ''}</>;
+  if (group.mode === 'lead') {
+    const lead = leaderOf(group, members);
+    return <>没有 @ 人：由组长 <b>{lead?.name ?? '成员'}</b> 只读拆任务 → 成员隔离执行 → 独立验收</>;
+  }
   return group.mode === 'auto' ? '没有 @ 人：Kaze 会挑一个最合适的成员回答'
     : group.mode === 'mention' ? '没有 @ 人：这个群设成了只回应 @ 的，没人会回答'
     : '没有 @ 人：所有人依次回答';
@@ -355,6 +393,120 @@ export function withMentions(text: string, members: Agent[]): string {
   if (!names.length) return text;
   const re = new RegExp(`[@＠](所有人|${names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'g');
   return text.replace(re, (m) => `**${m}**`);
+}
+
+/** 组长编排阶段标签 */
+export function stageLabel(stage?: OrchestrateStage, stepTitle?: string): string | null {
+  switch (stage) {
+    case 'plan': return '只读规划';
+    case 'work': return stepTitle ? `隔离执行 · ${stepTitle}` : '隔离执行';
+    case 'rework': return stepTitle ? `打回返工 · ${stepTitle}` : '打回返工';
+    case 'review': return stepTitle ? `独立验收 · ${stepTitle}` : '独立验收';
+    case 'summary': return '组长汇总';
+    default: return null;
+  }
+}
+
+const STEP_BADGE: Record<StepStatus, { text: string; cls: string }> = {
+  pending: { text: '待执行', cls: 'pending' },
+  running: { text: '执行中', cls: 'running' },
+  reviewing: { text: '验收中', cls: 'reviewing' },
+  rework: { text: '返工中', cls: 'rework' },
+  passed: { text: '已通过', cls: 'passed' },
+  failed: { text: '未通过', cls: 'failed' },
+  stopped: { text: '已停止', cls: 'stopped' },
+};
+
+const PLAN_STATE: Record<TaskPlan['status'], string> = {
+  running: '协作进行中',
+  done: '全部验收通过',
+  partial: '已完成（含待确认项）',
+  stopped: '已停止',
+};
+
+/** 组长拆解的任务编排看板卡片 */
+export function PlanCard({ plan, leader, agents }: { plan: TaskPlan; leader?: Agent; agents: Agent[] }) {
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const who = (id?: string) => (id ? agents.find((a) => a.id === id) : undefined);
+  const doneCount = plan.steps.filter((s) => s.status === 'passed').length;
+  return (
+    <div className={`plan-card state-${plan.status}`}>
+      <div className="plan-head">
+        <div className="plan-head-left">
+          <AgentAvatar agent={leader} size={22} />
+          <span className="plan-title">组长 {leader?.name ?? '成员'} 拆解的任务单</span>
+          <span className={`plan-state ${plan.status}`}>{PLAN_STATE[plan.status]}</span>
+        </div>
+        <span className="muted small">验收通过 {doneCount} / {plan.steps.length}</span>
+      </div>
+      <div className="plan-goal">{plan.goal}</div>
+      <div className="plan-steps">
+        {plan.steps.map((s, i) => {
+          const worker = who(s.assignee);
+          const rev = who(s.reviewer);
+          const badge = STEP_BADGE[s.status] ?? STEP_BADGE.pending;
+          const expanded = !!open[s.id];
+          return (
+            <div key={s.id} className={`plan-step st-${badge.cls}`}>
+              <button
+                type="button"
+                className="plan-step-row"
+                onClick={() => setOpen((o) => ({ ...o, [s.id]: !o[s.id] }))}
+                aria-expanded={expanded}
+              >
+                <span className="plan-num">{i + 1}</span>
+                <span className="plan-step-title">{s.title}</span>
+                <span className="plan-who">
+                  <AgentAvatar agent={worker} size={18} />
+                  <span>{worker?.name ?? '成员'}</span>
+                  {rev && <span className="muted small">· 验：{rev.name}</span>}
+                </span>
+                <span className={`plan-badge ${badge.cls}`}>{badge.text}{s.reworks ? ` ×${s.reworks}` : ''}</span>
+              </button>
+              {expanded && (
+                <div className="plan-step-detail">
+                  <div className="plan-detail-task">{s.task}</div>
+                  <div className="plan-detail-label">验收标准</div>
+                  <ul>{s.criteria.map((c, j) => <li key={j}>{c}</li>)}</ul>
+                  {s.verdict && (
+                    <div className={`plan-detail-verdict ${s.status === 'passed' ? 'ok' : 'warn'}`}>
+                      验收结论：{s.verdict}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/** 独立验收结果卡片 */
+export function ReviewCard({ reviewer, worker, review }: {
+  reviewer?: Agent;
+  worker?: Agent;
+  review: NonNullable<DisplayMessage['review']>;
+}) {
+  return (
+    <div className={`review-card ${review.pass ? 'pass' : 'fail'}`}>
+      <div className="review-head">
+        <AgentAvatar agent={reviewer} size={20} />
+        <b>{reviewer?.name ?? '验收人'}</b>
+        <span className="muted small">独立验收 · {review.stepTitle}{worker ? `（${worker.name}）` : ''}</span>
+        <span className={`review-badge ${review.pass ? 'pass' : 'fail'}`}>
+          {review.pass ? '验收通过' : `打回修改${review.attempt > 1 ? `（第 ${review.attempt} 次）` : ''}`}
+        </span>
+      </div>
+      <div className="review-summary">{review.summary}</div>
+      {!review.pass && review.issues.length > 0 && (
+        <ul className="review-issues">
+          {review.issues.map((issue, idx) => <li key={idx}>{issue}</li>)}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 /** 接力到上限：继续还是先到这里 */
@@ -377,16 +529,27 @@ export function RelayCard({ count, next, done, busy, onContinue, onEnd }: {
 /** 群聊话题的空白页：成员是谁、怎么用，几个可以直接点的开头 */
 export function GroupWelcome({ group, members, onPick }: { group: Group; members: Agent[]; onPick: (text: string) => void }) {
   const first = members[0]?.name ?? '';
-  const ideas = [
-    '@所有人 先各自说说你们能帮我做什么',
-    first ? `@${first} 我想做一件事，你先帮我理清楚` : '',
-    '这件事大概要多久？',
-  ].filter(Boolean);
+  const lead = leaderOf(group, members);
+  const ideas = group.mode === 'lead'
+    ? [
+        '帮我把这个需求拆成任务，分工完成并独立验收：',
+        '先调研当前目录结构，规划一下重构步骤再动手',
+        '@所有人 先各自介绍一下你们在这个小队里负责什么',
+      ]
+    : [
+        '@所有人 先各自说说你们能帮我做什么',
+        first ? `@${first} 我想做一件事，你先帮我理清楚` : '',
+        '这件事大概要多久？',
+      ].filter(Boolean);
   return (
     <div className="welcome">
       <div className="welcome-mark"><GroupAvatar group={group} agents={members} size={60} /></div>
       <h2 className="welcome-title">{group.name}</h2>
-      <p className="welcome-sub">{members.map((a) => nameOf(a)).join('、')}。@ 谁谁就接活；不 @ 的话，Kaze 挑最合适的一个人回答；成员说完可以 @ 下一个接着做。</p>
+      <p className="welcome-sub">
+        {group.mode === 'lead'
+          ? `${members.map((a) => nameOf(a)).join('、')}。直接说目标：组长 ${lead?.name ?? '成员'} 只读拆解任务，成员在各自隔离上下文里执行，再由独立验收人逐项把关。@ 某人则直接单独找他。`
+          : `${members.map((a) => nameOf(a)).join('、')}。@ 谁谁就接活；不 @ 的话，Kaze 挑最合适的一个人回答；成员说完可以 @ 下一个接着做。`}
+      </p>
       <div className="suggestions">
         {ideas.map((t, i) => <button key={t} className="suggestion" style={{ animationDelay: `${200 + i * 60}ms` }} onClick={() => onPick(t)}>{t}</button>)}
       </div>

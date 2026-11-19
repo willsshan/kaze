@@ -26,6 +26,7 @@ import type { AgentInfo, Agents } from './agents.ts';
 import { reviewCommand } from './reviewer.ts';
 import type { Changes } from '../workspace/changes.ts';
 import { groupSection, introOf, noticePath, type Groups } from '../group/groups.ts';
+import { plannerSection, reviewerSection, workerSection, type OrchestrateStage, type TaskPlan } from '../group/orchestrator.ts';
 import { clampPerm, SERVER_PERMS, type ServerInfo, type ServerPerm, type Servers } from '../ssh/servers.ts';
 import type { Ssh } from '../ssh/ssh.ts';
 import { serverTools } from '../ssh/tools.ts';
@@ -34,6 +35,13 @@ import type { Databases, DbInfo } from '../databases/databases.ts';
 import type { DbClients } from '../databases/client.ts';
 import { databaseTools } from '../databases/tools.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
+
+/** 只读模式保留的查询/阅读工具（群聊组长规划与独立验收用，物理隔绝写文件和改状态操作） */
+export const READ_ONLY_TOOLS = new Set([
+  'search', 'read_note', 'list_notes', 'web_search', 'fetch_url', 'use_skill',
+  'list_files', 'find_files', 'grep', 'read_file', 'local_read_file',
+  'server_read_file', 'db_schema',
+]);
 
 export type ChatEvent =
   | { type: 'delta'; text: string }
@@ -50,14 +58,18 @@ export type ChatEvent =
   | { type: 'compact'; state: 'start' | 'end'; ok?: boolean }
   /** 当前模型看不了图：model 正在替它看 count 张图 */
   | { type: 'vision'; state: 'start' | 'end'; model: string; count: number }
-  /** 群聊：轮到谁说话（relayFrom：接谁的话；next：后面排着谁） */
-  | { type: 'turn'; speaker: string; relayFrom?: string; next?: string }
+  /** 群聊：轮到谁说话（relayFrom：接谁的话；next：后面排着谁；stage：组长编排阶段） */
+  | { type: 'turn'; speaker: string; relayFrom?: string; next?: string; stage?: OrchestrateStage; stepTitle?: string }
   /** 群聊：没 @ 人，由谁回答、为什么 */
   | { type: 'route'; speaker: string; why: string }
   /** 群聊：这个成员没有补充 */
   | { type: 'pass'; speaker: string }
   /** 群聊：接力到上限，停下来问用户要不要继续 */
   | { type: 'cap'; seq: number; next: string; count: number }
+  /** 群聊编排：组长拆出的任务单（新建或状态更新） */
+  | { type: 'plan'; seq: number; speaker: string; plan: TaskPlan }
+  /** 群聊编排：独立验收结果 */
+  | { type: 'review'; seq: number; speaker: string; stepId: string; stepTitle: string; worker: string; pass: boolean; summary: string; issues: string[]; attempt: number }
   /** 群聊：一行提示（已停止、没人被 @ 等） */
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string }
@@ -70,8 +82,15 @@ export type DisplayMessage = {
   speaker?: string;
   /** 群聊：接谁的话 */
   relayFrom?: string;
-  /** 群聊里的提示：由谁回答 / 没有补充 / 接力到上限 */
-  kind?: 'route' | 'pass' | 'cap';
+  /** 群聊编排：这条发言属于哪个阶段、哪一步 */
+  stage?: OrchestrateStage;
+  stepTitle?: string;
+  /** 群聊里的提示：由谁回答 / 没有补充 / 接力到上限 / 任务单 / 独立验收 */
+  kind?: 'route' | 'pass' | 'cap' | 'plan' | 'review';
+  /** 群聊编排：任务单快照 */
+  plan?: TaskPlan;
+  /** 群聊编排：独立验收记录 */
+  review?: { stepId: string; stepTitle: string; worker: string; pass: boolean; summary: string; issues: string[]; attempt: number };
   /** 接力到上限：下一个是谁；done 表示用户已经选过继续或先到这里 */
   next?: string;
   done?: string;
@@ -90,7 +109,7 @@ export type DisplayMessage = {
 
 /** persisted：Agent 消息里已落库的条数；dbSeq：库里下一条消息的序号。 */
 type Live = {
-  agent: Agent; persisted: number; dbSeq: number; day: string; emit: (e: ChatEvent) => void;
+  agent: Agent; persisted: number; dbSeq: number; day: string; readOnly: boolean; emit: (e: ChatEvent) => void;
   /** 定时任务在跑、用户不在场：需要确认的操作一律不做 */
   unattended: boolean;
   /** 定时任务这一次运行：授权单上允许的照做，别的拦下记在 blocked 里 */
@@ -122,6 +141,8 @@ function commandDir(workspace: Workspace | null, cwd: string): string | null {
 
 /** hidden：群聊成员背后的对话，不起标题、不单独复盘（群聊话题统一复盘） */
 export type ChatOptions = { unattended?: boolean; purpose?: 'chat' | 'cron'; hidden?: boolean; task?: TaskRun;
+  /** 只读模式：只保留查询/阅读工具，不让改文件和执行写命令（群聊组长规划与独立验收用） */
+  readOnly?: boolean;
   /** 这句话带的图片 */
   images?: ImageContent[] };
 
@@ -161,9 +182,9 @@ export class Runtime {
     for (const [id, l] of this.live) if (!l.agent.state.isStreaming) this.live.delete(id);
   }
 
-  private get(sessionId: string): Live {
+  private get(sessionId: string, readOnly = false): Live {
     const existing = this.live.get(sessionId);
-    if (existing) return existing;
+    if (existing && existing.readOnly === readOnly) return existing;
     const session = this.store.getSession(sessionId);
     const stored = this.store.loadMessages(sessionId);
     // 库里第一条系统消息是旧版本的提示词和工具清单，每次加载都换成当前的，
@@ -178,7 +199,7 @@ export class Runtime {
     // 这个对话属于哪个 Agent：用它的人格、记忆和近况；「关于我」大家共享
     const agentInfo = this.agentOf(session?.agentId);
     const memory = this.memoryOf(agentInfo);
-    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, emit: () => {}, unattended: false, referenced: new Set(), said: [], autoAllowed: new Set() };
+    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, readOnly, emit: () => {}, unattended: false, referenced: new Set(), said: [], autoAllowed: new Set() };
     for (const m of stored) {
       if (m.role !== 'user') continue;
       const t = stripTime(textOf(m.content));
@@ -287,6 +308,7 @@ export class Runtime {
         unattended: () => live.unattended,
       }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
+    const activeTools = readOnly ? tools.filter((t) => READ_ONLY_TOOLS.has(t.name)) : tools;
     const model = this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null);
     const agent = new Agent({
       initialState: {
@@ -295,7 +317,7 @@ export class Runtime {
           vaultConnected: !!this.deps.notes.vault,
           webSearch: !!webSearchKey(),
           skills: skills.map((s) => ({ name: s.name, description: s.description })),
-          mcp: this.deps.mcp?.connectedNames(),
+          mcp: readOnly ? undefined : this.deps.mcp?.connectedNames(),
           workspace: session?.workspace
             ? workspace
               ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace) }
@@ -307,10 +329,11 @@ export class Runtime {
             : undefined,
           databases: dbs.map((d) => ({ name: d.name, kind: d.kind, version: d.version, env: d.env, perm: this.dbPerm(sessionId, d), database: d.database })),
           dbBound: session?.db ? (boundDb ? 'ok' : 'missing') : undefined,
-          group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo) ?? undefined : undefined,
+          group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo, session.title) ?? undefined : undefined,
           memoryOff,
+          readOnly,
         }, memoryOff ? personaOnly(memory) : this.snapshot(sessionId, day, memory, project)),
-        tools,
+        tools: activeTools,
         model,
         thinkingLevel: this.gateway.clampThinking(model, (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel),
       },
@@ -357,8 +380,8 @@ export class Runtime {
     return snap;
   }
 
-  /** 群聊成员背后的对话：系统提示词里的「群聊」一节 */
-  private groupPrompt(topicId: string, me: AgentInfo | undefined): string | null {
+  /** 群聊成员背后的对话：普通群聊用 groupSection，组长编排的规划/执行/验收子会话各自用专用规矩 */
+  private groupPrompt(topicId: string, me: AgentInfo | undefined, sessionTitle = ''): string | null {
     const topic = this.store.getSession(topicId);
     const group = topic && this.deps.groups?.get(topic.agentId);
     if (!group || !me || !this.deps.agents) return null;
@@ -373,7 +396,11 @@ export class Runtime {
       }
       return [{ id: a.id, name: a.name, role: a.role, intro }];
     });
-    return groupSection({ group, me, members, noticePath: this.deps.notes.vault ? noticePath(group.folder) : null });
+    const opts = { group, me, members, noticePath: this.deps.notes.vault ? noticePath(group.folder) : null };
+    if (sessionTitle.startsWith('[plan:')) return plannerSection(opts);
+    if (sessionTitle.startsWith('[task:')) return workerSection(opts);
+    if (sessionTitle.startsWith('[review:')) return reviewerSection(opts);
+    return groupSection(opts);
   }
 
   /** Agent 翻以前的对话时能翻哪些：它自己的，和它所在的群 */
@@ -396,7 +423,7 @@ export class Runtime {
     if (!session) throw new Error('会话不存在');
     const stale = this.live.get(sessionId);
     if (stale && !stale.agent.state.isStreaming && stale.day !== dayKey()) this.live.delete(sessionId);
-    const live = this.get(sessionId);
+    const live = this.get(sessionId, !!opts.readOnly);
     const { agent } = live;
     // 刚点了停止马上又发：上一轮还在收尾（结束命令、保存），稍等它停下
     if (agent.state.isStreaming && live.turn?.signal.aborted) await Promise.race([agent.waitForIdle(), new Promise((r) => setTimeout(r, 5_000))]);

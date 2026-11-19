@@ -33,7 +33,7 @@ Most AI assistants keep their "memory" on someone else's server. You can't see w
 | **Images** | Paste a screenshot, drag an image into the input box, or pick one with "+". Models that can see images look at it directly. For models that can't (such as DeepSeek V4 Pro), a vision model from the same provider (DeepSeek V4.1 Flash) looks first and transcribes everything in the image, so the main model answers from that instead of guessing. Works in group chats too |
 | **Memory** | Three layers of always-on memory: "About me", "Memory" and "Daily notes". After a chat, a background review writes down what's worth keeping |
 | **Multiple agents** | For example a life assistant, a work buddy and a writing partner, switched from the top of the sidebar. Each has its own name, avatar, persona, memory, chats and scheduled tasks, and can't see the others' memory. "About me" is shared, so you only introduce yourself once. Export an agent as a character card (`.kaze` file) and import it on another computer |
-| **Group chat** | Put several agents in a group (for example a product team: product manager, designer, engineer). @mention someone to hand them the task; without a mention, the best fit answers. Members see each other's messages and can @ the next person to keep going, up to a relay limit you set. A group notice records what the group has decided |
+| **Group chat** | Put several agents in a group (such as Product Team, Writing Studio, or Dev Squad). @mention someone to hand them a task; without a mention, either auto-pick the best fit or switch to **Lead orchestration** mode: the lead plans read-only into steps with acceptance criteria, workers execute in isolated contexts, an independent read-only reviewer (never the step's own worker) verifies and requests rework if needed, and the lead summarizes the final delivery. Also supports @mention relays with a configurable cap and a shared group notice |
 | **Notes** | Full-text search across your notes (with Chinese word segmentation). Read, write and edit notes; edits need your approval and all of them go into the change log, where they can be undone |
 | **Global search** | <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> searches questions and answers across every chat, jumps straight to the message, and steps through each hit |
 | **Use your computer** | No plugins or setup: in any chat, ask Kaze to find files, read them (including Word, PDF and Excel), edit them, or run commands. It asks before changing files, every change can be undone, and it stays away from places that hold passwords, keys and browser data |
@@ -128,7 +128,8 @@ The core runs in an Electron utilityProcess, listens only on `127.0.0.1` and req
 - [x] Multiple agents (each with its own persona, memory, chats and scheduled tasks)
 - [x] Character cards: export an agent to a file and import it on another computer
 - [x] Group chat: agents working together (@mentions, automatic pick, relays, group notice)
-- [ ] Group chat v2: a lead who splits work across members, brainstorming, group scheduled tasks
+- [x] Group orchestration: read-only lead planning, isolated worker contexts, independent read-only review and rework
+- [ ] More group chat v2 features: brainstorming, group scheduled tasks
 - [x] Work in a folder (read and write files, run commands) with approval modes
 - [x] Use your computer without picking a folder (find, read and write files, run commands)
 - [x] Servers over SSH: permission levels, red-line confirmation, masking, backups and undo, activity log

@@ -70,12 +70,21 @@ export const ROLE_TEMPLATES: { key: string; name: string; role: string; avatar: 
     key: 'proofreader', name: '小校', role: '校对', avatar: '🔍', color: '#4f7a9a', intro: '查事实、错字和逻辑漏洞，专门挑毛病',
     style: ['逐句查事实、数字、错别字和前后矛盾，列出位置和改法。', '你的职责就是挑毛病：没找到问题时才说没问题，不要客套。', '只指出问题和建议，不替作者重写整段。'],
   },
+  {
+    key: 'lead', name: '小架', role: '技术负责人', avatar: '🗂️', color: '#5b67a2', intro: '拆需求、定方案、分派子任务并把控交付标准',
+    style: ['先调研现状再拆任务，每步写清交付物和验收标准。', '只做规划和把关，不自己下场抢写代码；尊重独立验收人的意见。', '最后用几句话汇总交付结果和遗留风险。'],
+  },
+  {
+    key: 'reviewer', name: '小审', role: '代码审查员', avatar: '🛡️', color: '#8f5b4a', intro: '独立验收代码、文档与方案，专门查漏洞、边界和遗漏',
+    style: ['只查不改，优先直接读实际文件核实，不轻信口头汇报。', '严格对照验收标准找硬伤、边界情况和安全隐患，不客套不放水。', '给出可执行的问题清单和修改方向，确认达标再放行。'],
+  },
 ];
 
 /** 群模板：一键建群，缺的成员按角色模板一起建好 */
-export const GROUP_TEMPLATES: { key: string; name: string; intro: string; goal: string; roles: string[] }[] = [
+export const GROUP_TEMPLATES: { key: string; name: string; intro: string; goal: string; roles: string[]; mode?: 'auto' | 'mention' | 'all' | 'lead' }[] = [
   { key: 'product', name: '产品小组', intro: '产品经理、设计师、工程师：从一句需求到需求文档和原型', goal: '把想法变成需求文档和可以点的原型', roles: ['pm', 'designer', 'engineer'] },
   { key: 'writing', name: '写作工作室', intro: '选题编辑、作者、校对：从选题到改好的稿子', goal: '从选题到一篇改好的稿子', roles: ['editor', 'writer', 'proofreader'] },
+  { key: 'dev', name: '开发小队', intro: '技术负责人、工程师、审查员：组长只读拆任务，成员隔离执行，独立验收把关', goal: '按规划拆解、实现并独立验收代码改动', roles: ['lead', 'engineer', 'reviewer'], mode: 'lead' },
 ];
 
 /** 按模板（或空白）生成人格文件的内容 */

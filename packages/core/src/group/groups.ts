@@ -9,9 +9,9 @@ import { KAZE_AREA } from '../vault/vault.ts';
 import type { AgentInfo } from '../agent/agents.ts';
 import type { GroupMessage } from '../store.ts';
 
-/** 没 @ 人时谁回答：挑一个最合适的 / 只回应 @ 的 / 所有人 */
-export type GroupMode = 'auto' | 'mention' | 'all';
-export const GROUP_MODES: GroupMode[] = ['auto', 'mention', 'all'];
+/** 没 @ 人时谁回答：挑一个最合适的 / 只回应 @ 的 / 所有人 / 组长拆任务（只读规划→隔离执行→独立验收） */
+export type GroupMode = 'auto' | 'mention' | 'all' | 'lead';
+export const GROUP_MODES: GroupMode[] = ['auto', 'mention', 'all', 'lead'];
 
 export type GroupInfo = {
   id: string; name: string;
@@ -24,6 +24,10 @@ export type GroupInfo = {
   mode: GroupMode;
   /** 一条消息最多接力几次 */
   relayCap: number;
+  /** 组长拆任务模式下的组长 Agent id；null 默认群里第一位成员 */
+  leader: string | null;
+  /** 组长拆任务模式下的默认独立验收人 Agent id；null 自动挑选非执行成员 */
+  reviewer: string | null;
   createdAt: number;
 };
 
@@ -41,6 +45,10 @@ ALTER TABLE sessions ADD COLUMN parent_id TEXT;
 ALTER TABLE sessions ADD COLUMN seen_upto INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX sessions_parent ON sessions(parent_id);
 ALTER TABLE agents ADD COLUMN role TEXT NOT NULL DEFAULT '';`;
+
+/** 群聊第二版：组长拆任务编排（组长与默认独立验收人） */
+export const GROUPS_V2_MIGRATION = `ALTER TABLE groups ADD COLUMN leader TEXT;
+ALTER TABLE groups ADD COLUMN reviewer TEXT;`;
 
 export class GroupError extends Error {}
 
@@ -62,10 +70,11 @@ function checkName(raw: string): string {
   return name;
 }
 
-type Row = { id: string; name: string; members: string; folder: string; workspace: string | null; mode: string; relay_cap: number; created_at: number };
+type Row = { id: string; name: string; members: string; folder: string; workspace: string | null; mode: string; relay_cap: number; leader?: string | null; reviewer?: string | null; created_at: number };
 const toGroup = (r: Row): GroupInfo => ({
   id: r.id, name: r.name, members: JSON.parse(r.members) as string[], folder: r.folder, workspace: r.workspace,
-  mode: (GROUP_MODES as string[]).includes(r.mode) ? (r.mode as GroupMode) : 'auto', relayCap: r.relay_cap, createdAt: r.created_at,
+  mode: (GROUP_MODES as string[]).includes(r.mode) ? (r.mode as GroupMode) : 'auto', relayCap: r.relay_cap,
+  leader: r.leader ?? null, reviewer: r.reviewer ?? null, createdAt: r.created_at,
 });
 
 export class Groups {
@@ -85,25 +94,31 @@ export class Groups {
     return this.list().filter((g) => g.members.includes(agentId));
   }
 
-  create(input: { name: string; members: string[]; workspace?: string | null; mode?: GroupMode }, folderUsed: (folder: string) => boolean = () => false): GroupInfo {
+  create(
+    input: { name: string; members: string[]; workspace?: string | null; mode?: GroupMode; leader?: string | null; reviewer?: string | null },
+    folderUsed: (folder: string) => boolean = () => false,
+  ): GroupInfo {
     const name = checkName(input.name);
     const taken = this.list();
     if (taken.some((g) => g.name.toLowerCase() === name.toLowerCase())) throw new GroupError(`已经有一个叫「${name}」的群了`);
     const members = [...new Set(input.members)];
     if (members.length < 2) throw new GroupError('群里至少要有 2 个成员');
+    const mode = input.mode && GROUP_MODES.includes(input.mode) ? input.mode : 'auto';
+    const leader = input.leader && members.includes(input.leader) ? input.leader : null;
+    const reviewer = input.reviewer && members.includes(input.reviewer) ? input.reviewer : null;
     let folder = name;
     for (let i = 2; taken.some((g) => g.folder.toLowerCase() === folder.toLowerCase()) || folderUsed(folder); i++) folder = `${name} ${i}`;
     const g: GroupInfo = {
       id: GROUP_PREFIX + randomUUID().slice(0, 8), name, members, folder, workspace: input.workspace ?? null,
-      mode: input.mode ?? 'auto', relayCap: RELAY_CAP.default, createdAt: Date.now(),
+      mode, relayCap: RELAY_CAP.default, leader, reviewer, createdAt: Date.now(),
     };
     this.db
-      .prepare('INSERT INTO groups (id, name, members, folder, workspace, mode, relay_cap, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(g.id, g.name, JSON.stringify(g.members), g.folder, g.workspace, g.mode, g.relayCap, g.createdAt);
+      .prepare('INSERT INTO groups (id, name, members, folder, workspace, mode, relay_cap, leader, reviewer, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(g.id, g.name, JSON.stringify(g.members), g.folder, g.workspace, g.mode, g.relayCap, g.leader, g.reviewer, g.createdAt);
     return g;
   }
 
-  update(id: string, patch: { name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number }): GroupInfo {
+  update(id: string, patch: { name?: string; members?: string[]; workspace?: string | null; mode?: GroupMode; relayCap?: number; leader?: string | null; reviewer?: string | null }): GroupInfo {
     const cur = this.get(id);
     if (!cur) throw new GroupError('没有这个群');
     const next = { ...cur };
@@ -121,9 +136,20 @@ export class Groups {
       next.mode = patch.mode;
     }
     if (patch.relayCap !== undefined) next.relayCap = Math.min(RELAY_CAP.max, Math.max(RELAY_CAP.min, Math.round(patch.relayCap)));
+    if (patch.leader !== undefined) {
+      if (patch.leader !== null && !next.members.includes(patch.leader)) throw new GroupError('组长必须是群里的成员');
+      next.leader = patch.leader;
+    }
+    if (patch.reviewer !== undefined) {
+      if (patch.reviewer !== null && !next.members.includes(patch.reviewer)) throw new GroupError('验收人必须是群里的成员');
+      next.reviewer = patch.reviewer;
+    }
+    // 成员被移出时自动清掉失效的组长或验收人指定
+    if (next.leader && !next.members.includes(next.leader)) next.leader = null;
+    if (next.reviewer && !next.members.includes(next.reviewer)) next.reviewer = null;
     this.db
-      .prepare('UPDATE groups SET name = ?, members = ?, workspace = ?, mode = ?, relay_cap = ? WHERE id = ?')
-      .run(next.name, JSON.stringify(next.members), next.workspace, next.mode, next.relayCap, id);
+      .prepare('UPDATE groups SET name = ?, members = ?, workspace = ?, mode = ?, relay_cap = ?, leader = ?, reviewer = ? WHERE id = ?')
+      .run(next.name, JSON.stringify(next.members), next.workspace, next.mode, next.relayCap, next.leader, next.reviewer, id);
     return next;
   }
 
@@ -134,7 +160,10 @@ export class Groups {
   /** Agent 被删了：从所有群里移出；只剩不到 2 个人的群也留着，用户可以再拉人 */
   dropMember(agentId: string) {
     for (const g of this.of(agentId)) {
-      this.db.prepare('UPDATE groups SET members = ? WHERE id = ?').run(JSON.stringify(g.members.filter((m) => m !== agentId)), g.id);
+      const members = g.members.filter((m) => m !== agentId);
+      const leader = g.leader === agentId ? null : g.leader;
+      const reviewer = g.reviewer === agentId ? null : g.reviewer;
+      this.db.prepare('UPDATE groups SET members = ?, leader = ?, reviewer = ? WHERE id = ?').run(JSON.stringify(members), leader, reviewer, g.id);
     }
   }
 }

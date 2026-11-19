@@ -8,23 +8,26 @@ import { Journal } from '../src/vault/journal.ts';
 import type { Notes } from '../src/vault/notes.ts';
 import { MemoryService } from '../src/memory/memory.ts';
 import { Agents, DEFAULT_AGENT } from '../src/agent/agents.ts';
+import { buildSystemPrompt } from '../src/agent/prompt.ts';
 import { Groups, groupSection, isPass, parseMentions, renderDelta } from '../src/group/groups.ts';
+import { formatActivitySummary, parsePlan, parseVerdict, pickLeader, pickReviewer } from '../src/group/orchestrator.ts';
 import { GroupChat } from '../src/group/chat.ts';
-import type { ChatEvent, DisplayMessage, Runtime } from '../src/agent/runtime.ts';
+import { READ_ONLY_TOOLS, type ChatEvent, type ChatOptions, type DisplayMessage, type Runtime } from '../src/agent/runtime.ts';
 import type { ModelGateway } from '../src/llm/gateway.ts';
 import { Background } from '../src/memory/background.ts';
 
-/** 假的 Runtime：每个成员（按名字）按顺序说预先写好的话，记下每次发给它的消息 */
+/** 假的 Runtime：每个成员（按名字）按顺序说预先写好的话，记下每次发给它的消息与隔离/只读标记 */
 function fakeRuntime(store: Store, agents: Agents, memory: MemoryService, script: Record<string, string[]>) {
-  const prompts: { agent: string; text: string }[] = [];
+  const prompts: { agent: string; sessionId: string; title: string; text: string; readOnly: boolean }[] = [];
   const said = new Map<string, DisplayMessage[]>();
   const rt = {
     prompts,
-    onSpeak: null as null | ((agent: string) => void),
-    async chat(id: string, text: string, emit: (e: ChatEvent) => void) {
-      const agent = store.getSession(id)!.agentId;
-      prompts.push({ agent, text });
-      rt.onSpeak?.(agent);
+    onSpeak: null as null | ((agent: string, title: string) => void),
+    async chat(id: string, text: string, emit: (e: ChatEvent) => void, opts: ChatOptions = {}) {
+      const s = store.getSession(id)!;
+      const agent = s.agentId;
+      prompts.push({ agent, sessionId: id, title: s.title, text, readOnly: !!opts.readOnly });
+      rt.onSpeak?.(agent, s.title);
       const reply = script[agents.get(agent)!.name]?.shift() ?? '没有补充';
       emit({ type: 'delta', text: reply });
       said.set(id, [...(said.get(id) ?? []), { role: 'user', text }, { role: 'assistant', text: reply, usage: { input: 10, cacheRead: 0, output: 5, costUsd: 0.001 } }]);
@@ -243,5 +246,275 @@ describe('群聊', () => {
     expect(all.sessions.map((s) => s.id).sort()).toEqual([topic, own].sort());
     expect(all.sessions.find((s) => s.id === topic)!.hits[0].snippet.map((x) => x.text).join('')).toContain('小产（产品经理）');
     expect(store.searchMessages('预算功能', 5, undefined, [g.members[0], g.id]).map((h) => h.sessionId)).toEqual([topic]);
+  });
+});
+
+describe('群聊第二版：组长拆任务编排（只读规划 → 隔离执行 → 独立验收）', () => {
+  it('选组长与独立验收人：严格保证选手与裁判分离；只读白名单不含写工具', () => {
+    const members = [
+      { id: 'l', name: '小架', role: '技术负责人' },
+      { id: 'e', name: '小工', role: '工程师' },
+      { id: 'r', name: '小审', role: '代码审查员' },
+    ];
+    expect(pickLeader({ leader: null }, members).id).toBe('l');
+    expect(pickLeader({ leader: 'e' }, members).id).toBe('e');
+    // 自动优先选职位偏审查/校对/测试且不是执行者的成员
+    expect(pickReviewer({ reviewer: null }, members, 'l', 'e')?.id).toBe('r');
+    // 如果小审自己当执行者，自动换别的人验收，绝不自己验自己
+    expect(pickReviewer({ reviewer: 'r' }, members, 'l', 'r')?.id).toBe('e');
+    // 2 人群：组长规划、小工执行时，由只读组长担任验收人
+    const pair = members.slice(0, 2);
+    expect(pickReviewer({ reviewer: null }, pair, 'l', 'e')?.id).toBe('l');
+    expect(pickReviewer({ reviewer: null }, pair, 'l', 'l')?.id).toBe('e');
+
+    for (const mutating of ['write_file', 'edit_file', 'run_command', 'write_note', 'edit_note', 'memory', 'skill', 'server_run', 'db_query']) {
+      expect(READ_ONLY_TOOLS.has(mutating)).toBe(false);
+    }
+    for (const ro of ['read_file', 'grep', 'find_files', 'list_files', 'read_note', 'search']) {
+      expect(READ_ONLY_TOOLS.has(ro)).toBe(true);
+    }
+  });
+
+  it('解析任务单与验收结论：支持 JSON 代码块、限制上限、过滤非法依赖、简单回答平稳退化', () => {
+    const members = [
+      { id: 'l', name: '小架', role: '技术负责人' },
+      { id: 'e', name: '小工', role: '工程师' },
+      { id: 'r', name: '小审', role: '代码审查员' },
+    ];
+    const direct = parsePlan('```json\n{"direct":true,"reply":"这个直接改配置就行"}\n```', members, members[0]);
+    expect(direct).toEqual({ kind: 'direct', reply: '这个直接改配置就行' });
+
+    const plan = parsePlan(
+      '```json\n{"goal":"加导出按钮","steps":[{"id":"s1","title":"写接口","assignee":"小工","task":"新增 /export","criteria":["返回 CSV"],"dependsOn":["s2"]},{"id":"s2","title":"接界面","assignee":"未知人","task":"工具栏加按钮","dependsOn":["s1","nope"]}]}\n```',
+      members,
+      members[0],
+    );
+    expect(plan.kind).toBe('plan');
+    if (plan.kind === 'plan') {
+      expect(plan.steps).toHaveLength(2);
+      expect(plan.steps[0].dependsOn).toEqual([]);
+      expect(plan.steps[1].dependsOn).toEqual(['s1']);
+      expect(plan.steps[1].assignee).toBe('e');
+      expect(plan.steps[1].criteria.length).toBeGreaterThan(0);
+    }
+
+    expect(parseVerdict('```json\n{"pass":false,"summary":"缺少空值检查","issues":["foo.ts 没处理 null"]}\n```')).toEqual({
+      pass: false, summary: '缺少空值检查', issues: ['foo.ts 没处理 null'],
+    });
+    // 多轮工具调用拼接后的回复：前文有旁白和代码里的 { ... }，末尾才是结论 JSON，必须能准确抽出来
+    const multiTurnVerdict =
+      '我来验收。先看实际文件里的 `import { sum, average } from "./math.mjs"`。\n\n' +
+      '核对结果：测试全部通过，没有问题。\n\n```json\n{"pass":true,"summary":"代码与 5 项单测全部核实通过","issues":[]}\n```';
+    expect(parseVerdict(multiTurnVerdict)).toEqual({ pass: true, summary: '代码与 5 项单测全部核实通过', issues: [] });
+    const bareMultiTurn = '先看 `{ a: 1 }` 结构，检查完毕：{"pass":false,"summary":"漏了空数组","issues":["补 average([]) 用例"]}';
+    expect(parseVerdict(bareMultiTurn)).toEqual({ pass: false, summary: '漏了空数组', issues: ['补 average([]) 用例'] });
+    expect(parseVerdict('未通过：缺少边界测试').pass).toBe(false);
+    expect(parseVerdict('全部核查通过').pass).toBe(true);
+
+    // 命令执行活动简报会带上真实输出片段，供只读验收人核对
+    const act = formatActivitySummary([{ kind: 'command', id: '1', command: 'node --test', output: '# tests 5\n# pass 5\n# fail 0', exitCode: 0, status: 'done' }]);
+    expect(act).toContain('退出码 0');
+    expect(act).toContain('# pass 5');
+
+    // 只读模式的系统提示词不能诱导模型去调用 run_command / edit_file / write_file
+    const roPrompt = buildSystemPrompt({
+      vaultConnected: true,
+      webSearch: false,
+      workspace: { root: '/tmp/p', name: 'p', shell: 'zsh' },
+      readOnly: true,
+    });
+    expect(roPrompt).toContain('只读');
+    expect(roPrompt).not.toContain('run_command');
+    expect(roPrompt).not.toContain('edit_file');
+    expect(roPrompt).not.toContain('write_file');
+  });
+
+  it('完整编排流程：只读规划 → 多步隔离上下文执行（按依赖传产出）→ 独立只读验收 → 组长汇总', async () => {
+    const planJson = JSON.stringify({
+      goal: '实现导出功能',
+      steps: [
+        { id: 's1', title: '后端接口', assignee: '小工', task: '实现导出接口', criteria: ['返回 200', '带中文表头'], dependsOn: [] },
+        { id: 's2', title: '文案说明', assignee: '小设', task: '写界面提示文案', criteria: ['简洁清晰'], dependsOn: ['s1'] },
+      ],
+    });
+    const env = setup({
+      小架: [
+        `\`\`\`json\n${planJson}\n\`\`\``,
+        '两步均已通过独立验收，导出接口与界面文案已就绪。',
+      ],
+      小工: ['已实现 /export 接口，输出带中文表头的 CSV。'],
+      小设: ['已写好按钮文案「导出表格」与空数据提示。'],
+      小审: [
+        '{"pass":true,"summary":"接口和表头都已核实","issues":[]}',
+        '{"pass":true,"summary":"文案简洁无遗漏","issues":[]}',
+      ],
+    });
+    // 创建 4 人开发小队（组长小架 + 执行者小工/小设 + 独立验收人小审）
+    const { group } = env.chat.createGroup({ name: '开发小队', roles: ['lead', 'engineer', 'designer', 'reviewer'], mode: 'lead' });
+    const topic = env.store.createSession(group.id, '新话题').id;
+    const events: ChatEvent[] = [];
+    await env.chat.send(topic, '给列表加一个导出功能', (e) => events.push(e));
+
+    // 校验 6 次模型调用顺序与只读/隔离边界：规划(只读) → s1执行(读写) → s1验收(只读) → s2执行(读写) → s2验收(只读) → 汇总(只读)
+    expect(env.runtime.prompts.map((p) => [env.agents.get(p.agent)!.name, p.readOnly])).toEqual([
+      ['小架', true],
+      ['小工', false],
+      ['小审', true],
+      ['小设', false],
+      ['小审', true],
+      ['小架', true],
+    ]);
+    // 规划、各子任务、各验收都在各自独立子会话里运行（上下文隔离）
+    const [pPlan, pWork1, pRev1, pWork2, pRev2, pSum] = env.runtime.prompts;
+    expect(pPlan.title).toMatch(/^\[plan:/);
+    expect(pWork1.title).toMatch(/^\[task:.*:s1\]/);
+    expect(pWork2.title).toMatch(/^\[task:.*:s2\]/);
+    expect(pWork1.sessionId).not.toBe(pWork2.sessionId);
+    expect(pRev1.sessionId).not.toBe(pRev2.sessionId);
+    expect(pSum.sessionId).toBe(pPlan.sessionId);
+    // s2 依赖 s1，只收到 s1 产出；验收人明确收到执行者汇报与验收标准
+    expect(pWork2.text).toContain('实现导出接口'.slice(0, 4));
+    expect(pWork2.text).toContain('已实现 /export 接口');
+    expect(pRev1.text).toContain('返回 200');
+    expect(pRev1.text).toContain('已实现 /export 接口');
+
+    // 持久化与 display() 正确还原任务单卡片、验收卡片和各阶段发言
+    const shown = env.chat.display(topic);
+    const planCard = shown.find((m) => m.kind === 'plan')!;
+    expect(planCard.plan).toMatchObject({ goal: '实现导出功能', status: 'done' });
+    expect(planCard.plan!.steps.map((s) => s.status)).toEqual(['passed', 'passed']);
+    expect(shown.filter((m) => m.kind === 'review').map((m) => m.review!.pass)).toEqual([true, true]);
+    expect(shown.at(-1)).toMatchObject({ role: 'assistant', stage: 'summary', text: '两步均已通过独立验收，导出接口与界面文案已就绪。' });
+
+    // 在 lead 群里显式 @ 某人时，走直接对话不触发编排，且不与隔离任务子会话冲突
+    await env.chat.send(topic, '@小工 问你一个细节', () => {});
+    const lastPrompt = env.runtime.prompts.at(-1)!;
+    expect(lastPrompt.title).toBe('群聊「开发小队」');
+    expect(lastPrompt.sessionId).not.toBe(pWork1.sessionId);
+  });
+
+  it('独立验收打回返工：在同一个子任务隔离会话里定向修改并复验，超过返工上限不死循环', async () => {
+    const planJson = JSON.stringify({
+      goal: '修复解析 Bug',
+      steps: [
+        { id: 's1', title: '修 parse', assignee: '小工', task: '空字符串返回 null', criteria: ['处理空串', '补单测'], dependsOn: [] },
+        { id: 's2', title: '补文档', assignee: '小工', task: '更新 README', criteria: ['写出示例'], dependsOn: [] },
+      ],
+    });
+    const env = setup({
+      小架: [
+        `\`\`\`json\n${planJson}\n\`\`\``,
+        's1 返工后通过，s2 仍缺示例待确认。',
+      ],
+      小工: [
+        '改好了 parse。',
+        '已补上空字符串单测并通过。',
+        '加了一句说明。',
+        '又补了一行，还是没放示例代码。',
+      ],
+      小审: [
+        '{"pass":false,"summary":"缺少单测","issues":["没有补充空字符串单测"]}',
+        '{"pass":true,"summary":"返工后测试齐全","issues":[]}',
+        '{"pass":false,"summary":"缺少示例","issues":["README 缺少使用示例"]}',
+        '{"pass":false,"summary":"依然没有示例代码","issues":["请附上代码块示例"]}',
+      ],
+    });
+    const { group } = env.chat.createGroup({ name: '开发小队', roles: ['lead', 'engineer', 'reviewer'], mode: 'lead' });
+    const topic = env.store.createSession(group.id, '新话题').id;
+    await env.chat.send(topic, '修一下 parse 并补文档', () => {});
+
+    // s1：执行 → 验收打回 → 同会话返工 → 复验通过
+    const s1Works = env.runtime.prompts.filter((p) => p.title.includes(':s1]') && p.title.startsWith('[task:'));
+    expect(s1Works).toHaveLength(2);
+    expect(s1Works[0].sessionId).toBe(s1Works[1].sessionId);
+    expect(s1Works[1].text).toContain('没有补充空字符串单测');
+
+    // s2：执行 → 打回 → 返工 1 次 → 仍未通过 → 标 failed 并结束（不死循环）
+    const s2Works = env.runtime.prompts.filter((p) => p.title.includes(':s2]') && p.title.startsWith('[task:'));
+    expect(s2Works).toHaveLength(2);
+    const plan = env.chat.display(topic).find((m) => m.kind === 'plan')!.plan!;
+    expect(plan.status).toBe('partial');
+    expect(plan.steps.map((s) => [s.status, s.reworks])).toEqual([['passed', 1], ['failed', 1]]);
+  });
+
+  it('简单问题平稳退化 + 中途停止 + 移除成员自动清理组长与验收人', async () => {
+    const env = setup({
+      小架: [
+        '{"direct":true,"reply":"当前版本是 0.0.27。"}',
+        JSON.stringify({ goal: '大改', steps: [{ id: 's1', title: '第一步', assignee: '小工', task: '做一步', criteria: ['做完'] }, { id: 's2', title: '第二步', assignee: '小工', task: '做二步', criteria: ['做完'] }] }),
+      ],
+      小工: ['第一步做完了'],
+    });
+    const { group } = env.chat.createGroup({ name: '开发小队', roles: ['lead', 'engineer', 'reviewer'], mode: 'lead' });
+    const [leadId, engId, revId] = group.members;
+    const topic = env.store.createSession(group.id, '新话题').id;
+
+    // 简单问答直接回答，不生成任务单卡片
+    await env.chat.send(topic, '现在是什么版本？', () => {});
+    expect(env.chat.display(topic).some((m) => m.kind === 'plan')).toBe(false);
+    expect(env.chat.display(topic).at(-1)).toMatchObject({ role: 'assistant', speaker: leadId, text: '当前版本是 0.0.27。' });
+
+    // 中途停止：执行第一步时按停止，后续验收与第二步都不再跑
+    env.runtime.onSpeak = (_agent, title) => {
+      if (title.startsWith('[task:')) env.chat.abort(topic);
+    };
+    await env.chat.send(topic, '做一个大改造', () => {});
+    const plan = env.chat.display(topic).find((m) => m.kind === 'plan')!.plan!;
+    expect(plan.status).toBe('stopped');
+    expect(plan.steps.every((s) => s.status === 'stopped')).toBe(true);
+
+    // 指定组长与验收人后，移出或删除该成员会自动重置为 null
+    env.groups.update(group.id, { leader: engId, reviewer: revId });
+    expect(env.groups.get(group.id)).toMatchObject({ leader: engId, reviewer: revId });
+    env.groups.dropMember(revId);
+    expect(env.groups.get(group.id)).toMatchObject({ leader: engId, reviewer: null });
+  });
+
+  it('模型报错（如 402 余额不足）绝不误判为验收通过，且致命错误立即中止后续步骤', async () => {
+    const planJson = JSON.stringify({
+      goal: '两步任务',
+      steps: [
+        { id: 's1', title: '第一步', assignee: '小工', task: '做一步', criteria: ['达标'] },
+        { id: 's2', title: '第二步', assignee: '小工', task: '做二步', criteria: ['达标'] },
+      ],
+    });
+    const env = setup({
+      小架: [`\`\`\`json\n${planJson}\n\`\`\``],
+      小工: ['第一步做好了'],
+      小审: ['__ERROR__402: Insufficient Balance'],
+    });
+    // 模拟真实 Runtime：模型出错时会 emit error 并在 displayMessages 里留下「（出错了：…）」
+    const origChat = env.runtime.chat.bind(env.runtime);
+    env.runtime.chat = async (id, text, emit, opts) => {
+      const s = env.store.getSession(id)!;
+      const name = env.agents.get(s.agentId)!.name;
+      if (name === '小审') {
+        env.runtime.prompts.push({ agent: s.agentId, sessionId: id, title: s.title, text, readOnly: !!opts?.readOnly });
+        emit({ type: 'error', message: '402: Insufficient Balance' });
+        emit({ type: 'done' });
+        return;
+      }
+      return origChat(id, text, emit, opts);
+    };
+    const origDisplay = env.runtime.displayMessages.bind(env.runtime);
+    env.runtime.displayMessages = (id) => {
+      const s = env.store.getSession(id);
+      if (s && env.agents.get(s.agentId)?.name === '小审') {
+        return [{ role: 'user', text: 'x' }, { role: 'assistant', text: '（出错了：402: Insufficient Balance）' }];
+      }
+      return origDisplay(id);
+    };
+
+    const { group } = env.chat.createGroup({ name: '开发小队', roles: ['lead', 'engineer', 'reviewer'], mode: 'lead' });
+    const topic = env.store.createSession(group.id, '新话题').id;
+    await env.chat.send(topic, '做两步任务', () => {});
+
+    const plan = env.chat.display(topic).find((m) => m.kind === 'plan')!.plan!;
+    expect(plan.status).toBe('partial');
+    expect(plan.steps[0].status).toBe('failed');
+    expect(plan.steps[0].verdict).toContain('402');
+    // 致命余额错误后，s2 不应继续消耗调用，直接标 stopped
+    expect(plan.steps[1].status).toBe('stopped');
+    expect(env.chat.display(topic).some((m) => m.kind === 'review' && m.review?.pass)).toBe(false);
   });
 });
