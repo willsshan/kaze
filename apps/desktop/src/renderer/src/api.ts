@@ -1,5 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+import type { DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
 export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
@@ -22,7 +22,7 @@ export type SessionServer =
 export type SessionDatabase =
   | { id: string; missing: true }
   | { id: string; missing?: undefined; name: string; kind: DbKind; version: string | null; env: ServerEnv; host: string; port: number; user: string; database: string | null; via: string | null; viaName: string | null; perm: ServerPerm; dbPerm: ServerPerm };
-export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill };
+export type { ChatEvent, Config, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, NotesStatus, Session, Skill, SkillCategory, SkillPresetView };
 export type NoteInfo = { vault: boolean; existing: string | null; folder: string; folders: string[]; kinds: Record<NoteKind, string> };
 export type NoteEvent = { type: 'delta'; text: string } | { type: 'draft'; draft: NoteDraft } | { type: 'error'; message: string } | { type: 'done' };
 export type ScheduleView = Schedule & { repeatText: string; nextText: string | null };
@@ -213,9 +213,9 @@ export const api = {
   deleteCustomProvider: (id: string) => json<{ ok: boolean }>(`/providers/custom/${id}`, { method: 'DELETE' }),
   intro: (kind: 'name' | 'doing' | 'style', text: string) =>
     json<{ line: string; name?: string; about: string }>('/onboarding/intro', { method: 'POST', body: JSON.stringify({ kind, text }) }),
-  skills: () => json<{ dir: string; skills: Skill[]; resident: number }>('/skills'),
+  skills: () => json<{ dir: string; skills: Skill[]; resident: number; presets: SkillPresetView[] }>('/skills'),
   skill: (id: string) => json<{ content: string }>(`/skills/${encodeURIComponent(id)}`),
-  createSkill: (b: { name: string; description: string; body: string } | { importFrom: string }) =>
+  createSkill: (b: { name: string; description: string; body: string } | { importFrom: string } | { preset: string } | { presets: string[] }) =>
     json<Skill[]>('/skills', { method: 'POST', body: JSON.stringify(b) }),
   updateSkill: (id: string, b: { content?: string; enabled?: boolean; name?: string; description?: string; body?: string }) =>
     json<{ ok: boolean }>(`/skills/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(b) }),

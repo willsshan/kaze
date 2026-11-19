@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ConfigStore } from '../src/config.ts';
 import { Skills, parseSkill, renderSkill } from '../src/skills/skills.ts';
+import { SKILL_PRESETS } from '../src/skills/presets.ts';
+import { screen } from '../src/memory/memory.ts';
 import { McpManager } from '../src/mcp/mcp.ts';
 import { buildSystemPrompt } from '../src/agent/prompt.ts';
 import { needsApproval, type ApprovalRequest } from '../src/agent/approvals.ts';
@@ -203,7 +205,91 @@ describe('技能放在笔记文件夹里', async () => {
     expect(await run({ action: 'edit', name: '写周报', old: '不存在的话', new: 'x', reason: 'r' })).toContain('找不到');
     expect(await run({ action: 'rewrite', name: '写周报', body: '只写三条，先结论', reason: '重写' })).toContain('已修改');
     const after = parseSkill(skills.read('写周报'));
-    expect([after.description, after.body.trim()]).toEqual(['用户让我写周报时', '只写三条，先结论']);
+    expect(after.description).toBe('用户让我写周报时');
+    expect(after.body.trim()).toBe('只写三条，先结论');
     await expect(run({ action: 'create', name: '部署', description: '部署时用', body: '用 sk-abcdefghijklmnopqrstuvwx 登录', reason: 'r' })).rejects.toThrow('密钥');
+  });
+
+  it('兼容 ECC / Claude Code 多行 YAML frontmatter 与 skills/ 子目录导入（进改动记录可撤销）', () => {
+    const ecc = `\uFEFF---
+# ECC 风格的 frontmatter
+name: "verification-loop"
+description: >-
+  Run build, typecheck, lint, tests, and diff review
+  before completing a task.
+metadata:
+  name: should-not-override
+  author: affaan-m
+---
+
+# Verification Loop
+1. Build
+`;
+    const parsed = parseSkill(ecc);
+    expect(parsed.name).toBe('verification-loop');
+    expect(parsed.description).toBe('Run build, typecheck, lint, tests, and diff review before completing a task.');
+    expect(parsed.body).toContain('# Verification Loop');
+
+    const literal = `---\nname: 'demo''s skill'\ndescription: |\n  第一行\n  第二行\n---\n正文`;
+    expect(parseSkill(literal)).toEqual({ name: "demo's skill", description: '第一行\n第二行', body: '正文' });
+
+    // 直接选仓库根目录（下面有 skills/ 子目录）也能导入，并且 SKILL.md 进写入日志可撤销
+    const { vault, journal, notes, skills } = setup();
+    notes.vault = vault;
+    const repo = tmp();
+    mkdirSync(join(repo, 'skills', 'verification-loop', 'scripts'), { recursive: true });
+    writeFileSync(join(repo, 'skills', 'verification-loop', 'SKILL.md'), ecc);
+    writeFileSync(join(repo, 'skills', 'verification-loop', 'scripts', 'check.sh'), 'echo ok');
+
+    const added = skills.import(repo);
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({ id: 'verification-loop', name: 'verification-loop', enabled: true, files: ['scripts/check.sh'] });
+    expect(added[0].error).toBeUndefined();
+    expect(skills.readFile('verification-loop', 'scripts/check.sh')).toBe('echo ok');
+
+    const [entry] = journal.list();
+    expect(entry).toMatchObject({ path: 'Kaze/Skills/verification-loop/SKILL.md', actor: 'user', tool: 'skill' });
+    journal.revert(vault, entry.id);
+    expect(existsSync(join(vault.root, 'Kaze/Skills/verification-loop/SKILL.md'))).toBe(false);
+  });
+
+  it('内置 ECC 精选技能库：内容安全、可按需单个/批量安装、幂等跳过、进改动记录且可撤销', () => {
+    expect(SKILL_PRESETS.length).toBeGreaterThanOrEqual(7);
+    for (const p of SKILL_PRESETS) {
+      expect(p.id && p.name && p.description && p.body && p.upstream).toBeTruthy();
+      expect(p.bodyTokens).toBeGreaterThan(0);
+      expect(p.residentTokens).toBeGreaterThan(0);
+      // 保证 Kaze 后续自己用 skill 工具修改这些技能时不会被安全检查误拦
+      expect(screen(`${p.name}\n${p.description}\n${p.body}`), p.id).toBeNull();
+      const rt = parseSkill(renderSkill(p.name, p.description, p.body));
+      expect(rt.name).toBe(p.name);
+      expect(rt.description).toBe(p.description);
+    }
+
+    const { vault, journal, notes, skills } = setup();
+    notes.vault = vault;
+    expect(skills.presets().every((p) => !p.installed && p.installedId === null)).toBe(true);
+
+    // 单个安装
+    const one = skills.installPresets(['verification-loop']);
+    expect(one.map((s) => s.id)).toEqual(['verification-loop']);
+    expect(skills.active().map((s) => s.id)).toEqual(['verification-loop']);
+    expect(existsSync(join(vault.root, 'Kaze/Skills/verification-loop/SKILL.md'))).toBe(true);
+    expect(skills.presets().find((p) => p.id === 'verification-loop')).toMatchObject({ installed: true, installedId: 'verification-loop' });
+
+    // 批量安装全部：已装的自动跳过，只安装剩下的
+    const rest = skills.installPresets(SKILL_PRESETS.map((p) => p.id));
+    expect(rest).toHaveLength(SKILL_PRESETS.length - 1);
+    expect(skills.presets().every((p) => p.installed)).toBe(true);
+    expect(skills.active()).toHaveLength(SKILL_PRESETS.length);
+
+    // 全部进入写入日志，撤销第一条（最新安装的）即可移除对应 SKILL.md
+    expect(journal.list().length).toBe(SKILL_PRESETS.length);
+    const latest = journal.list()[0];
+    journal.revert(vault, latest.id);
+    expect(existsSync(join(vault.root, latest.path))).toBe(false);
+
+    // 不存在的精选 ID 给出明确提示
+    expect(() => skills.installPresets(['no-such-preset'])).toThrow('没有叫');
   });
 });

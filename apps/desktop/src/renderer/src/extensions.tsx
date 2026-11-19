@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { isMac } from './platform.ts';
-import { api, formatTokens, type McpServerConfig, type McpStatus, type Skill } from './api.ts';
+import { api, formatTokens, type McpServerConfig, type McpStatus, type Skill, type SkillCategory, type SkillPresetView } from './api.ts';
 
 // 「技能与工具」页：技能教 Kaze 做一类事，MCP 让 Kaze 连上别的软件和服务。
 type Tab = 'skills' | 'mcp';
@@ -48,21 +50,62 @@ export function Toggle({ on, disabled, onChange, label }: { on: boolean; disable
 
 // ---------------- 技能 ----------------
 
+function unquoteYaml(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try { return JSON.parse(s) as string; } catch { return s.slice(1, -1); }
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
+  return s;
+}
+
 function parseSkill(text: string) {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  const clean = text.replace(/^\uFEFF/, '');
+  const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(clean);
   const meta: Record<string, string> = {};
-  for (const line of m?.[1].split(/\r?\n/) ?? []) {
-    const kv = /^([A-Za-z_-]+)\s*:\s*(.*)$/.exec(line);
-    if (kv) {
-      let v = kv[2].trim();
-      if (/^".*"$/.test(v)) {
-        try { v = JSON.parse(v) as string; } catch { v = v.slice(1, -1); }
-      } else v = v.replace(/^'(.*)'$/, '$1');
-      meta[kv[1].toLowerCase()] = v;
+  if (m) {
+    const lines = m[1].split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim() || /^\s*#/.test(line)) continue;
+      const kv = /^([A-Za-z_-]+)\s*:\s*(.*)$/.exec(line);
+      if (!kv) continue;
+      const key = kv[1].toLowerCase();
+      const raw = kv[2].trim();
+      const block = /^([>|])([+-])?\s*(?:#.*)?$/.exec(raw);
+      if (block) {
+        const folded = block[1] === '>';
+        const collected: string[] = [];
+        while (i + 1 < lines.length && (/^\s*$/.test(lines[i + 1]) || /^[ \t]+\S/.test(lines[i + 1]))) {
+          i++;
+          collected.push(lines[i]);
+        }
+        const indents = collected.filter((l) => l.trim()).map((l) => l.match(/^[ \t]*/)![0].length);
+        const min = indents.length ? Math.min(...indents) : 0;
+        const dedented = collected.map((l) => (l.trim() ? l.slice(min) : ''));
+        while (dedented.length && !dedented[dedented.length - 1]) dedented.pop();
+        if (folded) {
+          const paras: string[] = [];
+          let cur: string[] = [];
+          for (const l of dedented) {
+            if (!l) {
+              if (cur.length) { paras.push(cur.join(' ')); cur = []; }
+            } else cur.push(l.trim());
+          }
+          if (cur.length) paras.push(cur.join(' '));
+          meta[key] = paras.join('\n').trim();
+        } else {
+          meta[key] = dedented.join('\n').trim();
+        }
+      } else {
+        meta[key] = unquoteYaml(raw);
+      }
     }
   }
-  return { name: meta.name ?? '', description: meta.description ?? '', body: (m ? text.slice(m[0].length) : text).trim() };
+  return { name: meta.name ?? '', description: meta.description ?? '', body: (m ? clean.slice(m[0].length) : clean).trim() };
 }
+
+const PRESET_CATS: ('全部' | SkillCategory)[] = ['全部', '代码工程', '安全与质量', '运维与数据'];
 
 const SKILL_EXAMPLE = {
   name: '写周报',
@@ -71,8 +114,11 @@ const SKILL_EXAMPLE = {
 };
 
 function SkillsPanel({ onCount }: { onCount: (n: number) => void }) {
-  const [data, setData] = useState<{ dir: string; skills: Skill[]; resident: number } | null>(null);
+  const [data, setData] = useState<{ dir: string; skills: Skill[]; resident: number; presets: SkillPresetView[] } | null>(null);
   const [editing, setEditing] = useState<{ id: string | null; name: string; description: string; body: string } | null>(null);
+  const [preview, setPreview] = useState<SkillPresetView | null>(null);
+  const [cat, setCat] = useState<'全部' | SkillCategory>('全部');
+  const [installing, setInstalling] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
 
@@ -97,16 +143,24 @@ function SkillsPanel({ onCount }: { onCount: (n: number) => void }) {
     }
   };
   const importFolder = () => run(async () => {
-    const dir = await window.kaze.pickFolder('选择技能文件夹（里面有 SKILL.md）');
+    const dir = await window.kaze.pickFolder('选择技能文件夹（里面有 SKILL.md，或含 skills/ 子目录）');
     if (!dir) return;
     const added = await api.createSkill({ importFrom: dir });
     setFlash(added[0]?.id ?? null);
   });
-  const edit = async (s: Skill) => {
+  const installPresets = async (ids: string[], key: string) => {
+    setInstalling(key);
+    await run(async () => {
+      const added = await api.createSkill({ presets: ids });
+      if (added[0]) setFlash(added[0].id);
+    });
+    setInstalling(null);
+  };
+  const editById = async (id: string) => {
     setError(null);
     try {
-      const { content } = await api.skill(s.id);
-      setEditing({ id: s.id, ...parseSkill(content) });
+      const { content } = await api.skill(id);
+      setEditing({ id, ...parseSkill(content) });
     } catch (e) {
       setError((e as Error).message);
     }
@@ -114,6 +168,9 @@ function SkillsPanel({ onCount }: { onCount: (n: number) => void }) {
 
   if (!data) return error ? <p className="error">{error}</p> : null;
   const on = data.skills.filter((s) => s.enabled && !s.error).length;
+  const presets = data.presets ?? [];
+  const visiblePresets = cat === '全部' ? presets : presets.filter((p) => p.category === cat);
+  const pendingPresets = visiblePresets.filter((p) => !p.installed);
 
   return (
     <>
@@ -137,7 +194,7 @@ function SkillsPanel({ onCount }: { onCount: (n: number) => void }) {
             <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M6 3.5h9l3 3V20a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 6 20Z" /><path d="M14.5 3.5V7h3.5M9 11h6M9 14.5h6M9 18h3" /></svg>
           </div>
           <h3>还没有技能</h3>
-          <p className="muted">技能就是一份说明书：告诉 Kaze「遇到什么事，按什么步骤做」。比如写周报的格式、整理会议记录的方法。<br />也可以直接导入 Claude 或其他 Agent 的技能文件夹（里面有 SKILL.md 的那种）。</p>
+          <p className="muted">技能就是一份说明书：告诉 Kaze「遇到什么事，按什么步骤做」。可以从下面的 ECC 精选库按需一键安装，<br />也可以直接导入 affaan-m/ECC、Claude 或其他 Agent 的技能文件夹（带 SKILL.md 或 skills/ 子目录）。</p>
           <div className="actions" style={{ justifyContent: 'center' }}>
             <button className="btn-outline" onClick={() => setEditing({ id: null, ...SKILL_EXAMPLE })}>从示例「写周报」开始</button>
             <button className="btn-outline" onClick={() => void importFolder()}>导入文件夹</button>
@@ -158,7 +215,7 @@ function SkillsPanel({ onCount }: { onCount: (n: number) => void }) {
               <p className="skill-desc">{s.description || <span className="muted">（没有说明）</span>}</p>
               {s.error && <div className="ext-warn">{s.error}</div>}
               <div className="skill-foot">
-                <button className="link small" onClick={() => void edit(s)}>编辑</button>
+                <button className="link small" onClick={() => void editById(s.id)}>编辑</button>
                 <button className="link small" onClick={() => void window.kaze.openFolder(s.dir)}>打开文件夹</button>
                 <span className="spacer" />
                 <button className="link small danger" onClick={() => { if (confirm(`删除技能「${s.name}」？文件夹会一起删除。`)) void run(() => api.deleteSkill(s.id)); }}>删除</button>
@@ -166,6 +223,84 @@ function SkillsPanel({ onCount }: { onCount: (n: number) => void }) {
             </div>
           ))}
         </div>
+      )}
+
+      {presets.length > 0 && (
+        <section className="preset-section">
+          <div className="preset-head">
+            <div>
+              <h2>精选技能库 <span className="preset-source">affaan-m/ECC · MIT</span></h2>
+              <p className="muted small">精选适合在 Kaze 里写代码、连服务器、改数据库的工作流技能，已按 Kaze 工具集改写。按需安装，装完就是普通 SKILL.md，可随时编辑、停用或撤销。</p>
+            </div>
+          </div>
+          <div className="preset-bar">
+            <div className="seg-ctl" role="tablist" aria-label="技能分类">
+              {PRESET_CATS.map((c) => (
+                <button key={c} role="tab" aria-selected={cat === c} className={cat === c ? 'on' : ''} onClick={() => setCat(c)}>{c}</button>
+              ))}
+            </div>
+            <span className="spacer" />
+            {pendingPresets.length > 0 ? (
+              <button
+                className="btn-outline"
+                disabled={installing !== null}
+                onClick={() => void installPresets(pendingPresets.map((p) => p.id), 'batch')}
+              >
+                {installing === 'batch' ? '安装中…' : `一键安装${cat === '全部' ? '全部' : `「${cat}」`}（${pendingPresets.length}）`}
+              </button>
+            ) : (
+              <span className="muted small">当前分类已全部安装</span>
+            )}
+          </div>
+          <div className="skill-grid">
+            {visiblePresets.map((p) => (
+              <div key={p.id} className={`skill-card preset-card ${p.installed ? 'installed' : ''}`}>
+                <div className="skill-top">
+                  <div className="skill-title">
+                    <div className="preset-title-row">
+                      <span className="skill-name">{p.name}</span>
+                      <span className="preset-tag">{p.category}</span>
+                    </div>
+                    <div className="muted small">常驻约 {formatTokens(p.residentTokens)} token · 全文约 {formatTokens(p.bodyTokens)} token</div>
+                  </div>
+                </div>
+                <p className="skill-desc">{p.description}</p>
+                <div className="skill-foot">
+                  <button className="link small" onClick={() => setPreview(p)}>预览内容</button>
+                  <span className="preset-upstream" title={`来源：${p.source}`}>ECC/{p.upstream}</span>
+                  <span className="spacer" />
+                  {p.installed ? (
+                    <>
+                      <span className="preset-done">已安装</span>
+                      {p.installedId && <button className="link small" onClick={() => void editById(p.installedId!)}>编辑</button>}
+                    </>
+                  ) : (
+                    <button
+                      className="btn-outline preset-install"
+                      disabled={installing !== null}
+                      onClick={() => void installPresets([p.id], p.id)}
+                    >
+                      {installing === p.id ? '安装中…' : '＋ 安装'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {preview && (
+        <PresetPreview
+          preset={preview}
+          installing={installing === preview.id}
+          onClose={() => setPreview(null)}
+          onEdit={(id) => { setPreview(null); void editById(id); }}
+          onInstall={async () => {
+            await installPresets([preview.id], preview.id);
+            setPreview(null);
+          }}
+        />
       )}
 
       {editing && (
@@ -184,6 +319,45 @@ function SkillsPanel({ onCount }: { onCount: (n: number) => void }) {
         />
       )}
     </>
+  );
+}
+
+function PresetPreview({ preset, installing, onClose, onInstall, onEdit }: {
+  preset: SkillPresetView;
+  installing: boolean;
+  onClose: () => void;
+  onInstall: () => Promise<void>;
+  onEdit: (id: string) => void;
+}) {
+  return (
+    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="dialog preset-dialog" role="dialog" aria-modal="true" aria-labelledby="preset-preview-title">
+        <div className="preset-dialog-head">
+          <div className="preset-title-row">
+            <div className="dialog-title" id="preset-preview-title">{preset.name}</div>
+            <span className="preset-tag">{preset.category}</span>
+          </div>
+          <div className="muted small">来源：{preset.source} · skills/{preset.upstream}</div>
+          <div className="preset-trigger"><strong>什么时候用：</strong>{preset.description}</div>
+        </div>
+        <div className="preset-preview-body answer">
+          <Markdown remarkPlugins={[remarkGfm]}>{preset.body}</Markdown>
+        </div>
+        <div className="dialog-foot">
+          <span className="muted small">常驻约 {formatTokens(preset.residentTokens)} token · 调用时读全文约 {formatTokens(preset.bodyTokens)} token</span>
+          <div className="dialog-actions">
+            <button className="btn-outline" onClick={onClose}>关闭</button>
+            {preset.installed ? (
+              preset.installedId && <button className="btn-primary" onClick={() => onEdit(preset.installedId!)}>去编辑</button>
+            ) : (
+              <button className="btn-primary" disabled={installing} onClick={() => void onInstall()}>
+                {installing ? '安装中…' : '安装到我的技能'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 

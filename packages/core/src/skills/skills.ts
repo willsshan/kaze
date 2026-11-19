@@ -10,9 +10,15 @@ import { estimateTokens, screen } from '../memory/memory.ts';
 import type { Journal } from '../vault/journal.ts';
 import type { Notes } from '../vault/notes.ts';
 import { KAZE_AREA, toLf } from '../vault/vault.ts';
+import { SKILL_PRESETS, findPreset, type SkillPreset } from './presets.ts';
 
 export const SKILLS_DIR = `${KAZE_AREA}/Skills`;
 type WriteMeta = { reason: string; actor: 'kaze' | 'user'; sessionId?: string | null };
+
+export type SkillPresetView = SkillPreset & {
+  installed: boolean;
+  installedId: string | null;
+};
 
 export type Skill = {
   id: string;
@@ -30,16 +36,61 @@ export type Skill = {
 const ENTRY = 'SKILL.md';
 const MAX_FILES = 50;
 
+function unquoteYaml(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try { return JSON.parse(s) as string; } catch { return s.slice(1, -1); }
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
+  return s;
+}
+
 export function parseSkill(text: string): { name: string; description: string; body: string } {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  const clean = text.replace(/^\uFEFF/, '');
+  const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(clean);
   const meta: Record<string, string> = {};
   if (m) {
-    for (const line of m[1].split(/\r?\n/)) {
+    const lines = m[1].split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim() || /^\s*#/.test(line)) continue;
+      // 只解析顶层字段，避免 metadata 等缩进子字段覆盖顶层 name / description
       const kv = /^([A-Za-z_-]+)\s*:\s*(.*)$/.exec(line);
-      if (kv) meta[kv[1].toLowerCase()] = kv[2].trim().replace(/^(['"])(.*)\1$/, '$2');
+      if (!kv) continue;
+      const key = kv[1].toLowerCase();
+      const raw = kv[2].trim();
+      // 支持 YAML 多行块标量（>、>-、|、|- 等），兼容 ECC / Claude Code 的多行 description
+      const block = /^([>|])([+-])?\s*(?:#.*)?$/.exec(raw);
+      if (block) {
+        const folded = block[1] === '>';
+        const collected: string[] = [];
+        while (i + 1 < lines.length && (/^\s*$/.test(lines[i + 1]) || /^[ \t]+\S/.test(lines[i + 1]))) {
+          i++;
+          collected.push(lines[i]);
+        }
+        const indents = collected.filter((l) => l.trim()).map((l) => l.match(/^[ \t]*/)![0].length);
+        const min = indents.length ? Math.min(...indents) : 0;
+        const dedented = collected.map((l) => (l.trim() ? l.slice(min) : ''));
+        while (dedented.length && !dedented[dedented.length - 1]) dedented.pop();
+        if (folded) {
+          const paras: string[] = [];
+          let cur: string[] = [];
+          for (const l of dedented) {
+            if (!l) {
+              if (cur.length) { paras.push(cur.join(' ')); cur = []; }
+            } else cur.push(l.trim());
+          }
+          if (cur.length) paras.push(cur.join(' '));
+          meta[key] = paras.join('\n').trim();
+        } else {
+          meta[key] = dedented.join('\n').trim();
+        }
+      } else {
+        meta[key] = unquoteYaml(raw);
+      }
     }
   }
-  return { name: meta.name ?? '', description: meta.description ?? '', body: m ? text.slice(m[0].length) : text };
+  return { name: meta.name ?? '', description: meta.description ?? '', body: m ? clean.slice(m[0].length) : clean };
 }
 
 export function renderSkill(name: string, description: string, body: string): string {
@@ -214,20 +265,68 @@ export class Skills {
     return this.list().find((s) => s.id === id)!;
   }
 
-  /** 从一个文件夹导入：它本身是技能，或者它下面有多个技能文件夹 */
+  /** 内置精选技能库（改编自 affaan-m/ECC），附带是否已安装状态 */
+  presets(): SkillPresetView[] {
+    const cur = this.list();
+    return SKILL_PRESETS.map((p) => {
+      const hit = cur.find((s) => s.id === p.id || s.name.toLowerCase() === p.name.toLowerCase() || s.id === slug(p.name));
+      return { ...p, installed: !!hit, installedId: hit?.id ?? null };
+    });
+  }
+
+  /** 一键安装精选技能：写成普通 SKILL.md，进改动记录、可撤销；已安装的自动跳过 */
+  installPresets(ids: string[]): Skill[] {
+    if (!ids.length) return [];
+    const cur = this.list();
+    const added: string[] = [];
+    const root = this.root;
+    for (const presetId of ids) {
+      const p = findPreset(presetId);
+      if (!p) throw new Error(`没有叫「${presetId}」的精选技能`);
+      if (cur.some((s) => s.id === p.id || s.name.toLowerCase() === p.name.toLowerCase() || s.id === slug(p.name))) continue;
+      let id = slug(p.id);
+      for (let i = 2; existsSync(join(root, id)); i++) id = `${slug(p.id)}-${i}`;
+      mkdirSync(join(root, id), { recursive: true });
+      this.writeEntry(id, renderSkill(p.name, p.description, p.body), `安装精选技能「${p.name}」`, {
+        reason: `从精选技能库安装（${p.source} · ${p.upstream}）`,
+        actor: 'user',
+      });
+      added.push(id);
+      const created = this.list().find((s) => s.id === id);
+      if (created) cur.push(created);
+    }
+    return this.list().filter((s) => added.includes(s.id));
+  }
+
+  /** 从一个文件夹导入：支持单个技能、多个技能子目录，以及 ECC / 插件仓库根目录（其下有 skills/ 子目录） */
   import(src: string): Skill[] {
     const abs = resolve(src);
     if (!existsSync(abs) || !statSync(abs).isDirectory()) throw new Error('请选择一个文件夹');
-    const sources = existsSync(join(abs, ENTRY))
-      ? [abs]
-      : readdirSync(abs).map((d) => join(abs, d)).filter((d) => existsSync(join(d, ENTRY)));
-    if (!sources.length) throw new Error(`这个文件夹里没有找到 ${ENTRY}。技能文件夹里需要有一个 ${ENTRY} 文件。`);
+    const findChildren = (dir: string) =>
+      readdirSync(dir)
+        .filter((d) => !d.startsWith('.'))
+        .map((d) => join(dir, d))
+        .filter((d) => statSync(d).isDirectory() && existsSync(join(d, ENTRY)));
+    let sources: string[];
+    if (existsSync(join(abs, ENTRY))) {
+      sources = [abs];
+    } else {
+      sources = findChildren(abs);
+      if (!sources.length) {
+        const sub = join(abs, 'skills');
+        if (existsSync(sub) && statSync(sub).isDirectory()) sources = findChildren(sub);
+      }
+    }
+    if (!sources.length) throw new Error(`这个文件夹里没有找到 ${ENTRY}。技能文件夹里需要有一个 ${ENTRY} 文件（或包含 skills/ 子目录）。`);
     const added: string[] = [];
     const root = this.root;
     for (const s of sources) {
       let id = slug(basename(s));
       for (let i = 2; existsSync(join(root, id)); i++) id = `${slug(basename(s))}-${i}`;
-      copyDir(s, join(root, id));
+      copyDir(s, join(root, id), ENTRY);
+      const raw = toLf(readFileSync(join(s, ENTRY), 'utf-8'));
+      const label = parseSkill(raw).name || id;
+      this.writeEntry(id, raw, `导入技能「${label}」`, { reason: '从文件夹导入技能', actor: 'user' });
       added.push(id);
     }
     return this.list().filter((s) => added.includes(s.id));
@@ -257,10 +356,10 @@ function listFiles(dir: string): string[] {
 /**
  * 复制整个文件夹，跳过隐藏文件。不用 fs.cpSync：Node 22 在 Windows 上遇到中文等非英文路径会直接让进程崩溃。
  */
-export function copyDir(src: string, dest: string) {
+export function copyDir(src: string, dest: string, skipRootFile?: string) {
   mkdirSync(dest, { recursive: true });
   for (const name of readdirSync(src)) {
-    if (name.startsWith('.')) continue;
+    if (name.startsWith('.') || (skipRootFile && name === skipRootFile)) continue;
     const from = join(src, name);
     const to = join(dest, name);
     if (statSync(from).isDirectory()) copyDir(from, to);

@@ -797,7 +797,7 @@ export function createApp(deps: AppDeps) {
     // 提示词里每个启用的技能占一行，外加一段固定说明
     const active = list.filter((s) => s.enabled && !s.error);
     const resident = active.length ? 40 + active.reduce((n, s) => n + estimateTokens(`- ${s.name}：${s.description}`), 0) : 0;
-    return c.json({ dir: skills.root, skills: list, resident });
+    return c.json({ dir: skills.root, skills: list, resident, presets: skills.presets() });
   });
   app.get('/skills/:id', (c) => {
     try {
@@ -807,9 +807,13 @@ export function createApp(deps: AppDeps) {
     }
   });
   app.post('/skills', async (c) => {
-    const b = await c.req.json<{ name?: string; description?: string; body?: string; importFrom?: string }>();
+    const b = await c.req.json<{ name?: string; description?: string; body?: string; importFrom?: string; preset?: string; presets?: string[] }>();
     try {
-      const out = b.importFrom ? skills.import(b.importFrom) : [skills.create(b.name ?? '', b.description ?? '', b.body ?? '')];
+      const out = b.importFrom
+        ? skills.import(b.importFrom)
+        : b.presets || b.preset
+          ? skills.installPresets(b.presets ?? [b.preset!])
+          : [skills.create(b.name ?? '', b.description ?? '', b.body ?? '')];
       runtime.invalidate();
       return c.json(out);
     } catch (e) {
