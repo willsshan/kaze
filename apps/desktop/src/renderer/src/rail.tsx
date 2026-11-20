@@ -48,7 +48,8 @@ export function Rail({ agents, groups, currentId, view, names, settingsTip, sett
   useEffect(() => save('kaze.rail.pinned', pinned), [pinned]);
   useEffect(() => save('kaze.rail.recent', recent), [recent]);
 
-  const all = useMemo(() => [...agents.map((a) => a.id), ...groups.map((g) => g.id)], [agents, groups]);
+  // 群聊排在普通 Agent 前面，开箱预置的「代码团队」打开就能在左栏看到
+  const all = useMemo(() => [...groups.map((g) => g.id), ...agents.map((a) => a.id)], [agents, groups]);
   const exists = (id: string) => all.includes(id);
   const pins = pinned.filter(exists);
   // 最近用过的不够几个时按原来的顺序补上，刚升级还没有记录时栏里也不会只剩 Kaze
@@ -135,7 +136,7 @@ export function Rail({ agents, groups, currentId, view, names, settingsTip, sett
   const listAgents = agents.filter((a) => !pins.includes(a.id) && hit(`${a.name}${a.role ?? ''}`));
   const listGroups = groups.filter((g) => !pins.includes(g.id) && hit(g.name));
   const listPins = pins.filter((id) => hit(nameOfId(id)));
-  const first = listPins[0] ?? listAgents[0]?.id ?? listGroups[0]?.id;
+  const first = listPins[0] ?? listGroups[0]?.id ?? listAgents[0]?.id;
   const row = (id: string) => {
     const a = agents.find((x) => x.id === id);
     const g = groups.find((x) => x.id === id);
@@ -190,10 +191,10 @@ export function Rail({ agents, groups, currentId, view, names, settingsTip, sett
           <div className="rail-pop-list">
             {listPins.length > 0 && <div className="mp-section">置顶 · 一直放在左栏</div>}
             {listPins.map(row)}
+            {listGroups.length > 0 && <div className="mp-section">群聊 · 团队分工协作或 @ 点名</div>}
+            {listGroups.map((g) => row(g.id))}
             {listAgents.length > 0 && <div className="mp-section">Agent · 各有各的人格、记忆和对话</div>}
             {listAgents.map((a) => row(a.id))}
-            {listGroups.length > 0 && <div className="mp-section">群聊 · @ 谁谁就接活</div>}
-            {listGroups.map((g) => row(g.id))}
             {!first && <div className="rail-empty muted">没有叫「{q.trim()}」的 Agent 或群</div>}
           </div>
           <div className="agent-new-row">

@@ -18,7 +18,7 @@ export type Op =
   | { op: 'remove'; old: string };
 export type WriteMeta = { reason: string; tool: 'memory' | 'review' | 'rollover' | 'panel' | 'quick'; sessionId?: string | null; actor?: 'kaze' | 'user' };
 
-export const LIMITS = { persona: 600, about: 800, memory: 600, today: 300, dayLine: 60, project: 1200 } as const;
+export const LIMITS = { persona: 900, about: 800, memory: 600, today: 300, dayLine: 60, project: 1200 } as const;
 const DAY_START_HOUR = 4;
 
 const TEMPLATES: Record<Target, (agent: string) => string> = {

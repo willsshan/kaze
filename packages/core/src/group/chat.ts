@@ -5,13 +5,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runtime, ChatEvent, DisplayMessage } from '../agent/runtime.ts';
-import { personaText, ROLE_TEMPLATES, type AgentInfo, type Agents } from '../agent/agents.ts';
+import { DEFAULT_CODING_TEAM, ROLE_TEMPLATES, type AgentInfo, type Agents } from '../agent/agents.ts';
 import type { ModelGateway } from '../llm/gateway.ts';
 import type { ImageContent } from '@earendil-works/pi-ai';
 import { parseJson } from '../memory/background.ts';
 import type { Store } from '../store.ts';
 import type { Notes } from '../vault/notes.ts';
 import type { Journal } from '../vault/journal.ts';
+import type { Skills } from '../skills/skills.ts';
+import { findPreset } from '../skills/presets.ts';
 import { KAZE_AREA } from '../vault/vault.ts';
 import { Workspace } from '../workspace/workspace.ts';
 import {
@@ -29,6 +31,8 @@ type Running = { stop: boolean; current: string | null };
 
 export type GroupChatDeps = {
   store: Store; runtime: Runtime; groups: Groups; agents: Agents; gateway: ModelGateway; notes: Notes; journal: Journal;
+  /** 建群或预置代码团队时自动安装角色附带的精选技能 */
+  skills?: Skills;
   /** 一轮说完（后台复盘据此排队） */
   onRoundEnd?: (topicId: string) => void;
 };
@@ -577,31 +581,98 @@ export class GroupChat {
   // ---------- 建群、删群 ----------
 
   /**
-   * 建群：template 是群模板（产品小组、写作工作室、开发小队），模板里的角色按名字找已有的 Agent，没有就按角色模板新建；
-   * 连着笔记文件夹就写好群公告。
+   * 建群：template 是群模板（代码团队、开发小队、产品小组、写作工作室），模板里的角色按名字找已有的 Agent，没有就按角色模板新建；
+   * 角色模板附带的精选技能会自动安装（已装的幂等跳过）；连着笔记文件夹就写好群公告。
    */
   createGroup(input: { name: string; members?: string[]; template?: string; roles?: string[]; goal?: string; workspace?: string | null; mode?: GroupMode; leader?: string | null; reviewer?: string | null }): { group: GroupInfo; created: AgentInfo[] } {
     const { agents, groups, notes } = this.deps;
     const created: AgentInfo[] = [];
     const members = [...(input.members ?? [])];
+    const roleIds = new Map<string, string>();
+    const neededSkills = new Set<string>();
     for (const key of input.roles ?? []) {
       const t = ROLE_TEMPLATES.find((r) => r.key === key);
       if (!t) continue;
+      for (const s of t.skills ?? []) if (findPreset(s)) neededSkills.add(s);
       const existing = agents.list().find((a) => a.name === t.name);
       if (existing) {
+        if (!existing.skills.length && t.skills?.length) agents.update(existing.id, { skills: t.skills });
+        roleIds.set(t.key, existing.id);
         if (!members.includes(existing.id)) members.push(existing.id);
         continue;
       }
-      const a = agents.create({ name: t.name, role: t.role, avatar: t.avatar, color: t.color, template: t.key }, (f) => this.agentFolderUsed(f));
-      if (notes.vault) this.deps.runtime.memoryOf(a).replace('persona', personaText(a.name, t.key), { reason: `建群时新建 Agent「${a.name}」`, tool: 'panel', actor: 'user', summary: `新建 Agent「${a.name}」的人格` });
+      const a = agents.create({ name: t.name, role: t.role, avatar: t.avatar, color: t.color, template: t.key, skills: t.skills }, (f) => this.agentFolderUsed(f));
+      if (notes.vault) this.deps.runtime.memoryOf(a).replace('persona', a.persona, { reason: `建群时新建 Agent「${a.name}」`, tool: 'panel', actor: 'user', summary: `新建 Agent「${a.name}」的人格` });
       created.push(a);
+      roleIds.set(t.key, a.id);
       members.push(a.id);
+    }
+    if (neededSkills.size && this.deps.skills) {
+      this.deps.skills.installPresets([...neededSkills]);
+      this.deps.runtime.invalidate();
     }
     for (const id of members) if (!agents.get(id)) throw new GroupError('有成员不存在了，刷新一下再试');
     const workspace = input.workspace ? new Workspace(input.workspace).root : null;
-    const group = groups.create({ name: input.name, members, workspace, mode: input.mode, leader: input.leader, reviewer: input.reviewer }, (f) => !!notes.vault && existsSync(join(notes.vault.root, noticePath(f))));
+    const leader = input.leader !== undefined
+      ? input.leader
+      : (input.mode === 'lead' ? (roleIds.get('lead') ?? members.find((id) => /负责人|架构|组长/.test(agents.get(id)?.role ?? '')) ?? null) : null);
+    const reviewer = input.reviewer !== undefined
+      ? input.reviewer
+      : (input.mode === 'lead' ? (roleIds.get('reviewer') ?? members.find((id) => id !== leader && /审查|评审|验收/.test(agents.get(id)?.role ?? '')) ?? null) : null);
+    const group = groups.create({ name: input.name, members, workspace, mode: input.mode, leader, reviewer }, (f) => !!notes.vault && existsSync(join(notes.vault.root, noticePath(f))));
     this.writeNotice(group, noticeTemplate(group.name, input.goal), `新建群「${group.name}」`);
     return { group, created };
+  }
+
+  /**
+   * 开箱即用的预置「代码团队」：仅首次初始化一次（用 kv 标记），
+   * 建好 5 位各司其职的研发 Agent（小架/小前/小后/小测/小审）并自动装好每位角色的专属技能。
+   * 如果用户之后主动改名或删除了「代码团队」，下次启动不会强行重建。
+   */
+  ensurePresetCodingTeam(): GroupInfo | null {
+    const KEY = 'seed:coding-team:v1';
+    if (this.deps.store.kvGet(KEY) === '1') return null;
+    const existing = this.deps.groups.list().find((g) => g.name === DEFAULT_CODING_TEAM.name);
+    if (existing) {
+      this.deps.store.kvSet(KEY, '1');
+      return existing;
+    }
+    const { group } = this.createGroup({
+      name: DEFAULT_CODING_TEAM.name,
+      roles: DEFAULT_CODING_TEAM.roles,
+      goal: DEFAULT_CODING_TEAM.goal,
+      mode: DEFAULT_CODING_TEAM.mode,
+    });
+    this.deps.store.kvSet(KEY, '1');
+    return group;
+  }
+
+  /**
+   * 刚连接笔记文件夹后调用：把启动预置的技能、Agent 人格文件和群公告同步落盘到笔记文件夹，
+   * 让用户在 Obsidian、记忆面板和「技能与工具」里立刻看得到、改得了。
+   */
+  syncVaultFiles() {
+    const vault = this.deps.notes.vault;
+    if (!vault) return;
+    // 触发 <dataDir>/skills/ 自动迁移进 Kaze/Skills/
+    this.deps.skills?.list();
+    for (const a of this.deps.agents.list()) {
+      if (!a.persona.trim()) continue;
+      const m = this.deps.runtime.memoryOf(a);
+      if (!vault.read(m.path('persona'))) {
+        try {
+          m.replace('persona', a.persona, { reason: `同步 Agent「${a.name}」的预置人格`, tool: 'panel', actor: 'user', summary: `初始化 Agent「${a.name}」的人格` });
+        } catch {
+          // 历史自定义人格超长时不阻塞整个笔记库连接
+        }
+      }
+    }
+    for (const g of this.deps.groups.list()) {
+      if (!vault.read(noticePath(g.folder))) {
+        const goal = g.name === DEFAULT_CODING_TEAM.name ? DEFAULT_CODING_TEAM.goal : undefined;
+        this.writeNotice(g, noticeTemplate(g.name, goal), `初始化群「${g.name}」的群公告`);
+      }
+    }
   }
 
   private agentFolderUsed(folder: string) {

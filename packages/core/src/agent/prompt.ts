@@ -5,8 +5,8 @@ import type { TaskGrant } from './approvals.ts';
 export type PromptOptions = {
   vaultConnected: boolean;
   webSearch: boolean;
-  /** 启用的技能，只放一行说明，全文用 use_skill 按需读取 */
-  skills?: { name: string; description: string }[];
+  /** 启用的技能，只放一行说明，全文用 use_skill 按需读取；pinned 为当前 Agent 专属附带技能 */
+  skills?: { name: string; description: string; pinned?: boolean }[];
   /** 已连接的 MCP 服务名 */
   mcp?: string[];
   /** 这个对话绑定的工作文件夹；missing 表示文件夹已经不在了；instructions 是项目里的 AGENTS.md */
@@ -98,9 +98,13 @@ export function buildSystemPrompt(o: PromptOptions = { vaultConnected: false, we
   else if (o.databases?.length) parts.push(databaseSection(o.databases, o.dbBound === 'ok'));
   if (o.group) parts.push(o.group);
   if (o.skills?.length) {
+    const hasPinned = o.skills.some((s) => s.pinned);
     parts.push(
-      '## 技能\n用户的请求和下面某个技能对得上时，先用 use_skill 读取它的完整说明，再照着做；对不上就不用。\n' +
-        o.skills.map((s) => `- ${s.name}：${s.description}`).join('\n'),
+      '## 技能\n' +
+        (hasPinned
+          ? '标有【专属】的是为你这个角色专门配备的技能，遇到对应任务时优先用 use_skill 读取完整规范再动手；其他技能对得上时再读。\n'
+          : '用户的请求和下面某个技能对得上时，先用 use_skill 读取它的完整说明，再照着做；对不上就不用。\n') +
+        o.skills.map((s) => `- ${s.pinned ? '【专属】' : ''}${s.name}：${s.description}`).join('\n'),
     );
   }
   if (o.vaultConnected && o.memoryOff) {

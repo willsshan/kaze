@@ -260,6 +260,11 @@ export class Runtime {
     // 项目记忆跟着绑定的文件夹走：只有绑了文件夹（而且文件夹还在）的对话才读、才能记
     const project = session?.workspace && workspace && !memoryOff ? workspace.root : undefined;
     const skills = this.deps.skills?.active() ?? [];
+    const pinnedSkills = new Set(agentInfo?.skills ?? []);
+    const orderedSkills = [
+      ...skills.filter((s) => pinnedSkills.has(s.id)).map((s) => ({ name: s.name, description: s.description, pinned: true })),
+      ...skills.filter((s) => !pinnedSkills.has(s.id)).map((s) => ({ name: s.name, description: s.description })),
+    ];
     // 用户加了数据库：每个对话都能查（用名字指定哪一个）；连着数据库的对话只查它
     const dbs = session?.db ? (boundDb ? [boundDb] : []) : this.deps.databases?.list() ?? [];
     const tools = buildTools({
@@ -316,7 +321,7 @@ export class Runtime {
         systemPrompt: buildSystemPrompt({
           vaultConnected: !!this.deps.notes.vault,
           webSearch: !!webSearchKey(),
-          skills: skills.map((s) => ({ name: s.name, description: s.description })),
+          skills: orderedSkills,
           mcp: readOnly ? undefined : this.deps.mcp?.connectedNames(),
           workspace: session?.workspace
             ? workspace

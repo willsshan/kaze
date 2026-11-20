@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { AgentAvatar } from './agents.tsx';
-import { api, type Agent, type DisplayMessage, type Group, type GroupMode, type GroupTemplate, type OrchestrateStage, type StepStatus, type TaskPlan } from './api.ts';
+import { api, type Agent, type DisplayMessage, type Group, type GroupMode, type GroupTemplate, type OrchestrateStage, type Skill, type StepStatus, type TaskPlan } from './api.ts';
 
 // 群聊：群头像、新建群、群设置、@ 选人、接力到上限的卡片。
 
@@ -42,8 +42,8 @@ export function leaderOf(group: Pick<Group, 'leader'>, members: Agent[]): Agent 
  * 新建群：先选模板（产品小组、写作工作室、开发小队，或从已有的 Agent 里挑），再填群名、勾成员；
  * 模板里还没有的成员会一起建好（列表里标「新建」）。
  */
-export function GroupDialog({ agents, templates, onCreate, onClose }: {
-  agents: Agent[]; templates: GroupTemplate[];
+export function GroupDialog({ agents, templates, skillNames = {}, onCreate, onClose }: {
+  agents: Agent[]; templates: GroupTemplate[]; skillNames?: Record<string, string>;
   onCreate: (b: { name: string; members: string[]; roles: string[]; goal: string; workspace: string | null; mode: GroupMode }) => Promise<void>;
   onClose: () => void;
 }) {
@@ -120,14 +120,37 @@ export function GroupDialog({ agents, templates, onCreate, onClose }: {
               <label key={r.key} className="card-item">
                 <input type="checkbox" checked={roles.has(r.key)} onChange={() => toggle(roles, r.key, setRoles)} />
                 <AgentAvatar agent={r} size={26} />
-                <span><b>{r.name}<span className="role-tag">{r.role}</span><span className="new-tag">新建</span></b><span className="muted small">{r.intro}</span></span>
+                <span>
+                  <b>
+                    {r.name}
+                    <span className="role-tag">{r.role}</span>
+                    <span className="new-tag">新建</span>
+                    {!!r.skills?.length && (
+                      <span className="skill-count-tag" title={`附带技能：${r.skills.map((id) => skillNames[id] ?? id).join('、')}`}>
+                        {r.skills.length} 技能
+                      </span>
+                    )}
+                  </b>
+                  <span className="muted small">{r.intro}</span>
+                </span>
               </label>
             ))}
             {agents.map((a) => (
               <label key={a.id} className="card-item">
                 <input type="checkbox" checked={chosen.has(a.id)} onChange={() => toggle(chosen, a.id, setChosen)} />
                 <AgentAvatar agent={a} size={26} />
-                <span><b>{a.name}{a.role && <span className="role-tag">{a.role}</span>}</b><span className="muted small">{a.sessions ? `${a.sessions} 个对话` : '还没有对话'}</span></span>
+                <span>
+                  <b>
+                    {a.name}
+                    {a.role && <span className="role-tag">{a.role}</span>}
+                    {!!a.skills?.length && (
+                      <span className="skill-count-tag" title={`专属技能：${a.skills.map((id) => skillNames[id] ?? id).join('、')}`}>
+                        {a.skills.length} 技能
+                      </span>
+                    )}
+                  </b>
+                  <span className="muted small">{a.sessions ? `${a.sessions} 个对话` : '还没有对话'}</span>
+                </span>
               </label>
             ))}
           </div>
@@ -164,9 +187,9 @@ export function GroupDialog({ agents, templates, onCreate, onClose }: {
   );
 }
 
-/** 群设置：成员和职位、群公告、工作文件夹、没 @ 时谁回答、接力上限、删群 */
-export function GroupSettings({ group, agents, onChanged, onAgentsChanged, onClose, onDelete, onOpenMember }: {
-  group: Group; agents: Agent[];
+/** 群设置：成员和职位、专属技能、群公告、工作文件夹、没 @ 时谁回答、接力上限、删群 */
+export function GroupSettings({ group, agents, skillNames = {}, onChanged, onAgentsChanged, onClose, onDelete, onOpenMember }: {
+  group: Group; agents: Agent[]; skillNames?: Record<string, string>;
   onChanged: () => void; onAgentsChanged: () => void; onClose: () => void;
   onDelete: () => Promise<void>; onOpenMember: (id: string) => void;
 }) {
@@ -174,11 +197,15 @@ export function GroupSettings({ group, agents, onChanged, onAgentsChanged, onClo
   const [saved, setSaved] = useState<string | null>(null);
   const [noticePath, setNoticePath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [allSkills, setAllSkills] = useState<Skill[]>([]);
+  const [editingSkills, setEditingSkills] = useState<string | null>(null);
   const members = group.members.flatMap((id) => agents.find((a) => a.id === id) ?? []);
   const others = agents.filter((a) => !group.members.includes(a.id));
   useEffect(() => {
     void api.groupNotice(group.id).then((n) => { setNotice(n.content); setSaved(n.content); setNoticePath(n.path); }).catch(() => {});
+    void api.skills().then((r) => setAllSkills(r.skills.filter((s) => !s.error && s.enabled))).catch(() => {});
   }, [group.id]);
+  const skillLabel = (id: string) => allSkills.find((s) => s.id === id)?.name ?? skillNames[id] ?? id;
   const patch = async (b: Parameters<typeof api.updateGroup>[1]) => {
     setError(null);
     try {
@@ -207,6 +234,17 @@ export function GroupSettings({ group, agents, onChanged, onAgentsChanged, onClo
       setError((e as Error).message);
     }
   };
+  const toggleSkill = async (a: Agent, skillId: string) => {
+    const cur = a.skills ?? [];
+    const next = cur.includes(skillId) ? cur.filter((x) => x !== skillId) : [...cur, skillId];
+    setError(null);
+    try {
+      await api.updateAgent(a.id, { skills: next });
+      onAgentsChanged();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
   return (
     <aside className="group-drawer" aria-label="群设置">
       <div className="group-drawer-head">
@@ -215,23 +253,47 @@ export function GroupSettings({ group, agents, onChanged, onAgentsChanged, onClo
       </div>
       <div className="group-drawer-body">
         <section className="agent-field">
-          <div className="agent-label row-label"><span>成员（{members.length}）</span><span>职位点了就能改</span></div>
-          {members.map((a) => (
-            <div key={a.id} className="member-row">
-              <AgentAvatar agent={a} size={30} />
-              <div className="member-text">
-                <b>{a.name}</b>
-                <input
-                  key={`${a.id}-${a.role}`}
-                  className="role-input" defaultValue={a.role} placeholder="写个职位，比如：设计师" maxLength={12} aria-label={`${a.name}的职位`}
-                  onBlur={(e) => void setRole(a, e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
-                />
+          <div className="agent-label row-label"><span>成员（{members.length}）</span><span>职位和技能点了就能改</span></div>
+          {members.map((a) => {
+            const picking = editingSkills === a.id;
+            const attached = a.skills ?? [];
+            return (
+              <div key={a.id} className="member-block">
+                <div className="member-row">
+                  <AgentAvatar agent={a} size={30} />
+                  <div className="member-text">
+                    <b>{a.name}</b>
+                    <input
+                      key={`${a.id}-${a.role}`}
+                      className="role-input" defaultValue={a.role} placeholder="写个职位，比如：设计师" maxLength={12} aria-label={`${a.name}的职位`}
+                      onBlur={(e) => void setRole(a, e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
+                    />
+                  </div>
+                  <button className={`mini-link ${picking ? 'on' : 'quiet'}`} onClick={() => setEditingSkills(picking ? null : a.id)}>
+                    技能{attached.length ? `(${attached.length})` : ''}
+                  </button>
+                  <button className="mini-link" onClick={() => onOpenMember(a.id)}>私聊</button>
+                  {members.length > 2 && <button className="mini-link quiet" onClick={() => void patch({ members: group.members.filter((m) => m !== a.id) })}>移出</button>}
+                </div>
+                {attached.length > 0 && !picking && (
+                  <div className="member-skills">
+                    {attached.map((id) => <span key={id} className="skill-pill">{skillLabel(id)}</span>)}
+                  </div>
+                )}
+                {picking && (
+                  <div className="member-skill-picker">
+                    {allSkills.length ? allSkills.map((s) => (
+                      <label key={s.id} className={`skill-pick-item ${attached.includes(s.id) ? 'on' : ''}`}>
+                        <input type="checkbox" checked={attached.includes(s.id)} onChange={() => void toggleSkill(a, s.id)} />
+                        <span><b>{s.name}</b><span className="muted small">{s.description}</span></span>
+                      </label>
+                    )) : <p className="muted small">还没有已启用的技能，去「技能与工具」安装。</p>}
+                  </div>
+                )}
               </div>
-              <button className="mini-link" onClick={() => onOpenMember(a.id)}>私聊</button>
-              {members.length > 2 && <button className="mini-link quiet" onClick={() => void patch({ members: group.members.filter((m) => m !== a.id) })}>移出</button>}
-            </div>
-          ))}
+            );
+          })}
           {others.length > 0 && (
             <select className="input" value="" aria-label="添加成员" onChange={(e) => { if (e.target.value) void patch({ members: [...group.members, e.target.value] }); }}>
               <option value="">＋ 添加成员…</option>
@@ -526,30 +588,78 @@ export function RelayCard({ count, next, done, busy, onContinue, onEnd }: {
   );
 }
 
-/** 群聊话题的空白页：成员是谁、怎么用，几个可以直接点的开头 */
-export function GroupWelcome({ group, members, onPick }: { group: Group; members: Agent[]; onPick: (text: string) => void }) {
+/** 群聊话题的空白页：成员是谁、各自专属技能、怎么用，几个可以直接点的开头 */
+export function GroupWelcome({ group, members, skillNames = {}, folder, onPick, onFolder }: {
+  group: Group; members: Agent[]; skillNames?: Record<string, string>;
+  folder?: string | null;
+  onPick: (text: string) => void;
+  onFolder?: () => void;
+}) {
   const first = members[0]?.name ?? '';
   const lead = leaderOf(group, members);
-  const ideas = group.mode === 'lead'
+  const reviewer = group.reviewer ? members.find((a) => a.id === group.reviewer) : undefined;
+  const isCoding = group.mode === 'lead' && members.some((m) => /前端|后端|测试|开发|技术负责人|审查/.test(m.role));
+  const showRoster = group.mode === 'lead' || members.some((m) => (m.skills?.length ?? 0) > 0);
+  const ideas = isCoding
     ? [
-        '帮我把这个需求拆成任务，分工完成并独立验收：',
-        '先调研当前目录结构，规划一下重构步骤再动手',
-        '@所有人 先各自介绍一下你们在这个小队里负责什么',
+        '先熟悉当前项目结构，然后规划并实现一个新功能（自动分工 + 独立验收）：',
+        '帮我排查并修复一个 Bug，补齐自动化测试并做代码审查：',
+        '给当前代码库做一次架构、性能与安全巡检，输出按优先级排序的改造方案',
       ]
-    : [
-        '@所有人 先各自说说你们能帮我做什么',
-        first ? `@${first} 我想做一件事，你先帮我理清楚` : '',
-        '这件事大概要多久？',
-      ].filter(Boolean);
+    : group.mode === 'lead'
+      ? [
+          '帮我把这个需求拆成任务，分工完成并独立验收：',
+          '先调研当前目录结构，规划一下重构步骤再动手',
+          '@所有人 先各自介绍一下你们在这个小队里负责什么',
+        ]
+      : [
+          '@所有人 先各自说说你们能帮我做什么',
+          first ? `@${first} 我想做一件事，你先帮我理清楚` : '',
+          '这件事大概要多久？',
+        ].filter(Boolean);
   return (
     <div className="welcome">
       <div className="welcome-mark"><GroupAvatar group={group} agents={members} size={60} /></div>
       <h2 className="welcome-title">{group.name}</h2>
       <p className="welcome-sub">
         {group.mode === 'lead'
-          ? `${members.map((a) => nameOf(a)).join('、')}。直接说目标：组长 ${lead?.name ?? '成员'} 只读拆解任务，成员在各自隔离上下文里执行，再由独立验收人逐项把关。@ 某人则直接单独找他。`
+          ? `直接说目标：组长 ${lead?.name ?? '成员'} 只读拆解任务，成员在各自隔离上下文里执行，再由独立验收人${reviewer ? `（${reviewer.name}）` : ''}逐项把关。@ 某人则直接单独找他。`
           : `${members.map((a) => nameOf(a)).join('、')}。@ 谁谁就接活；不 @ 的话，Kaze 挑最合适的一个人回答；成员说完可以 @ 下一个接着做。`}
       </p>
+      {showRoster && (
+        <div className="team-roster">
+          {members.map((a) => {
+            const isLead = group.mode === 'lead' && a.id === lead?.id;
+            const isRev = group.mode === 'lead' && a.id === reviewer?.id;
+            return (
+              <div key={a.id} className="team-card">
+                <div className="team-card-head">
+                  <AgentAvatar agent={a} size={26} />
+                  <div className="team-card-title">
+                    <span className="team-card-name">
+                      <b>{a.name}</b>
+                      {isLead && <span className="team-badge lead">组长</span>}
+                      {isRev && <span className="team-badge rev">验收</span>}
+                    </span>
+                    {a.role && <span className="muted small">{a.role}</span>}
+                  </div>
+                </div>
+                {!!a.skills?.length && (
+                  <div className="team-card-skills">
+                    {a.skills.map((id) => <span key={id} className="skill-pill">{skillNames[id] ?? id}</span>)}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {onFolder && !folder && (
+        <div className="team-folder-tip">
+          <span className="muted small">还没绑定代码目录，绑定后成员可以直接读代码、改文件和跑测试</span>
+          <button className="link" onClick={onFolder}>选项目文件夹…</button>
+        </div>
+      )}
       <div className="suggestions">
         {ideas.map((t, i) => <button key={t} className="suggestion" style={{ animationDelay: `${200 + i * 60}ms` }} onClick={() => onPick(t)}>{t}</button>)}
       </div>

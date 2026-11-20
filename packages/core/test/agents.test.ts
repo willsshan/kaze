@@ -6,8 +6,9 @@ import { Store } from '../src/store.ts';
 import { Vault } from '../src/vault/vault.ts';
 import { Journal } from '../src/vault/journal.ts';
 import type { Notes } from '../src/vault/notes.ts';
-import { MemoryService, dayKey } from '../src/memory/memory.ts';
-import { Agents, DEFAULT_AGENT, personaText } from '../src/agent/agents.ts';
+import { LIMITS, MemoryService, countChars, dayKey, screen } from '../src/memory/memory.ts';
+import { Agents, DEFAULT_AGENT, ROLE_TEMPLATES, personaText } from '../src/agent/agents.ts';
+import { SKILL_PRESETS } from '../src/skills/presets.ts';
 import { Scheduler } from '../src/schedule/schedule.ts';
 import { NoteIndex } from '../src/search/note-index.ts';
 import { buildTools, type ToolContext } from '../src/agent/tools.ts';
@@ -93,9 +94,30 @@ describe('多个 Agent', () => {
     expect(sch.add({ kind: 'remind', title: '喝水', repeat: { type: 'daily', time: '10:00' } }).agentId).toBe(DEFAULT_AGENT);
   });
 
-  it('人格模板', () => {
+  it('人格模板与专属技能持久化：所有岗位模板人格都在字数上限内、通过安全检查、技能 ID 全部有效', () => {
+    const { agents, memory } = setup();
     expect(personaText('小风')).toContain('名字：小风');
     expect(personaText('小风', 'life')).toContain('## 擅长');
+
+    const presetIds = new Set(SKILL_PRESETS.map((p) => p.id));
+    for (const tpl of ROLE_TEMPLATES) {
+      const text = personaText(tpl.name, tpl.key);
+      expect(countChars(text), tpl.key).toBeLessThanOrEqual(LIMITS.persona);
+      expect(screen(text), tpl.key).toBeNull();
+      for (const sid of tpl.skills ?? []) expect(presetIds.has(sid), `${tpl.key}:${sid}`).toBe(true);
+    }
+
+    const fe = agents.create({ name: '小前', role: '前端工程师', template: 'frontend', skills: ['frontend-engineering', 'verification-loop', 'frontend-engineering'] });
+    expect(fe.skills).toEqual(['frontend-engineering', 'verification-loop']);
+    expect(agents.get(fe.id)!.skills).toEqual(['frontend-engineering', 'verification-loop']);
+    expect(fe.persona).toContain('## 工作准则');
+    expect(fe.persona).toContain('## 交付标准');
+    memory.as(fe).replace('persona', fe.persona, { reason: '初始化', tool: 'panel', actor: 'user', summary: '初始化小前人格' });
+    expect(memory.as(fe).read('persona')).toContain('名字：小前');
+
+    const updated = agents.update(fe.id, { skills: ['frontend-engineering', 'tdd-workflow'] });
+    expect(updated.skills).toEqual(['frontend-engineering', 'tdd-workflow']);
+    expect(agents.get(fe.id)!.skills).toEqual(['frontend-engineering', 'tdd-workflow']);
   });
 
   it('别的 Agent 的记忆：检索不到、读不了、浏览时看不见；日记里只看得到自己的近况', async () => {

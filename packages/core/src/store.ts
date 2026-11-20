@@ -6,7 +6,7 @@ import { indexText } from './search/cjk.ts';
 import { searchChats, type ChatSearchOptions } from './search/chats.ts';
 import { stripTaskPrefix, stripTime } from './agent/prompt.ts';
 import { SCHEDULE_GRANTS_MIGRATION, SCHEDULE_MIGRATION } from './schedule/schedule.ts';
-import { AGENTS_MIGRATION } from './agent/agents.ts';
+import { AGENT_SKILLS_MIGRATION, AGENTS_MIGRATION } from './agent/agents.ts';
 import { GROUPS_MIGRATION, GROUPS_V2_MIGRATION } from './group/groups.ts';
 import { SERVER_KEY_MIGRATION, SERVERS_MIGRATION } from './ssh/servers.ts';
 import { VISION_MIGRATION } from './vision/vision.ts';
@@ -120,6 +120,8 @@ const MIGRATIONS = [
    ALTER TABLE sessions ADD COLUMN db_perm TEXT;`,
   // 群聊第二版：组长拆任务与独立验收人
   GROUPS_V2_MIGRATION,
+  // 每个 Agent 的专属附带技能清单
+  AGENT_SKILLS_MIGRATION,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */

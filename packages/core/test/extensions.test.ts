@@ -49,12 +49,25 @@ describe('技能', () => {
     expect(skills.list().map((x) => x.id).sort()).toEqual(['nodesc', s.id].sort());
   });
 
-  it('提示词里每个技能只占一行', () => {
+  it('提示词里每个技能只占一行；专属技能带【专属】标记排在前面', () => {
     const p = buildSystemPrompt({ vaultConnected: true, webSearch: false, skills: [{ name: '写周报', description: '要写周报时用' }], mcp: ['GitHub'] });
     expect(p).toContain('## 技能');
     expect(p).toContain('- 写周报：要写周报时用');
+    expect(p).not.toContain('【专属】');
     expect(p).toContain('MCP）：GitHub');
     expect(buildSystemPrompt({ vaultConnected: true, webSearch: false })).not.toContain('## 技能');
+
+    const pinned = buildSystemPrompt({
+      vaultConnected: true,
+      webSearch: false,
+      skills: [
+        { name: '前端工程规范', description: '前端开发时用', pinned: true },
+        { name: '写周报', description: '要写周报时用' },
+      ],
+    });
+    expect(pinned).toContain('- 【专属】前端工程规范：前端开发时用');
+    expect(pinned).toContain('- 写周报：要写周报时用');
+    expect(pinned).toContain('标有【专属】的是为你这个角色专门配备的技能');
   });
 });
 
@@ -254,7 +267,10 @@ metadata:
   });
 
   it('内置 ECC 精选技能库：内容安全、可按需单个/批量安装、幂等跳过、进改动记录且可撤销', () => {
-    expect(SKILL_PRESETS.length).toBeGreaterThanOrEqual(7);
+    expect(SKILL_PRESETS.length).toBeGreaterThanOrEqual(12);
+    for (const id of ['architecture-plan', 'frontend-engineering', 'backend-engineering', 'systematic-debugging', 'code-review-checklist']) {
+      expect(SKILL_PRESETS.some((p) => p.id === id), id).toBe(true);
+    }
     for (const p of SKILL_PRESETS) {
       expect(p.id && p.name && p.description && p.body && p.upstream).toBeTruthy();
       expect(p.bodyTokens).toBeGreaterThan(0);

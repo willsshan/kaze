@@ -258,7 +258,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       label: '记忆',
       description:
         '修改常驻记忆（每次对话都会带上的那几篇笔记）。target：about=用户是谁、偏好、长期关注（800 字内），memory=工作约定、目录习惯、环境信息（600 字内），' +
-        'today=今天在做什么、待补充什么（300 字内），persona=你的名字和说话方式（600 字内），' +
+        `today=今天在做什么、待补充什么（${LIMITS.today} 字内），persona=你的名字和说话方式（${LIMITS.persona} 字内），` +
         (ctx.project
           ? `project=只和当前工作文件夹有关的（${LIMITS.project} 字内）：怎么运行、测试、构建，代码的写法（约定）；定下的方案和原因（决定）；踩过的坑、别碰的地方（注意）；做到哪了、还差什么（进展，做完的及时删掉）。项目说明（AGENTS.md 等）里已经写了的不用再记。`
           : `project=工作文件夹的项目记忆（${LIMITS.project} 字内，只有绑定了文件夹的对话能用）。`) +

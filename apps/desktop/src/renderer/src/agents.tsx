@@ -28,7 +28,7 @@ const COLORS = ['#c0673e', '#7e9c82', '#a8691b', '#8a5a8c', '#4f7a9a', '#9a4f5f'
  */
 export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona, onExport, onClose }: {
   agent: Agent | null; templates: AgentTemplate[];
-  onSave: (b: { name: string; role: string; avatar: string; color: string; template?: string }) => Promise<void>;
+  onSave: (b: { name: string; role: string; avatar: string; color: string; template?: string; skills?: string[] }) => Promise<void>;
   onDelete?: () => Promise<void>;
   onEditPersona?: () => void;
   onExport?: () => void;
@@ -41,9 +41,20 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
   const [role, setRole] = useState(agent?.role ?? '');
   const [avatar, setAvatar] = useState(agent ? agent.avatar : first?.avatar ?? EMOJIS[0]);
   const [color, setColor] = useState(agent ? agent.color : first?.color ?? COLORS[0]);
+  const [allSkills, setAllSkills] = useState<Skill[]>([]);
+  const [skills, setSkills] = useState<string[]>(agent?.skills ?? []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isKaze = !!agent?.isDefault;
+
+  useEffect(() => {
+    if (creating) return;
+    void api.skills().then((r) => setAllSkills(r.skills.filter((s) => !s.error && s.enabled))).catch(() => {});
+  }, [creating]);
+
+  const toggleSkill = (id: string) => {
+    setSkills((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  };
 
   const pickTemplate = (key: string) => {
     const t = templates.find((x) => x.key === key);
@@ -58,7 +69,7 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
     setBusy(true);
     setError(null);
     try {
-      await onSave({ name, role, avatar, color, ...(creating && template ? { template } : {}) });
+      await onSave({ name, role, avatar, color, ...(creating ? (template ? { template } : {}) : { skills }) });
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -116,6 +127,19 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
             </div>
           </div>
         )}
+        {!creating && allSkills.length > 0 && (
+          <details className="agent-field card-details">
+            <summary className="agent-label">专属技能（已选 {skills.filter((id) => allSkills.some((s) => s.id === id)).length} 个，干活时优先启用）</summary>
+            <div className="card-list">
+              {allSkills.map((s) => (
+                <label key={s.id} className="card-item">
+                  <input type="checkbox" checked={skills.includes(s.id)} onChange={() => toggleSkill(s.id)} />
+                  <span><b>{s.name}</b><span className="muted small">{s.description}</span></span>
+                </label>
+              ))}
+            </div>
+          </details>
+        )}
         {!creating && onEditPersona && (
           <p className="muted small">说话方式、擅长什么写在人格里：<button className="link" onClick={onEditPersona}>去「记忆 → 人格」改</button></p>
         )}
@@ -146,14 +170,19 @@ const hasItems = (md: string) => /^\s*-\s+\S/m.test(md);
  */
 export function CardExportDialog({ agent, onClose }: { agent: Agent; onClose: () => void }) {
   const [skills, setSkills] = useState<Skill[]>([]);
-  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [picked, setPicked] = useState<Set<string>>(() => new Set(agent.skills ?? []));
   const [memory, setMemory] = useState<string | null>(null);
   const [withMemory, setWithMemory] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<{ path: string; skipped: string[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    void api.skills().then((r) => setSkills(r.skills.filter((s) => !s.error))).catch(() => {});
+    void api.skills().then((r) => {
+      const valid = r.skills.filter((s) => !s.error);
+      setSkills(valid);
+      const ids = new Set(valid.map((s) => s.id));
+      setPicked((prev) => new Set([...prev].filter((id) => ids.has(id))));
+    }).catch(() => {});
     void api.memory(agent.id).then((m) => setMemory(m.available && hasItems(m.files.memory.content) ? m.files.memory.content : null)).catch(() => {});
   }, [agent.id]);
   const toggle = (id: string) => {

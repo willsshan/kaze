@@ -99,7 +99,9 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
   todoReminders.start();
   for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => { dbClients.closeAll(); void mcp.close().finally(() => process.exit(0)); });
   const token = process.env.KAZE_CORE_TOKEN ?? randomBytes(24).toString('hex');
-  const groupChat = new GroupChat({ store, runtime, groups, agents, gateway, notes, journal, onRoundEnd: (id) => background.touch(id) });
+  const groupChat = new GroupChat({ store, runtime, groups, agents, gateway, notes, journal, skills, onRoundEnd: (id) => background.touch(id) });
+  // 首次启动预置开箱即用的「代码团队」（小架/小前/小后/小测/小审）及各自专属技能
+  groupChat.ensurePresetCodingTeam();
   const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients });
   return new Promise((resolve) => {
     serve({ fetch: app.fetch, hostname: '127.0.0.1', port: Number(process.env.KAZE_CORE_PORT ?? 0) }, (addr) => {

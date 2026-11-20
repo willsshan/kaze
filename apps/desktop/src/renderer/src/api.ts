@@ -59,7 +59,7 @@ export type ProjectMemoryDetail = ProjectMemory & { body: string; exists: boolea
 /** 群：带上有几个话题、群公告的位置 */
 export type Group = GroupInfo & { topics: number; noticePath: string | null };
 export type { GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep };
-export type GroupTemplate = { key: string; name: string; intro: string; goal: string; mode?: GroupMode; roles: { key: string; name: string; role: string; avatar: string; color: string; intro: string }[] };
+export type GroupTemplate = { key: string; name: string; intro: string; goal: string; mode?: GroupMode; roles: { key: string; name: string; role: string; avatar: string; color: string; intro: string; skills?: string[] }[] };
 export type Thinking = 'off' | 'low' | 'medium' | 'high' | 'max';
 export type ModelInfo = {
   ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean;
@@ -135,8 +135,8 @@ export const api = {
   setDbPerm: (sessionId: string, perm: ServerPerm) => json<{ perm: ServerPerm }>(`/sessions/${sessionId}/db-perm`, { method: 'PUT', body: JSON.stringify({ perm }) }),
   setServerPerm: (sessionId: string, perm: ServerPerm) => json<{ perm: ServerPerm }>(`/sessions/${sessionId}/server-perm`, { method: 'PUT', body: JSON.stringify({ perm }) }),
   agents: () => json<{ agents: Agent[]; templates: AgentTemplate[] }>('/agents'),
-  createAgent: (b: { name: string; role?: string; avatar: string; color: string; template?: string }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),
-  updateAgent: (id: string, b: { name?: string; role?: string; avatar?: string; color?: string }) => json<Agent>(`/agents/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  createAgent: (b: { name: string; role?: string; avatar: string; color: string; template?: string; skills?: string[] }) => json<Agent>('/agents', { method: 'POST', body: JSON.stringify(b) }),
+  updateAgent: (id: string, b: { name?: string; role?: string; avatar?: string; color?: string; skills?: string[] }) => json<Agent>(`/agents/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
   exportCard: (id: string, b: { memory: boolean; skills: string[] }) =>
     json<{ fileName: string; text: string; skipped: string[] }>(`/agents/${id}/card`, { method: 'POST', body: JSON.stringify(b) }),
   previewCard: (text: string) => json<CardPreview>('/agent-cards/preview', { method: 'POST', body: JSON.stringify({ text }) }),

@@ -75,8 +75,21 @@ export function App() {
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupTemplates, setGroupTemplates] = useState<GroupTemplate[]>([]);
   const [groupDialog, setGroupDialog] = useState(false);
+  const [skillNames, setSkillNames] = useState<Record<string, string>>({});
   const group = groups.find((g) => g.id === agentId);
   const agent = agents.find((a) => a.id === agentId) ?? agents.find((a) => a.isDefault);
+
+  const refreshSkillNames = useCallback(async () => {
+    try {
+      const r = await api.skills();
+      const map: Record<string, string> = {};
+      for (const p of r.presets) map[p.id] = p.name;
+      for (const s of r.skills) map[s.id] = s.name;
+      setSkillNames(map);
+    } catch {
+      // 后台没连上时忽略
+    }
+  }, []);
 
   const refreshAgents = useCallback(async () => {
     try {
@@ -85,12 +98,13 @@ export function App() {
       setTemplates(r.templates);
       setGroups(g.groups);
       setGroupTemplates(g.templates);
+      void refreshSkillNames();
       // 记住的 Agent 或群被删了：回到 Kaze
       if (!r.agents.some((a) => a.id === agentRef.current) && !g.groups.some((x) => x.id === agentRef.current)) setAgentId('kaze');
     } catch {
       // 后台没连上时状态栏会提示
     }
-  }, []);
+  }, [refreshSkillNames]);
 
   const refreshSessions = useCallback(async (forAgent?: string) => {
     try {
@@ -222,16 +236,21 @@ export function App() {
     void openSession(t.sessionId);
   };
 
-  const newChat = async (workspace?: string, server?: string, db?: string) => {
+  useEffect(() => {
+    if (view === 'chat') void refreshSkillNames();
+  }, [view, refreshSkillNames]);
+
+  const newChat = async (workspace?: string, server?: string, db?: string, draft?: string) => {
     const s = await api.createSession(agentRef.current, workspace, server, db);
+    if (draft) saveDraft(s.id, { text: draft, refs: [] });
     await refreshSessions();
     void refreshAgents();
     setCurrent(s.id);
     setView('chat');
   };
-  // 在文件夹里干活：选一个文件夹，新对话绑定它
+  // 在文件夹里干活：选一个文件夹，新对话（或群聊话题）绑定它
   const newFolderChat = async () => {
-    const path = await window.kaze.pickFolder('选一个文件夹，Kaze 会在里面干活');
+    const path = await window.kaze.pickFolder(group ? `选一个项目文件夹，${group.name}会在里面协作开发` : '选一个文件夹，Kaze 会在里面干活');
     if (path) await newChat(path);
   };
   // 服务器、数据库：侧边栏按服务器、数据库分组要用名字；新对话按钮旁边可以直接连一台服务器或一个数据库
@@ -249,10 +268,9 @@ export function App() {
     try { localStorage.setItem('kaze.serversTab', tab); } catch { /* 记不住就算了 */ }
     setView('servers');
   };
-  // 侧边栏：绑定了文件夹的对话按项目分组，其余的放在「最近对话」
+  // 侧边栏：绑定了文件夹的对话和群聊话题按项目分组，其余的放在「最近对话 / 话题」
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  // 群聊的话题不按文件夹分组（整个群用同一个工作文件夹）
-  const projects = group ? [] : [...sessions.reduce((m, s) => {
+  const projects = [...sessions.reduce((m, s) => {
     if (s.workspace) m.set(s.workspace, [...(m.get(s.workspace) ?? []), s]);
     return m;
   }, new Map<string, Session[]>())];
@@ -265,7 +283,7 @@ export function App() {
     if (s.db) m.set(s.db, [...(m.get(s.db) ?? []), s]);
     return m;
   }, new Map<string, Session[]>())];
-  const plain = group ? sessions : sessions.filter((s) => !s.workspace && !s.server && !s.db);
+  const plain = sessions.filter((s) => !s.workspace && !s.server && !s.db);
   const deleteSession = async (s: Session) => {
     if (!confirm(`删除对话「${s.title}」？\n\n对话内容会彻底删掉，以后也搜不到；Kaze 在这个对话里改过的笔记不受影响。`)) return;
     try {
@@ -372,7 +390,7 @@ export function App() {
         <div className="panel-head">
           <div className="panel-head-text">
             <div className="agent-name">{group?.name ?? agent?.name ?? 'Kaze'}{!group && (!agent || agent.isDefault) && <span className="agent-kanji">風</span>}</div>
-            <div className="muted small">{group ? `${group.members.length} 位成员` : agent?.role || (!agent || agent.isDefault ? '懂你的私人助理' : agent.sessions ? `${agent.sessions} 个对话` : '还没有对话')}</div>
+            <div className="muted small">{group ? `${group.members.length} 位成员${group.mode === 'lead' ? ' · 组长拆任务' : ''}` : agent?.role || (!agent || agent.isDefault ? '懂你的私人助理' : agent.sessions ? `${agent.sessions} 个对话` : '还没有对话')}</div>
           </div>
           {!group && agent && (
             <button className="panel-edit" title={`编辑「${agent.name}」`} aria-label={`编辑「${agent.name}」`} onClick={() => setAgentDialog({ agent })}>
@@ -385,9 +403,9 @@ export function App() {
             <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
             {group ? '新话题' : '新对话'}
           </button>
-          {!group && <button className="new-folder" title="在文件夹里干活：选一个文件夹，Kaze 可以在里面看文件、改文件、执行命令" onClick={() => void newFolderChat()}>
+          <button className="new-folder" title={group ? `在项目文件夹里开新话题：选一个文件夹，${group.name}可以在里面协作读写代码、跑测试` : '在文件夹里干活：选一个文件夹，Kaze 可以在里面看文件、改文件、执行命令'} onClick={() => void newFolderChat()}>
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /><path d="M8 7.4v3.6M6.2 9.2h3.6" strokeLinecap="round" /></svg>
-          </button>}
+          </button>
           {!group && (
             <div className="server-menu-wrap">
               <button className="new-folder" title="连服务器或数据库：选一台服务器或一个数据库开新对话，每一步都在你手里" aria-expanded={serverMenu} onClick={() => setServerMenu((v) => !v)}>
@@ -421,7 +439,7 @@ export function App() {
           <span>搜索对话</span>
           <kbd>{mod('K')}</kbd>
         </button>
-        <div className="section-label">{group ? '话题' : serverGroups.length ? '服务器' : dbGroups.length ? '数据库' : projects.length ? '项目' : '最近对话'}</div>
+        <div className="section-label">{serverGroups.length ? '服务器' : dbGroups.length ? '数据库' : projects.length ? '项目' : group ? '话题' : '最近对话'}</div>
         <div className="sessions">
           {serverGroups.map(([id, list]) => {
             const srv = servers.find((x) => x.id === id);
@@ -480,6 +498,8 @@ export function App() {
                 agent={group ? undefined : agent}
                 group={group}
                 agents={agents}
+                skillNames={skillNames}
+                onPickFolder={() => void newFolderChat()}
                 onGroupChanged={() => void refreshAgents()}
                 onOpenMember={(id) => void switchAgent(id)}
                 onGroupDeleted={() => void refreshAgents().then(() => switchAgent('kaze'))}
@@ -493,8 +513,25 @@ export function App() {
               />
             ) : group ? (
               <div className="empty">
-                <GroupWelcome group={group} members={group.members.flatMap((id) => agents.find((a) => a.id === id) ?? [])} onPick={() => void newChat()} />
-                <div className="empty-actions"><button className="btn-primary" onClick={() => void newChat()}>开始新话题</button></div>
+                <GroupWelcome
+                  group={group}
+                  members={group.members.flatMap((id) => agents.find((a) => a.id === id) ?? [])}
+                  skillNames={skillNames}
+                  onPick={(t) => void newChat(undefined, undefined, undefined, t)}
+                />
+                <div className="empty-actions">
+                  {group.mode === 'lead' ? (
+                    <>
+                      <button className="btn-primary" onClick={() => void newFolderChat()}>选项目文件夹开始</button>
+                      <button className="btn-outline" onClick={() => void newChat()}>开始新话题</button>
+                    </>
+                  ) : (
+                    <>
+                      <button className="btn-primary" onClick={() => void newChat()}>开始新话题</button>
+                      <button className="btn-outline" onClick={() => void newFolderChat()}>在文件夹里干活</button>
+                    </>
+                  )}
+                </div>
               </div>
             ) : (
               <Empty agent={agent} onNew={() => void newChat()} onFolder={() => void newFolderChat()} />
@@ -544,7 +581,7 @@ export function App() {
           onClose={() => setAgentDialog(null)}
           onSave={async (b) => {
             if (agentDialog.agent) {
-              await api.updateAgent(agentDialog.agent.id, { name: b.name, role: b.role, avatar: b.avatar, color: b.color });
+              await api.updateAgent(agentDialog.agent.id, { name: b.name, role: b.role, avatar: b.avatar, color: b.color, skills: b.skills });
               await refreshAgents();
             } else {
               const a = await api.createAgent(b);
@@ -570,6 +607,7 @@ export function App() {
         <GroupDialog
           agents={agents}
           templates={groupTemplates}
+          skillNames={skillNames}
           onClose={() => setGroupDialog(false)}
           onCreate={async (b) => {
             const r = await api.createGroup(b);
@@ -677,9 +715,9 @@ function Welcome({ onPick, folder, db, agent, memory }: { onPick?: (text: string
   );
 }
 
-function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory }: {
+function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFolder, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory }: {
   /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字）；group：这是群聊话题 */
-  sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
+  sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; skillNames?: Record<string, string>; onPickFolder?: () => void; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
   focus?: SearchTarget | null; onFocusDone?: () => void;
   onGroupChanged?: () => void; onOpenMember?: (id: string) => void; onGroupDeleted?: () => void;
   /** 标题栏的「项目记忆」：到记忆页打开这个文件夹的那篇 */
@@ -1148,7 +1186,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
       )}
       <div className={`messages ${find ? 'finding' : ''}`} ref={listRef} onScroll={onScroll}>
         {loaded && !turns.length && (group
-          ? <GroupWelcome group={group} members={members} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />
+          ? <GroupWelcome group={group} members={members} skillNames={skillNames} folder={detail?.workspace} onFolder={onPickFolder} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />
           : <Welcome
               agent={agent}
               folder={detail?.workspace}
@@ -1328,6 +1366,7 @@ function Chat({ sessionId, agent, group, agents = [], title, autoSend, onAutoSen
         <GroupSettings
           group={group}
           agents={agents}
+          skillNames={skillNames}
           onChanged={() => onGroupChanged?.()}
           onAgentsChanged={() => onGroupChanged?.()}
           onClose={() => setShowSettings(false)}

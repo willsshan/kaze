@@ -81,9 +81,16 @@ export function createApp(deps: AppDeps) {
   app.post('/sessions', async (c) => {
     type Body = { workspace?: string; agent?: string; server?: string; db?: string; memoryOff?: boolean };
     const body = await c.req.json<Body>().catch(() => ({}) as Body);
-    // 群聊的新话题：默认绑定群的工作文件夹（文件夹不在了就不绑）
+    // 群聊的新话题：传了 workspace 就用传入的，否则默认绑定群的工作文件夹（文件夹不在了就不绑）
     const group = isGroupId(body.agent) ? groups.get(body.agent) : undefined;
     if (group) {
+      if (body.workspace) {
+        try {
+          return c.json(store.createSession(group.id, '新话题', new Workspace(body.workspace).root));
+        } catch (e) {
+          return c.json({ error: (e as Error).message }, 400);
+        }
+      }
       let ws: string | null = null;
       try {
         ws = group.workspace ? new Workspace(group.workspace).root : null;
@@ -375,6 +382,7 @@ export function createApp(deps: AppDeps) {
     const status = notes.status();
     if (status.error) return c.json({ error: status.error }, 400);
     config.update({ vault: status.path });
+    if (status.path) groupChat.syncVaultFiles();
     runtime.invalidate();
     return c.json(status);
   });
@@ -409,7 +417,7 @@ export function createApp(deps: AppDeps) {
     groups: groups.list().map(groupView),
     templates: GROUP_TEMPLATES.map((t) => ({
       key: t.key, name: t.name, intro: t.intro, goal: t.goal, ...(t.mode ? { mode: t.mode } : {}),
-      roles: t.roles.flatMap((k) => ROLE_TEMPLATES.filter((r) => r.key === k).map(({ key, name, role, avatar, color, intro }) => ({ key, name, role, avatar, color, intro }))),
+      roles: t.roles.flatMap((k) => ROLE_TEMPLATES.filter((r) => r.key === k).map(({ key, name, role, avatar, color, intro, skills }) => ({ key, name, role, avatar, color, intro, skills: skills ?? [] }))),
     })),
   }));
   app.post('/groups', async (c) => {
@@ -466,7 +474,7 @@ export function createApp(deps: AppDeps) {
   const agentFolderUsed = (folder: string) => !!notes.vault && existsSync(join(notes.vault.root, KAZE_AREA, 'Agents', folder));
   app.get('/agents', (c) => c.json({ agents: agents.list().map(agentView), templates: AGENT_TEMPLATES.map(({ key, name, avatar, color, intro }) => ({ key, name, avatar, color, intro })) }));
   app.post('/agents', async (c) => {
-    const b = await c.req.json<{ name: string; role?: string; avatar?: string; color?: string; template?: string }>();
+    const b = await c.req.json<{ name: string; role?: string; avatar?: string; color?: string; template?: string; skills?: string[] }>();
     try {
       const vault = notes.vault;
       const a = agents.create(b, agentFolderUsed);
@@ -481,9 +489,9 @@ export function createApp(deps: AppDeps) {
     const id = c.req.param('id');
     const before = agents.get(id);
     if (!before) return c.json({ error: 'not found' }, 404);
-    const b = await c.req.json<{ name?: string; role?: string; avatar?: string; color?: string }>();
+    const b = await c.req.json<{ name?: string; role?: string; avatar?: string; color?: string; skills?: string[] }>();
     try {
-      const a = agents.update(id, { name: b.name, role: b.role, avatar: b.avatar, color: b.color });
+      const a = agents.update(id, { name: b.name, role: b.role, avatar: b.avatar, color: b.color, skills: b.skills });
       // 改了名字：人格文件里的「名字：」跟着改，下一个对话起就用新名字
       if (a.name !== before.name && notes.vault) {
         const persona = runtime.memoryOf(before).read('persona');

@@ -1,13 +1,15 @@
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/store.ts';
+import { ConfigStore } from '../src/config.ts';
 import { Vault } from '../src/vault/vault.ts';
 import { Journal } from '../src/vault/journal.ts';
 import type { Notes } from '../src/vault/notes.ts';
 import { MemoryService } from '../src/memory/memory.ts';
-import { Agents, DEFAULT_AGENT } from '../src/agent/agents.ts';
+import { Agents, DEFAULT_AGENT, DEFAULT_CODING_TEAM } from '../src/agent/agents.ts';
+import { Skills } from '../src/skills/skills.ts';
 import { buildSystemPrompt } from '../src/agent/prompt.ts';
 import { Groups, groupSection, isPass, parseMentions, renderDelta } from '../src/group/groups.ts';
 import { formatActivitySummary, parsePlan, parseVerdict, pickLeader, pickReviewer } from '../src/group/orchestrator.ts';
@@ -39,6 +41,7 @@ function fakeRuntime(store: Store, agents: Agents, memory: MemoryService, script
     memoryOf: (a: Parameters<MemoryService['as']>[0]) => memory.as(a),
     deleteSession: (id: string) => { store.deleteSession(id); return null; },
     reload() {},
+    invalidate() {},
   };
   return rt;
 }
@@ -54,20 +57,22 @@ function fakeGateway(reply: string) {
   return { gateway, calls };
 }
 
-function setup(script: Record<string, string[]> = {}, routeReply = '{"who":"小工","why":"问的是工作量"}') {
-  const root = join(mkdtempSync(join(tmpdir(), 'kaze-groups-')), 'notes');
+function setup(script: Record<string, string[]> = {}, routeReply = '{"who":"小工","why":"问的是工作量"}', opts: { connectVault?: boolean } = {}) {
+  const base = mkdtempSync(join(tmpdir(), 'kaze-groups-'));
+  const root = join(base, 'notes');
   mkdirSync(root, { recursive: true });
   const vault = Vault.init(root);
   const store = new Store(':memory:');
-  const journal = new Journal(store.db, join(root, '..', 'blobs'));
-  const notes = { vault, available: true, reindexSoon: () => {}, reindexNow: () => {} } as unknown as Notes;
+  const journal = new Journal(store.db, join(base, 'blobs'));
+  const notes = { vault: opts.connectVault === false ? null : vault, available: opts.connectVault !== false, reindexSoon: () => {}, reindexNow: () => {} } as unknown as Notes;
   const memory = new MemoryService(notes, journal);
   const agents = new Agents(store.db);
   const groups = new Groups(store.db);
+  const skills = new Skills(join(base, 'data'), new ConfigStore(join(base, 'data')), notes, journal);
   const runtime = fakeRuntime(store, agents, memory, script);
   const { gateway, calls } = fakeGateway(routeReply);
-  const chat = new GroupChat({ store, runtime: runtime as unknown as Runtime, groups, agents, gateway, notes, journal });
-  return { root, store, agents, groups, runtime, chat, memory, calls, notes, journal, gateway };
+  const chat = new GroupChat({ store, runtime: runtime as unknown as Runtime, groups, agents, gateway, notes, journal, skills });
+  return { base, root, vault, store, agents, groups, runtime, chat, memory, calls, notes, journal, gateway, skills };
 }
 
 const ids = (store: Store, topic: string) => store.loadGroupMessages(topic).map((m) => `${m.kind}:${m.speaker}`);
@@ -516,5 +521,72 @@ describe('群聊第二版：组长拆任务编排（只读规划 → 隔离执�
     // 致命余额错误后，s2 不应继续消耗调用，直接标 stopped
     expect(plan.steps[1].status).toBe('stopped');
     expect(env.chat.display(topic).some((m) => m.kind === 'review' && m.review?.pass)).toBe(false);
+  });
+
+  it('预置「代码团队」：5 位研发角色、各自优化提示词与专属技能开箱即用；幂等且尊重用户删除', () => {
+    const env = setup();
+    const seeded = env.chat.ensurePresetCodingTeam();
+    expect(seeded).not.toBeNull();
+    expect(seeded!.name).toBe(DEFAULT_CODING_TEAM.name);
+    expect(seeded!.mode).toBe('lead');
+
+    const members = seeded!.members.map((id) => env.agents.get(id)!);
+    expect(members.map((m) => [m.name, m.role])).toEqual([
+      ['小架', '技术负责人'],
+      ['小前', '前端工程师'],
+      ['小后', '后端工程师'],
+      ['小测', '测试工程师'],
+      ['小审', '代码审查员'],
+    ]);
+    // 默认组长 = 小架，默认独立验收人 = 小审
+    expect(seeded!.leader).toBe(members[0].id);
+    expect(seeded!.reviewer).toBe(members[4].id);
+
+    // 每个成员都配有符合定位的专属技能，且全部已自动安装到 Kaze/Skills/
+    const installedIds = new Set(env.skills.active().map((s) => s.id));
+    for (const m of members) {
+      expect(m.skills.length, m.name).toBeGreaterThanOrEqual(2);
+      for (const sid of m.skills) {
+        expect(installedIds.has(sid), `${m.name}:${sid}`).toBe(true);
+        expect(existsSync(join(env.root, 'Kaze/Skills', sid, 'SKILL.md'))).toBe(true);
+      }
+      const personaFile = join(env.root, 'Kaze/Agents', m.folder, '人格.md');
+      expect(existsSync(personaFile)).toBe(true);
+      expect(readFileSync(personaFile, 'utf-8')).toContain('## 工作准则');
+    }
+    expect(readFileSync(join(env.root, 'Kaze/群聊/代码团队.md'), 'utf-8')).toContain('架构规划');
+
+    // 再次调用幂等，不重复建群
+    expect(env.chat.ensurePresetCodingTeam()).toBeNull();
+    expect(env.groups.list()).toHaveLength(1);
+
+    // 用户删除「代码团队」后再次启动，尊重用户决定，不再强行重建
+    expect(env.chat.deleteGroup(seeded!.id)).toBeNull();
+    expect(env.chat.ensurePresetCodingTeam()).toBeNull();
+    expect(env.groups.list()).toHaveLength(0);
+  });
+
+  it('未连笔记文件夹时预置代码团队，后续连上笔记文件夹后自动同步技能、人格与群公告', () => {
+    const env = setup({}, undefined, { connectVault: false });
+    const seeded = env.chat.ensurePresetCodingTeam();
+    expect(seeded).not.toBeNull();
+    // 没连笔记库时，技能先落盘在 dataDir/skills/
+    expect(env.skills.active().length).toBeGreaterThanOrEqual(10);
+    expect(existsSync(join(env.root, 'Kaze/群聊/代码团队.md'))).toBe(false);
+
+    // 模拟用户在首次引导/设置里连上了笔记文件夹
+    const mutableNotes = env.notes as unknown as { vault: Vault | null; available: boolean };
+    mutableNotes.vault = env.vault;
+    mutableNotes.available = true;
+    env.chat.syncVaultFiles();
+
+    expect(existsSync(join(env.root, 'Kaze/群聊/代码团队.md'))).toBe(true);
+    for (const id of seeded!.members) {
+      const m = env.agents.get(id)!;
+      expect(existsSync(join(env.root, 'Kaze/Agents', m.folder, '人格.md'))).toBe(true);
+      for (const sid of m.skills) {
+        expect(existsSync(join(env.root, 'Kaze/Skills', sid, 'SKILL.md'))).toBe(true);
+      }
+    }
   });
 });
