@@ -7,6 +7,7 @@ export { Store, type Session } from './store.ts';
 export { ConfigStore, DEFAULT_CONFIG, DEFAULT_BROWSER_CONFIG, type Config, type BrowserConfig } from './config.ts';
 export type { BrowserStatus, BrowserTab } from './browser/browser.ts';
 export type { DetectedBrowser } from './browser/detect.ts';
+export type { DshImportResult, DshScanResult, DshSessionSummary } from './import/dsh.ts';
 export type { ChatEvent, DisplayMessage } from './agent/runtime.ts';
 export type { JournalEntry } from './vault/journal.ts';
 export type { NotesStatus } from './vault/notes.ts';

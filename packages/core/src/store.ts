@@ -235,6 +235,31 @@ export class Store {
     return s;
   }
 
+  /** 导入外部历史会话（例如 DSH）：保留原始创建/更新时间、自动建全文检索索引，并标记已复盘避免触发批量旧会话后台复盘 */
+  importSession(input: { agentId?: string; title: string; workspace: string | null; createdAt: number; updatedAt: number; messages: AgentMessage[] }): Session {
+    const id = randomUUID();
+    const agentId = input.agentId ?? 'kaze';
+    const createdAt = Math.max(0, Math.round(input.createdAt || Date.now()));
+    const updatedAt = Math.max(createdAt, Math.round(input.updatedAt || createdAt));
+    const s: Session = {
+      id, agentId, title: input.title, createdAt, updatedAt,
+      model: null, thinking: null, workspace: input.workspace, approval: null,
+      parentId: null, server: null, serverPerm: null, db: null, dbPerm: null, memoryOff: false,
+    };
+    tx(this.db, () => {
+      this.db
+        .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, reviewed_upto) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, s.workspace, input.messages.length);
+      const ins = this.db.prepare('INSERT INTO messages (session_id, seq, role, json, created_at) VALUES (?, ?, ?, ?, ?)');
+      input.messages.forEach((m, i) => {
+        const ts = typeof (m as { timestamp?: unknown }).timestamp === 'number' ? ((m as { timestamp: number }).timestamp || updatedAt) : updatedAt;
+        ins.run(s.id, i, m.role, JSON.stringify(m), ts);
+        this.indexMessage(s.id, i, m, ts);
+      });
+    });
+    return s;
+  }
+
   getSession(id: string): Session | undefined {
     const r = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Record<string, never> | undefined;
     return r && toSession(r);

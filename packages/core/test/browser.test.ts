@@ -205,5 +205,5 @@ describe.skipIf(!hasChrome)('真实 Chromium 无头端到端烟测', () => {
         // Windows 上 Chrome 子进程释放临时目录句柄可能略有延迟
       }
     }
-  }, 30_000);
+  }, 45_000);
 });

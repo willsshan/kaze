@@ -43,6 +43,7 @@ import type { Databases } from './databases/databases.ts';
 import type { DbClients } from './databases/client.ts';
 import type { BrowserManager } from './browser/browser.ts';
 import { PREVIEW_CSP, PreviewStore, type ThemeVars } from './rich/preview.ts';
+import { importDshSessions, scanDshSessions } from './import/dsh.ts';
 import { TodoError, viewOf, ymd, type TodoInput, type TodoPatch, type TodoRef, type Todos } from './todos/todos.ts';
 
 export type AppDeps = {
@@ -101,6 +102,32 @@ export function createApp(deps: AppDeps) {
   app.post('/browser/close', async (c) => {
     await browser?.close();
     return c.json({ ok: true });
+  });
+
+  // ---------- 一键导入 DSH（DeepSeek Harness）会话 ----------
+  app.get('/import/dsh/scan', (c) => {
+    const root = c.req.query('root') || undefined;
+    const includeSubagents = c.req.query('includeSubagents') === '1' || c.req.query('includeSubagents') === 'true';
+    try {
+      return c.json(scanDshSessions(store, { root, includeSubagents }));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/import/dsh', async (c) => {
+    const body = await c.req.json<{ root?: string; ids?: string[]; agent?: string; bindWorkspace?: boolean; includeSubagents?: boolean }>().catch(() => ({} as { root?: string; ids?: string[]; agent?: string; bindWorkspace?: boolean; includeSubagents?: boolean }));
+    try {
+      const agentId = agents.resolve(body.agent).id;
+      return c.json(importDshSessions(store, {
+        root: body.root,
+        ids: body.ids,
+        agentId,
+        bindWorkspace: body.bindWorkspace,
+        includeSubagents: body.includeSubagents,
+      }));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
   });
 
   app.get('/health', (c) => c.json({ ok: true }));

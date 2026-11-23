@@ -26,9 +26,10 @@ export function Diff({ text }: { text: string }) {
 
 // ---------- 设置 ----------
 
-export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved, onOpenUpdate }: {
+export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved, onOpenUpdate, onOpenDshImport }: {
   notes: NotesInfo | null;
   onOpenUpdate: () => void;
+  onOpenDshImport?: () => void;
   onNotesChanged: () => Promise<void>;
   onSettingsChanged: () => Promise<void>;
   onKeySaved: () => Promise<void>;
@@ -140,6 +141,24 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
       </section>
 
       {config && <BrowserSettings config={config} onUpdated={setConfig} />}
+
+      {onOpenDshImport && (
+        <>
+          <h2>导入历史会话</h2>
+          <p className="muted small">
+            把 DeepSeek Harness（DSH）里的历史会话一键迁移到 Kaze，自动去重、保留原项目文件夹关联并支持全局搜索和直接续聊。
+          </p>
+          <section className="box">
+            <div className="row">
+              <div>
+                <div>导入 DSH 会话</div>
+                <div className="muted small">自动扫描 <code>~/.dsh/sessions</code>（或 <code>$DSH_HOME</code>），兼容 `.jsonl` 与 `.jsonl.zstd` 格式</div>
+              </div>
+              <button className="btn-outline" onClick={onOpenDshImport}>扫描并导入…</button>
+            </div>
+          </section>
+        </>
+      )}
 
       <h2>关于与更新</h2>
       <AboutUpdate onOpen={onOpenUpdate} />

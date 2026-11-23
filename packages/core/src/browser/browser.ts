@@ -1,7 +1,7 @@
 // 浏览器管理器：负责启动/连接 Chromium 系浏览器（独立专用资料目录或附着已有 CDP 端口），
 // 管理标签页、无障碍树快照、截图与交互操作。全程只用 Node 22 内置能力，零重型依赖。
-import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BrowserConfig } from '../config.ts';
 import { formatAxTree, type AxRef, type CdpAxNode } from './ax.ts';
@@ -135,7 +135,7 @@ export class BrowserManager {
 
   /** 配置改了或用户点关闭时，断开连接并停掉 Kaze 自己拉起的浏览器进程 */
   async close(): Promise<void> {
-    this.client?.close();
+    const cli = this.client;
     this.client = null;
     this.activeTargetId = null;
     this.refs.clear();
@@ -146,10 +146,22 @@ export class BrowserManager {
     this.proc = null;
     this.httpBase = null;
     this.starting = null;
-    if (p && !p.killed) {
+    // 先尝试通过 CDP 让浏览器优雅退出（Windows 上能一并回收所有子进程并立刻释放文件句柄）
+    if (p && cli?.isOpen) {
+      await cli.send('Browser.close', {}, undefined, 1_500).catch(() => {});
+    }
+    cli?.close();
+    if (p && !p.killed && p.exitCode === null) {
       try { p.kill('SIGTERM'); } catch { /* 忽略 */ }
       await new Promise<void>((r) => {
-        const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* 忽略 */ } r(); }, 2_000);
+        const t = setTimeout(() => {
+          if (process.platform === 'win32' && p.pid) {
+            try { spawnSync('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore', timeout: 3_000 }); } catch { /* 忽略 */ }
+          } else {
+            try { p.kill('SIGKILL'); } catch { /* 忽略 */ }
+          }
+          r();
+        }, 2_000);
         p.once('exit', () => { clearTimeout(t); r(); });
       });
     }
@@ -211,22 +223,38 @@ export class BrowserManager {
     mkdirSync(profileDir, { recursive: true });
     const args = [
       `--remote-debugging-port=${port}`,
-      '--remote-debugging-address=127.0.0.1',
       `--user-data-dir=${profileDir}`,
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-default-apps',
+      '--disable-extensions',
       '--disable-sync',
+      '--no-service-autorun',
+      '--password-store=basic',
       '--window-size=1280,840',
       ...(cfg.headless ? ['--headless=new', '--disable-gpu'] : []),
       'about:blank',
     ];
     let stderr = '';
+    let listenedBase: string | null = null;
+    let notifyListening: (() => void) | null = null;
     const child = spawn(bin.path, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    child.stderr?.on('data', (d: Buffer) => { stderr = (stderr + d.toString('utf-8')).slice(-2_000); });
+    child.stderr?.on('data', (d: Buffer) => {
+      stderr = (stderr + d.toString('utf-8')).slice(-2_000);
+      const m = /DevTools listening on ws:\/\/([^/\s]+)\//i.exec(stderr);
+      if (m && !listenedBase) {
+        listenedBase = `http://${m[1]}`;
+        notifyListening?.();
+        notifyListening = null;
+      }
+    });
     let exited: string | null = null;
     child.once('exit', (code, sig) => {
       exited = `浏览器提前退出（code=${code ?? 'null'}, signal=${sig ?? 'null'}）${stderr.trim() ? `：${stderr.trim().slice(-200)}` : ''}`;
+      notifyListening?.();
+      notifyListening = null;
       if (this.proc === child) {
         this.proc = null;
         this.httpBase = null;
@@ -236,21 +264,44 @@ export class BrowserManager {
     });
     this.proc = child;
     this.browserName = bin.name;
-    const base = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + 12_000;
+    const activePortFile = join(profileDir, 'DevToolsActivePort');
+    const detectBase = (): string | null => {
+      if (listenedBase) return listenedBase;
+      if (existsSync(activePortFile)) {
+        try {
+          const p = readFileSync(activePortFile, 'utf-8').split(/\r?\n/)[0]?.trim();
+          if (p && /^\d+$/.test(p)) return `http://127.0.0.1:${p}`;
+        } catch { /* 忽略 */ }
+      }
+      return null;
+    };
+    const fallbackBase = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 25_000;
+    let lastErr = '';
     while (Date.now() < deadline) {
       if (exited) throw new Error(exited);
+      const readyBase = detectBase();
+      if (!readyBase && Date.now() < deadline - 8_000) {
+        // 先等 Chrome 在 stderr 打印 DevTools listening（避免 Windows 上反复连未监听端口触发每次 1~2 秒的 SYN 超时）
+        await new Promise<void>((r) => {
+          const t = setTimeout(() => { notifyListening = null; r(); }, 400);
+          notifyListening = () => { clearTimeout(t); r(); };
+        });
+        continue;
+      }
+      const probeBase = readyBase ?? fallbackBase;
       try {
-        const v = await cdpVersion(base, 1_000);
-        this.httpBase = base;
+        const v = await cdpVersion(probeBase, 3_000);
+        this.httpBase = probeBase;
         this.version = v.Browser ?? null;
-        return base;
-      } catch {
-        await sleep(180);
+        return probeBase;
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : String(e);
+        await sleep(250);
       }
     }
-    try { child.kill('SIGTERM'); } catch { /* 忽略 */ }
-    throw new Error(`启动 ${bin.name} 超时${stderr.trim() ? `：${stderr.trim().slice(-200)}` : ''}`);
+    await this.close();
+    throw new Error(`启动 ${bin.name} 超时${lastErr ? `（${lastErr}）` : ''}${stderr.trim() ? `：${stderr.trim().slice(-200)}` : ''}`);
   }
 
   /** 绑定并返回一个活跃页面（Tab）的 CDP 连接 */

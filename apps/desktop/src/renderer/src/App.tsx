@@ -17,6 +17,7 @@ import { getLive, liveSetters, retainLive, updateLive, useLive, useLiveStatus, t
 import { CopyButton, RefChips, RenameInput, loadDraft, loadSent, rememberSent, saveDraft, splitRefs, withRefs } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 import { BrowserApproval } from './rich.tsx';
+import { DshImportDialog } from './dsh.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
@@ -264,6 +265,7 @@ export function App() {
   const [serverMenu, setServerMenu] = useState(false);
   const [addServer, setAddServer] = useState(false);
   const [addDb, setAddDb] = useState(false);
+  const [dshImport, setDshImport] = useState(false);
   /** 「管理…」去「服务器」页的哪一栏（页面自己记着上次看的那栏） */
   const manage = (tab: 'servers' | 'databases') => {
     try { localStorage.setItem('kaze.serversTab', tab); } catch { /* 记不住就算了 */ }
@@ -434,6 +436,14 @@ export function App() {
               )}
             </div>
           )}
+          {!group && (
+            <button className="new-folder" title="一键导入 DSH（DeepSeek Harness）历史会话" aria-label="一键导入 DSH 会话" onClick={() => setDshImport(true)}>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M8 2.5v7.5M5.2 7.4 8 10.2l2.8-2.8" />
+                <path d="M2.75 10.5v1.75A1.25 1.25 0 0 0 4 13.5h8a1.25 1.25 0 0 0 1.25-1.25V10.5" />
+              </svg>
+            </button>
+          )}
         </div>
         <button className="side-search" onClick={() => setSearching(true)}>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden><circle cx="7" cy="7" r="4.6" /><path d="m10.4 10.4 3.4 3.4" /></svg>
@@ -562,6 +572,7 @@ export function App() {
             onNotesChanged={refreshNotes}
             onSettingsChanged={refreshSettings}
             onOpenUpdate={() => setUpdateOpen(true)}
+            onOpenDshImport={() => setDshImport(true)}
             onKeySaved={async () => {
               setHasKey(true);
               await refreshSessions();
@@ -573,6 +584,18 @@ export function App() {
       {addServer && <AddServerDialog onClose={() => setAddServer(false)} onAdded={(x) => { setAddServer(false); refreshServers(); void newChat(undefined, x.id); }} />}
       {addDb && <DatabaseDialog db={null} servers={servers} onClose={() => setAddDb(false)} onAddServer={() => { setAddDb(false); setAddServer(true); }}
         onSaved={(x) => { setAddDb(false); refreshDatabases(); void newChat(undefined, undefined, x.id); }} />}
+      {dshImport && (
+        <DshImportDialog
+          agentId={group ? 'kaze' : (agent?.id ?? 'kaze')}
+          agentName={group ? 'Kaze' : (agent?.name ?? 'Kaze')}
+          onImported={async () => {
+            await refreshSessions(group ? 'kaze' : undefined);
+            void refreshAgents();
+          }}
+          onOpenSession={(id) => void openSession(id)}
+          onClose={() => setDshImport(false)}
+        />
+      )}
       {whatsNew && <WhatsNew releases={whatsNew.releases} current={whatsNew.current} onClose={() => { markSeen(whatsNew.current); setWhatsNew(null); }} />}
       <SearchPanel open={searching} onClose={() => setSearching(false)} onOpen={openHit} ownerName={(id) => agents.find((a) => a.id === id)?.name ?? groups.find((g) => g.id === id)?.name ?? 'Kaze'} />
       {agentDialog && (

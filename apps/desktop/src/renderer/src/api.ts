@@ -1,6 +1,6 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { BrowserConfig, BrowserStatus, DetectedBrowser, DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
-export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
+import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
 /** 服务器：busy 表示有对话正在改它 */
@@ -250,6 +250,16 @@ export const api = {
   browserStatus: () => json<BrowserStatus>('/browser/status'),
   testBrowser: () => json<{ ok: boolean; version?: string; browser?: string; error?: string }>('/browser/test', { method: 'POST', body: '{}' }),
   closeBrowser: () => json<{ ok: boolean }>('/browser/close', { method: 'POST', body: '{}' }),
+  // 一键导入 DSH（DeepSeek Harness）会话
+  scanDsh: (opts: { root?: string; includeSubagents?: boolean } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.root) q.set('root', opts.root);
+    if (opts.includeSubagents) q.set('includeSubagents', '1');
+    const qs = q.toString();
+    return json<DshScanResult>(`/import/dsh/scan${qs ? `?${qs}` : ''}`);
+  },
+  importDsh: (b: { root?: string; ids?: string[]; agent?: string; bindWorkspace?: boolean; includeSubagents?: boolean }) =>
+    json<DshImportResult>('/import/dsh', { method: 'POST', body: JSON.stringify(b) }),
 
   // 对话整理成笔记
   noteInfo: (id: string) => json<NoteInfo>(`/sessions/${id}/note`),
