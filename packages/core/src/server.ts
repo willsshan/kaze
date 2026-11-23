@@ -27,6 +27,7 @@ import { fetchModelIds, MAGPIE } from './llm/providers.ts';
 import type { CustomProvider } from './config.ts';
 import { APPROVAL_MODES, type ApprovalMode } from './agent/approvals.ts';
 import { Workspace, WorkspaceError } from './workspace/workspace.ts';
+import { sandboxInfo } from './workspace/sandbox.ts';
 import type { Changes } from './workspace/changes.ts';
 import { AGENT_TEMPLATES, AgentError, DEFAULT_AGENT, GROUP_TEMPLATES, ROLE_TEMPLATES, type Agents, type AgentInfo } from './agent/agents.ts';
 import { GroupError, isGroupId, noticePath, type GroupInfo, type GroupMode, type Groups } from './group/groups.ts';
@@ -431,6 +432,8 @@ export function createApp(deps: AppDeps) {
     }
   });
 
+  app.get('/sandbox/status', (c) => c.json({ ...sandboxInfo(), enabled: config.get().sandbox.enabled }));
+
   app.get('/settings', (c) => c.json(config.get()));
   app.put('/settings', async (c) => {
     const patch = await c.req.json<Partial<Config>>();
@@ -438,6 +441,9 @@ export function createApp(deps: AppDeps) {
     const updated = config.update(patch);
     if (patch.browser !== undefined) {
       await browser?.close();
+      runtime.invalidate();
+    }
+    if (patch.sandbox !== undefined) {
       runtime.invalidate();
     }
     return c.json(updated);

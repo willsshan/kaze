@@ -1,20 +1,32 @@
 // 在工作文件夹里执行命令：macOS 用用户的 shell，Windows 用 PowerShell。
 // 不能交互（没有输入）、有超时、点停止会连子进程一起结束；输出边跑边推给界面，交给模型的部分掐头去尾控制长度。
 import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createWriteStream, mkdirSync, readdirSync, statSync, unlinkSync, type WriteStream } from 'node:fs';
+import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { shellPath } from '../shell-env.ts';
+import { wrapSandboxedProgram, type SandboxOptions } from './sandbox.ts';
 
 const WIN = process.platform === 'win32';
 /** 交给模型的输出：保留开头和结尾 */
 const HEAD = 6_000;
 const TAIL = 18_000;
+/** 落盘的完整命令日志最多保留最近多少份 */
+const MAX_SPILL_FILES = 50;
 
 export type CommandResult = {
   exitCode: number | null;
-  /** 给模型看的输出（太长时中间省略） */
+  /** 给模型看的输出（太长时中间省略；若配置了 spillDir 会附上完整日志路径） */
   output: string;
   status: 'done' | 'failed' | 'timeout' | 'stopped';
   durationMs: number;
+  /** 本次命令是否在 OS 级沙箱中执行 */
+  sandboxed?: boolean;
+  /** 超长输出自动落盘后的完整日志绝对路径 */
+  spillPath?: string;
+  /** 原始总行数（仅超长落盘时提供） */
+  totalLines?: number;
 };
 
 /** 命令的环境：去掉 Kaze 自己的 API Key，免得被命令打印出来；关掉分页和颜色 */
@@ -60,7 +72,7 @@ function descendants(pid: number): number[] {
  * 结束命令和它派生的所有程序。只杀进程组不够：开发服务器、数据库之类常会自己另开会话脱离出去，
  * 杀不到就会一直跑着，还占着输出管道让命令永远「没结束」。
  */
-function killTree(pid: number) {
+export function killTree(pid: number) {
   if (WIN) {
     try { spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { /* 已经退出了 */ }
     return;
@@ -68,6 +80,25 @@ function killTree(pid: number) {
   const kids = descendants(pid);
   for (const target of [-pid, pid, ...kids.flatMap((k) => [-k, k])]) {
     try { process.kill(target, 'SIGKILL'); } catch { /* 已经退出了，或不是进程组 */ }
+  }
+}
+
+/** 清理超出的旧命令日志，只保留最近 MAX_SPILL_FILES 份 */
+function pruneSpillLogs(dir: string) {
+  try {
+    const entries = readdirSync(dir)
+      .filter((f) => f.endsWith('.log'))
+      .map((f) => {
+        const full = join(dir, f);
+        try { return { full, mtime: statSync(full).mtimeMs }; } catch { return null; }
+      })
+      .filter((x): x is { full: string; mtime: number } => !!x)
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const old of entries.slice(MAX_SPILL_FILES)) {
+      try { unlinkSync(old.full); } catch { /* ignore */ }
+    }
+  } catch {
+    // 清理失败不影响命令执行
   }
 }
 
@@ -86,23 +117,57 @@ export function runCommand(opts: {
   stdout?: Writable;
   /** 超时或被停止时，除了结束本地进程还要做的事（连服务器时：把服务器上的那条命令也结束掉） */
   onStop?: () => void;
+  /** 超长输出落盘目录（不传则只截断不落盘） */
+  spillDir?: string;
+  /** 启用 OS 级命令沙箱（不传则直接执行） */
+  sandbox?: SandboxOptions;
 }): Promise<CommandResult> {
   const started = Date.now();
-  const { file, args } = opts.program ?? shellFor(opts.command);
+  const baseProg = opts.program ?? shellFor(opts.command);
+  const wrapped = opts.sandbox && !opts.program
+    ? wrapSandboxedProgram({ file: baseProg.file, args: baseProg.args }, opts.sandbox)
+    : { program: { file: baseProg.file, args: baseProg.args }, cleanup: () => {}, sandboxed: false };
+  const { file, args } = wrapped.program;
   return new Promise((resolve) => {
     let head = '';
     let tail = '';
     let dropped = 0;
+    let totalLines = 1;
+    let spillPath: string | undefined;
+    let spillStream: WriteStream | undefined;
+
+    const openSpill = () => {
+      if (spillStream || !opts.spillDir) return;
+      try {
+        mkdirSync(opts.spillDir, { recursive: true });
+        spillPath = join(opts.spillDir, `cmd-${Date.now()}-${randomUUID().slice(0, 6)}.log`);
+        spillStream = createWriteStream(spillPath, { flags: 'w' });
+        spillStream.on('error', () => { spillStream = undefined; spillPath = undefined; });
+        spillStream.write(head);
+        spillStream.write(tail);
+      } catch {
+        spillStream = undefined;
+        spillPath = undefined;
+      }
+    };
+
     const take = (text: string) => {
       if (closed) return;
       opts.onOutput?.(text);
+      for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) totalLines++;
+      if (spillStream) spillStream.write(text);
+      let rest = text;
       if (head.length < HEAD) {
         const room = HEAD - head.length;
-        head += text.slice(0, room);
-        text = text.slice(room);
+        head += rest.slice(0, room);
+        rest = rest.slice(room);
       }
-      tail += text;
+      tail += rest;
       if (tail.length > TAIL) {
+        if (!spillStream && opts.spillDir) {
+          // 第一次发生截断时，把已经收到的 head + tail（含本次 rest）整体落盘，后续增量直接追加
+          openSpill();
+        }
         dropped += tail.length - TAIL;
         tail = tail.slice(-TAIL);
       }
@@ -155,8 +220,26 @@ export function runCommand(opts: {
         child.stderr!.destroy();
       }
       closed = true;
-      const output = dropped ? `${head}\n…（中间省略了 ${dropped} 个字符）…\n${tail}` : head + tail;
-      resolve({ exitCode: code, output, status: status ?? (code === 0 ? 'done' : 'failed'), durationMs: Date.now() - started });
+      wrapped.cleanup();
+      const emitResult = () => {
+        if (spillPath && opts.spillDir) pruneSpillLogs(opts.spillDir);
+        const spillHint = spillPath
+          ? `\n（完整输出共 ${totalLines} 行，已保存到 ${spillPath}，可用 read_file 分段查阅）`
+          : '';
+        const output = dropped
+          ? `${head}\n…（中间省略了 ${dropped} 个字符${spillHint}）…\n${tail}`
+          : head + tail;
+        resolve({
+          exitCode: code,
+          output,
+          status: status ?? (code === 0 ? 'done' : 'failed'),
+          durationMs: Date.now() - started,
+          ...(wrapped.sandboxed ? { sandboxed: true } : {}),
+          ...(spillPath ? { spillPath, totalLines } : {}),
+        });
+      };
+      if (spillStream) spillStream.end(emitResult);
+      else emitResult();
     }
     child.on('error', (e) => finish(null, e));
     child.on('exit', (code) => waitDrain(code));

@@ -61,6 +61,15 @@ export const DEFAULT_BROWSER_CONFIG: BrowserConfig = {
   cdpUrl: 'http://127.0.0.1:9222',
 };
 
+export type SandboxConfig = {
+  /** 是否开启 OS 级命令沙箱（macOS Seatbelt / Linux Bubblewrap），将命令写入限制在工作文件夹内 */
+  enabled: boolean;
+};
+
+export const DEFAULT_SANDBOX_CONFIG: SandboxConfig = {
+  enabled: true,
+};
+
 export type Config = {
   models: Record<LogicalModel, ModelRef>;
   /** 笔记文件夹的绝对路径；null 表示还没连接 */
@@ -81,6 +90,8 @@ export type Config = {
   approval: 'ask' | 'auto' | 'full';
   /** 轻量浏览器工具（Browser Use）配置 */
   browser: BrowserConfig;
+  /** OS 级命令沙箱配置 */
+  sandbox: SandboxConfig;
 };
 
 export const DEFAULT_CONFIG: Config = {
@@ -98,6 +109,7 @@ export const DEFAULT_CONFIG: Config = {
   noteFolder: 'Kaze/对话笔记',
   approval: 'auto',
   browser: { ...DEFAULT_BROWSER_CONFIG },
+  sandbox: { ...DEFAULT_SANDBOX_CONFIG },
 };
 
 export class ConfigStore {
@@ -112,6 +124,7 @@ export class ConfigStore {
       ...saved,
       models: { ...DEFAULT_CONFIG.models, ...saved.models },
       browser: { ...DEFAULT_BROWSER_CONFIG, ...saved.browser },
+      sandbox: { ...DEFAULT_SANDBOX_CONFIG, ...saved.sandbox },
     };
     this.value.mcp = this.value.mcp.map((m) => mapSecrets(m, (v) => this.open(v)));
     if (existsSync(this.file)) {
@@ -131,6 +144,7 @@ export class ConfigStore {
       ...patch,
       models: { ...this.value.models, ...patch.models },
       browser: { ...this.value.browser, ...patch.browser },
+      sandbox: { ...this.value.sandbox, ...patch.sandbox },
     };
     this.save();
     return this.get();

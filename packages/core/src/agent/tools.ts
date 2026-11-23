@@ -42,6 +42,8 @@ export type ToolContext = {
   project?: string;
   /** 不带记忆的对话：没有 memory 工具；检索、阅读、浏览笔记时看不到记忆文件和近况区块 */
   memoryOff?: boolean;
+  /** 单会话只读子 Agent（explore / review）：用于把大范围代码调研或改动审查隔离在子上下文里，避免撑爆主对话 */
+  runSubagent?: (opts: { mode: 'explore' | 'review'; task: string; focusPaths?: string[] }, signal?: AbortSignal) => Promise<{ text: string; toolsCount: number; durationMs: number }>;
 };
 
 const READ_LIMIT = 12_000;
@@ -52,9 +54,10 @@ const text = (t: string, details: unknown = null): AgentToolResult<unknown> => (
 
 function tool<P extends TSchema>(def: {
   name: string; label: string; description: string; parameters: P;
+  executionMode?: 'parallel' | 'sequential';
   execute: (params: Static<P>, signal: AbortSignal | undefined, id: string) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
-  return { ...def, executionMode: 'sequential', execute: (id, params, signal) => def.execute(params, signal, id) };
+  return { ...def, executionMode: def.executionMode ?? 'sequential', execute: (id, params, signal) => def.execute(params, signal, id) };
 }
 
 /** 检查模型写的步骤清单：每条有内容、不重复，同一时间只有一条在做 */
@@ -97,6 +100,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
     tool({
       name: 'search',
       label: '检索',
+      executionMode: 'parallel',
       description: `全文检索用户的笔记${ctx.searchChats ? '和以前的对话' : ''}（中英文都可以）。笔记返回路径、所在小节和不超过 300 字的片段，需要全文时再用 read_note。`,
       parameters: Type.Object({
         query: Type.String({ description: '关键词或一句话' }),
@@ -135,6 +139,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
     tool({
       name: 'read_note',
       label: '读笔记',
+      executionMode: 'parallel',
       description: '读取一篇笔记的全文，或只读其中某个标题下的一节。路径相对于笔记文件夹。',
       parameters: Type.Object({
         path: Type.String({ description: '笔记路径，例如 工作/周报模板.md' }),
@@ -159,6 +164,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
     tool({
       name: 'list_notes',
       label: '浏览文件夹',
+      executionMode: 'parallel',
       description: '列出笔记文件夹里某个目录下的子目录和笔记。不传 dir 就列根目录。',
       parameters: Type.Object({ dir: Type.Optional(Type.String({ description: '相对路径，例如 工作' })) }),
       async execute({ dir }) {
@@ -214,6 +220,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
     tool({
       name: 'fetch_url',
       label: '读网页',
+      executionMode: 'parallel',
       description: '打开一个网页，返回正文文字。',
       parameters: Type.Object({ url: Type.String() }),
       async execute({ url }, signal) {
@@ -255,6 +262,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
     tool({
       name: 'render_html',
       label: '可视化展示',
+      executionMode: 'parallel',
       description:
         '在对话中直接渲染一张可交互的 HTML 预览卡片（图表、数据看板、趋势对比、流程图、交互表格、页面原型、计算器等）。' +
         '适合回答包含数据趋势、多维对比、数据库查询结果可视化或需要直观图示的问题。' +
@@ -347,6 +355,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       tool({
         name: 'web_search',
         label: '网页搜索',
+        executionMode: 'parallel',
         description: '联网搜索最新信息。返回标题、链接和摘要；需要细节时再用 fetch_url 打开。回答里注明来源链接。',
         parameters: Type.Object({ query: Type.String(), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }),
         async execute({ query, limit }, signal) {
@@ -550,6 +559,7 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       tool({
         name: 'use_skill',
         label: '使用技能',
+        executionMode: 'parallel',
         description: '读取一个技能的完整说明（技能清单见系统提示词「技能」一节）。说明里提到附带文件时，再用 file 参数读取。',
         parameters: Type.Object({
           name: Type.String({ description: '技能名' }),
@@ -561,6 +571,57 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
           if (file) return text(skills.readFile(s.id, file), { skill: s.id, file });
           const extra = s.files.length ? `\n\n---\n这个技能还附带了这些文件，需要时用 use_skill 的 file 参数读取：\n${s.files.map((f) => `- ${f}`).join('\n')}` : '';
           return text(`${skills.read(s.id)}${extra}`, { skill: s.id });
+        },
+      }),
+    );
+  }
+  if (ctx.runSubagent) {
+    const runSubagent = ctx.runSubagent;
+    tools.push(
+      tool({
+        name: 'spawn_subagent',
+        label: '子代理调研/审查',
+        executionMode: 'parallel',
+        description:
+          '派发一个独立上下文的只读子 Agent 执行大范围代码库调研（explore）或独立代码审查（review），最后只返回精炼结论，避免大量中间检索撑爆主对话上下文。' +
+          '适合：摸清陌生模块调用链、跨多目录排查根因、或在改完多处代码后请独立视角挑错。可并行派发多个子 Agent 分别调研不同模块；子 Agent 只读、不能改文件也不能递归派发。',
+        parameters: Type.Object({
+          mode: Type.Union([Type.Literal('explore'), Type.Literal('review')], { description: 'explore=代码/资料深度调研；review=独立代码与方案审查挑刺' }),
+          task: Type.String({ description: '给子 Agent 的清晰任务说明（要查什么、关注哪些边界、希望返回什么结构）' }),
+          focus_paths: Type.Optional(Type.Array(Type.String(), { maxItems: 10, description: '可选：建议子 Agent 优先查看的目录或文件路径' })),
+        }),
+        async execute({ mode, task, focus_paths }, signal, id) {
+          const started = Date.now();
+          try {
+            const res = await runSubagent({ mode, task, focusPaths: focus_paths }, signal);
+            const summary = res.text.trim() || '（子 Agent 未返回文字结论）';
+            return text(summary, {
+              activity: {
+                kind: 'subagent',
+                id,
+                mode,
+                task,
+                status: 'done',
+                toolsCount: res.toolsCount,
+                durationMs: res.durationMs,
+                summary: summary.slice(0, 4_000),
+              },
+            });
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            return text(`子 Agent 执行失败：${msg}`, {
+              activity: {
+                kind: 'subagent',
+                id,
+                mode,
+                task,
+                status: 'failed',
+                toolsCount: 0,
+                durationMs: Date.now() - started,
+                summary: msg,
+              },
+            });
+          }
         },
       }),
     );
@@ -658,6 +719,7 @@ export function describeTool(name: string, args: Record<string, unknown>): strin
       return `更新计划（做完 ${todos.filter((t) => t?.status === 'completed').length}/${todos.length}）`;
     }
     case 'render_html': return `展示视图「${a('title') || '交互卡片'}」`;
+    case 'spawn_subagent': return `${args?.mode === 'review' ? '子代理独立审查' : '子代理调研'}「${a('task').slice(0, 40)}」`;
     default: {
       const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args) ?? describeDbTool(name, args) ?? describeBrowserTool(name, args);
       if (w) return w;

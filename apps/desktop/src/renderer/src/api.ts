@@ -1,6 +1,6 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
-export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
+import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, SandboxConfig, SandboxInfo, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
 /** 服务器：busy 表示有对话正在改它 */
@@ -250,6 +250,8 @@ export const api = {
   browserStatus: () => json<BrowserStatus>('/browser/status'),
   testBrowser: () => json<{ ok: boolean; version?: string; browser?: string; error?: string }>('/browser/test', { method: 'POST', body: '{}' }),
   closeBrowser: () => json<{ ok: boolean }>('/browser/close', { method: 'POST', body: '{}' }),
+  // OS 级命令沙箱状态
+  sandboxStatus: () => json<SandboxInfo & { enabled: boolean }>('/sandbox/status'),
   // 一键导入 DSH（DeepSeek Harness）会话
   scanDsh: (opts: { root?: string; includeSubagents?: boolean } = {}) => {
     const q = new URLSearchParams();

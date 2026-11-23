@@ -4,7 +4,9 @@ export { searchChats, snippet, plainText, type ChatSearchResult, type ChatSearch
 export { startCore, type CoreInfo, type Notice } from './main.ts';
 export type { Schedule, Repeat } from './schedule/schedule.ts';
 export { Store, type Session } from './store.ts';
-export { ConfigStore, DEFAULT_CONFIG, DEFAULT_BROWSER_CONFIG, type Config, type BrowserConfig } from './config.ts';
+export { ConfigStore, DEFAULT_CONFIG, DEFAULT_BROWSER_CONFIG, DEFAULT_SANDBOX_CONFIG, type Config, type BrowserConfig, type SandboxConfig } from './config.ts';
+export { sandboxInfo, type SandboxInfo, type SandboxKind } from './workspace/sandbox.ts';
+export { ProcessManager, type ManagedProcessInfo, type ManagedProcessStatus } from './workspace/processes.ts';
 export type { BrowserStatus, BrowserTab } from './browser/browser.ts';
 export type { DetectedBrowser } from './browser/detect.ts';
 export type { DshImportResult, DshScanResult, DshSessionSummary } from './import/dsh.ts';

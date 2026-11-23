@@ -2,8 +2,8 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { Agent, type AgentEvent, type AgentMessage } from '@earendil-works/pi-agent-core';
-import type { AssistantMessage, ImageContent, Message } from '@earendil-works/pi-ai';
+import { Agent, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage, ImageContent, Message, Model } from '@earendil-works/pi-ai';
 import type { ModelGateway } from '../llm/gateway.ts';
 import type { Store } from '../store.ts';
 import type { ConfigStore, ThinkingLevel } from '../config.ts';
@@ -22,6 +22,8 @@ import type { Todos } from '../todos/todos.ts';
 import { Workspace, projectInstructions, sensitivePaths } from '../workspace/workspace.ts';
 import { workspaceTools, type Activity } from '../workspace/tools.ts';
 import { dangerousCommand, shellFor } from '../workspace/command.ts';
+import { isRoutineDevCommand, sandboxInfo } from '../workspace/sandbox.ts';
+import type { ProcessManager } from '../workspace/processes.ts';
 import type { AgentInfo, Agents } from './agents.ts';
 import { reviewCommand } from './reviewer.ts';
 import type { Changes } from '../workspace/changes.ts';
@@ -38,10 +40,10 @@ import type { BrowserManager } from '../browser/browser.ts';
 import { browserTools } from '../browser/tools.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
 
-/** 只读模式保留的查询/阅读工具（群聊组长规划与独立验收用，物理隔绝写文件和改状态操作） */
+/** 只读模式保留的查询/阅读工具（群聊组长规划、独立验收与单会话只读子 Agent 用，物理隔绝写文件和改状态操作） */
 export const READ_ONLY_TOOLS = new Set([
   'search', 'read_note', 'list_notes', 'web_search', 'fetch_url', 'use_skill',
-  'list_files', 'find_files', 'grep', 'read_file', 'local_read_file',
+  'list_files', 'find_files', 'grep', 'read_file', 'local_read_file', 'read_process', 'list_processes',
   'server_read_file', 'db_schema', 'render_html', 'browser_open', 'browser_inspect',
 ]);
 
@@ -125,6 +127,8 @@ type Live = {
   said: string[];
   /** 「替我审批」在这个对话里放行过的命令，一模一样的再来就不用再判断 */
   autoAllowed: Set<string>;
+  /** 本会话 read_file 读过的文件哈希（edit_file 防外部修改覆盖用） */
+  readHashes: Map<string, string>;
   /** 这一轮的停止信号：还没交给模型（比如正在压缩上下文）时点停止，也要能停下 */
   turn?: AbortController;
 };
@@ -163,6 +167,8 @@ export type RuntimeDeps = {
   databases?: Databases; dbClients?: DbClients;
   /** 轻量浏览器（Browser Use） */
   browser?: BrowserManager;
+  /** 后台常驻进程管理器 */
+  processes?: ProcessManager;
   /** 看图：当前模型看不了图时，找一个能看图的模型替它看 */
   vision?: Vision;
   /** Kaze 自己的数据目录：Kaze 看电脑上的文件时不能碰（里面有对话库和加密的密钥） */
@@ -203,7 +209,7 @@ export class Runtime {
     // 这个对话属于哪个 Agent：用它的人格、记忆和近况；「关于我」大家共享
     const agentInfo = this.agentOf(session?.agentId);
     const memory = this.memoryOf(agentInfo);
-    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, readOnly, emit: () => {}, unattended: false, referenced: new Set(), said: [], autoAllowed: new Set() };
+    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, readOnly, emit: () => {}, unattended: false, referenced: new Set(), said: [], autoAllowed: new Set(), readHashes: new Map() };
     for (const m of stored) {
       if (m.role !== 'user') continue;
       const t = stripTime(textOf(m.content));
@@ -226,6 +232,11 @@ export class Runtime {
         return false;
       }
       if (mode === 'auto' && req.kind === 'command' && !this.deps.approvals.isRemembered(sessionId, req)) {
+        // OS 沙箱已激活且属于常规开发/测试/构建命令：直接放行，免小模型审批往返
+        if (req.sandboxed && isRoutineDevCommand(req.command) && !dangerousCommand(req.command)) {
+          req.auto = 'OS 沙箱内常规开发命令';
+          return true;
+        }
         const verdict = await this.review(sessionId, live, req, signal);
         if (verdict.allow) {
           // 工具据此在命令记录上标「已替你批准」
@@ -272,7 +283,43 @@ export class Runtime {
     // 用户加了数据库：每个对话都能查（用名字指定哪一个）；连着数据库的对话只查它
     const dbs = session?.db ? (boundDb ? [boundDb] : []) : this.deps.databases?.list() ?? [];
     const browserOn = !!(this.deps.browser && this.deps.config.get().browser.enabled && !session?.server);
-    const tools = buildTools({
+    const spillDir = this.deps.dataDir ? join(this.deps.dataDir, 'command-logs') : undefined;
+    const sandboxOpts = workspace && !workspace.computer && this.deps.config.get().sandbox.enabled
+      ? { workspaceRoot: workspace.root, denyPaths: deny }
+      : undefined;
+    const sandboxActive = !!(sandboxOpts && sandboxInfo().available);
+    const allowSpillRead = (p: string): { abs: string; rel: string } | null => {
+      if (!spillDir || !existsSync(spillDir)) return null;
+      const abs = isAbsolute(p) ? resolve(p) : resolve(workspace?.root ?? spillDir, p);
+      if (!abs.endsWith('.log') || !existsSync(abs)) return null;
+      try {
+        const realSpill = realpathSync(spillDir);
+        const realFile = realpathSync(abs);
+        const rel = relative(realSpill, realFile);
+        if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return { abs: realFile, rel: realFile };
+      } catch {
+        // ignore
+      }
+      return null;
+    };
+    const model = this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null);
+    const thinkingLevel = this.gateway.clampThinking(model, (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel);
+    const workspaceToolList = workspace && this.deps.changes ? workspaceTools({
+      sessionId, workspace, changes: this.deps.changes, confirm, protect: (abs) => this.protectedInVault(abs),
+      spillDir,
+      sandbox: sandboxOpts,
+      processes: this.deps.processes,
+      readHashes: live.readHashes,
+      // 用户点名引用的文件或命令超长落盘日志：在文件夹以外也让读（存密钥的地方照样不行）
+      readOutside: (p) => {
+        const spill = allowSpillRead(p);
+        if (spill) return spill;
+        const abs = isAbsolute(p) ? resolve(p) : resolve(workspace.root, p);
+        return named(abs) ? new Workspace(homedir(), { computer: true, deny }).resolve(abs) : null;
+      },
+    }) : [];
+    let subagentTools: AgentTool<any>[] = [];
+    const baseTools = buildTools({
       sessionId,
       vault: () => this.deps.notes.vault,
       index: () => this.deps.notes.index,
@@ -290,16 +337,13 @@ export class Runtime {
       todos: this.deps.todos,
       unattended: () => live.unattended,
       project,
-    })
-      .concat(workspace && this.deps.changes ? workspaceTools({
-        sessionId, workspace, changes: this.deps.changes, confirm, protect: (abs) => this.protectedInVault(abs),
-        // 用户点名引用的文件：在文件夹以外也让读（存密钥的地方照样不行）
-        // 模型有时写成相对文件夹的路径（../资料/报告.pdf），也按文件夹换算后再比
-        readOutside: (p) => {
-          const abs = isAbsolute(p) ? resolve(p) : resolve(workspace.root, p);
-          return named(abs) ? new Workspace(homedir(), { computer: true, deny }).resolve(abs) : null;
-        },
-      }) : [])
+      runSubagent: !readOnly
+        ? (opts, signal) => this.runSubagent(sessionId, { workspace, model, thinkingLevel, readOnlyTools: subagentTools }, opts, signal)
+        : undefined,
+    });
+    subagentTools = [...baseTools, ...workspaceToolList].filter((t) => READ_ONLY_TOOLS.has(t.name));
+    const tools = baseTools
+      .concat(workspaceToolList)
       .concat(server && this.deps.servers && this.deps.ssh && this.deps.changes ? serverTools({
         sessionId, serverId: server.id, servers: this.deps.servers, ssh: this.deps.ssh, changes: this.deps.changes,
         perm: () => this.serverPerm(sessionId),
@@ -320,7 +364,6 @@ export class Runtime {
       .concat(browserOn && this.deps.browser ? browserTools({ browser: this.deps.browser, confirm }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
     const activeTools = readOnly ? tools.filter((t) => READ_ONLY_TOOLS.has(t.name)) : tools;
-    const model = this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null);
     const agent = new Agent({
       initialState: {
         messages: history,
@@ -328,11 +371,12 @@ export class Runtime {
           vaultConnected: !!this.deps.notes.vault,
           webSearch: !!webSearchKey(),
           browser: browserOn,
+          subagent: !readOnly,
           skills: orderedSkills,
           mcp: readOnly ? undefined : this.deps.mcp?.connectedNames(),
           workspace: session?.workspace
             ? workspace
-              ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace) }
+              ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace), sandboxed: sandboxActive }
               : { root: session.workspace, name: session.workspace, shell: '', missing: true }
             : undefined,
           computer: !session?.workspace && !session?.server && !session?.db && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
@@ -347,7 +391,7 @@ export class Runtime {
         }, memoryOff ? personaOnly(memory) : this.snapshot(sessionId, day, memory, project)),
         tools: activeTools,
         model,
-        thinkingLevel: this.gateway.clampThinking(model, (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel),
+        thinkingLevel,
       },
       streamFn: this.gateway.streamFn,
       // 当前模型看不了图：每张图换成能看图的模型写的转述再发过去
@@ -360,7 +404,7 @@ export class Runtime {
       },
       getApiKey: (provider) => this.gateway.apiKey(provider),
       sessionId,
-      toolExecution: 'sequential',
+      toolExecution: 'parallel',
     });
     live.agent = agent;
     // 开头的系统消息每次加载都重新生成，不用落库；之后新增的消息从 dbSeq 接着往后写
@@ -700,9 +744,79 @@ export class Runtime {
   deleteSession(sessionId: string): string | null {
     const l = this.live.get(sessionId);
     if (l?.agent.state.isStreaming) return '正在这个对话里回答，先停止再删除';
+    this.deps.processes?.stopSession(sessionId);
     this.live.delete(sessionId);
     this.store.deleteSession(sessionId);
     return null;
+  }
+
+  /**
+   * 运行单会话只读子 Agent（explore / review）：
+   * 独立内存会话、物理隔绝写工具且不能递归派发，最多 12 轮 / 90 秒，只把精炼结论返回给主 Agent。
+   */
+  private async runSubagent(
+    parentSessionId: string,
+    env: { workspace: Workspace | null; model: Model<any>; thinkingLevel: ThinkingLevel; readOnlyTools: AgentTool<any>[] },
+    opts: { mode: 'explore' | 'review'; task: string; focusPaths?: string[] },
+    signal?: AbortSignal,
+  ): Promise<{ text: string; toolsCount: number; durationMs: number }> {
+    const started = Date.now();
+    const rolePrompt = opts.mode === 'review'
+      ? '你是一个独立的代码与方案审查子代理（只读）。你的职责是客观挑刺：核查真实源码、边界条件、并发/安全隐患与回归风险，指出具体文件路径、行号与修复建议；不要客套，没有发现硬伤就直说通过。'
+      : '你是一个代码库与资料调研子代理（只读）。你的职责是用最少轮次、尽量并发调用只读工具（list_files / find_files / grep / read_file / search / read_note）摸清问题，然后给主代理返回结构清晰、带精确文件路径与行号的精炼结论。';
+    const wsLine = env.workspace && !env.workspace.computer
+      ? `\n当前工作文件夹：「${env.workspace.name}」（${env.workspace.root}），路径均相对此文件夹。`
+      : '';
+    const systemPrompt =
+      `${rolePrompt}${wsLine}\n` +
+      '约束：\n' +
+      '- 你处于严格只读模式，不能改文件也不能执行命令。\n' +
+      '- 多个独立的读/搜调用会在同一轮并发执行，尽量合并并发查完。\n' +
+      '- 控制最终汇报在 1500 字以内，优先给结论、关键文件/符号与证据。';
+
+    const focus = opts.focusPaths?.length ? `\n\n优先关注的路径：\n${opts.focusPaths.map((p) => `- ${p}`).join('\n')}` : '';
+    const sub = new Agent({
+      initialState: {
+        messages: [],
+        systemPrompt,
+        tools: env.readOnlyTools,
+        model: env.model,
+        thinkingLevel: env.thinkingLevel,
+      },
+      streamFn: this.gateway.streamFn,
+      getApiKey: (provider) => this.gateway.apiKey(provider),
+      toolExecution: 'parallel',
+    });
+
+    let toolsCount = 0;
+    let turns = 0;
+    const MAX_SUB_TURNS = 12;
+    const SUB_TIMEOUT_MS = 90_000;
+    const timer = setTimeout(() => sub.abort(), SUB_TIMEOUT_MS);
+    const onAbort = () => sub.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const unsub = sub.subscribe((e: AgentEvent) => {
+      if (e.type === 'tool_execution_start') toolsCount++;
+      else if (e.type === 'message_end' && e.message.role === 'assistant') {
+        const m = e.message as AssistantMessage;
+        this.gateway.record(m, 'subagent', 'kaze-main', parentSessionId);
+        if (++turns >= MAX_SUB_TURNS) sub.abort();
+      }
+    });
+
+    try {
+      await sub.prompt(`${opts.task}${focus}`);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      unsub();
+    }
+
+    const lastAssistant = [...sub.state.messages].reverse().find((m) => m.role === 'assistant') as AssistantMessage | undefined;
+    const reply = lastAssistant ? textOf(lastAssistant.content).trim() : '';
+    if (!reply && sub.state.errorMessage) throw new Error(sub.state.errorMessage);
+    return { text: reply, toolsCount, durationMs: Date.now() - started };
   }
 
   abort(sessionId: string) {

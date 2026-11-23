@@ -2,12 +2,13 @@
 // 所有路径都限制在这个文件夹里（包括通过链接跳出去的）；浏览和搜索跳过依赖、版本库和 .gitignore 里的内容。
 // 没有绑定文件夹的对话用「整台电脑」模式：从主目录开始，哪里都能看，但存密码、密钥、浏览器数据的地方不碰。
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export class WorkspaceError extends Error {}
 
 /** 浏览和搜索时总是跳过的目录：版本库、依赖、各种缓存 */
-const SKIP_DIRS = new Set([
+export const SKIP_DIRS = new Set([
   '.git', '.hg', '.svn', 'node_modules', 'bower_components', '.pnpm-store', '.yarn',
   '.next', '.nuxt', '.turbo', '.cache', '.parcel-cache', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
   '.venv', 'venv', '.tox', '.gradle', 'Pods', 'DerivedData', '.DS_Store',
@@ -40,8 +41,9 @@ export function globToRegex(glob: string): RegExp {
 }
 
 type Rule = { re: RegExp; negate: boolean; dirOnly: boolean; anchored: boolean };
+type ScopedRules = { base: string; rules: Rule[] };
 
-/** 根目录 .gitignore 的常用写法：名字、通配符、/开头锚定、/结尾只管目录、! 取反 */
+/** .gitignore 的常用写法：名字、通配符、/开头锚定、/结尾只管目录、! 取反 */
 export function parseGitignore(text: string): Rule[] {
   const rules: Rule[] = [];
   for (const raw of toLf(text).split('\n')) {
@@ -58,11 +60,15 @@ export function parseGitignore(text: string): Rule[] {
   return rules;
 }
 
-function ignored(rules: Rule[], rel: string, isDir: boolean): boolean {
+function ignoredScoped(chain: ScopedRules[], abs: string, isDir: boolean): boolean {
   let out = false;
-  for (const r of rules) {
-    if (r.dirOnly && !isDir) continue;
-    if (r.re.test(r.anchored ? rel : basename(rel))) out = !r.negate;
+  for (const scope of chain) {
+    const rel = relative(scope.base, abs).split(sep).join('/');
+    if (!rel || up(rel)) continue;
+    for (const r of scope.rules) {
+      if (r.dirOnly && !isDir) continue;
+      if (r.re.test(r.anchored ? rel : basename(rel))) out = !r.negate;
+    }
   }
   return out;
 }
@@ -117,7 +123,7 @@ export class Workspace {
   /** 上一次浏览或搜索因为范围太大提前停了 */
   partial = false;
   private readonly deny: string[];
-  private rules: Rule[] | null = null;
+  private readonly dirRules = new Map<string, Rule[]>();
 
   constructor(root: string, opts: WorkspaceOptions = {}) {
     if (!existsSync(root) || !statSync(root).isDirectory()) throw new WorkspaceError(`文件夹不存在：${root}`);
@@ -180,31 +186,90 @@ export class Workspace {
     return { abs, rel: this.show(abs) };
   }
 
-  private ignoreRules(): Rule[] {
-    if (this.rules) return this.rules;
-    const file = join(this.root, '.gitignore');
-    this.rules = !this.computer && existsSync(file) ? parseGitignore(readFileSync(file, 'utf-8')) : [];
-    return this.rules;
+  /** 读取单个目录下的 .gitignore（按目录缓存） */
+  private rulesAt(dirAbs: string): Rule[] {
+    if (this.computer) return [];
+    const hit = this.dirRules.get(dirAbs);
+    if (hit) return hit;
+    const file = join(dirAbs, '.gitignore');
+    let parsed: Rule[] = [];
+    try {
+      if (existsSync(file)) parsed = parseGitignore(readFileSync(file, 'utf-8'));
+    } catch {
+      parsed = [];
+    }
+    this.dirRules.set(dirAbs, parsed);
+    return parsed;
   }
 
-  private skip(abs: string, name: string, isDir: boolean, parent: string) {
+  private async rulesAtAsync(dirAbs: string): Promise<Rule[]> {
+    if (this.computer) return [];
+    const hit = this.dirRules.get(dirAbs);
+    if (hit) return hit;
+    const file = join(dirAbs, '.gitignore');
+    let parsed: Rule[] = [];
+    try {
+      parsed = parseGitignore(await readFile(file, 'utf-8'));
+    } catch {
+      parsed = [];
+    }
+    this.dirRules.set(dirAbs, parsed);
+    return parsed;
+  }
+
+  /** 收集从根目录到 startAbs 沿途所有层级的 .gitignore 规则 */
+  private initialRuleChain(startAbs: string): ScopedRules[] {
+    if (this.computer) return [];
+    const rel = relative(this.root, startAbs);
+    const segs = rel && !up(rel) ? rel.split(sep).filter(Boolean) : [];
+    const chain: ScopedRules[] = [];
+    let cur = this.root;
+    const rootRules = this.rulesAt(cur);
+    if (rootRules.length) chain.push({ base: cur, rules: rootRules });
+    for (const seg of segs) {
+      cur = join(cur, seg);
+      const r = this.rulesAt(cur);
+      if (r.length) chain.push({ base: cur, rules: r });
+    }
+    return chain;
+  }
+
+  private async initialRuleChainAsync(startAbs: string): Promise<ScopedRules[]> {
+    if (this.computer) return [];
+    const rel = relative(this.root, startAbs);
+    const segs = rel && !up(rel) ? rel.split(sep).filter(Boolean) : [];
+    const chain: ScopedRules[] = [];
+    let cur = this.root;
+    const rootRules = await this.rulesAtAsync(cur);
+    if (rootRules.length) chain.push({ base: cur, rules: rootRules });
+    for (const seg of segs) {
+      cur = join(cur, seg);
+      const r = await this.rulesAtAsync(cur);
+      if (r.length) chain.push({ base: cur, rules: r });
+    }
+    return chain;
+  }
+
+  private skip(abs: string, name: string, isDir: boolean, parent: string, chain: ScopedRules[]) {
     if (name === '.DS_Store' || (isDir && SKIP_DIRS.has(name))) return true;
     if (this.denied(abs)) return true;
     if (this.computer) {
       // 主目录下的隐藏项、系统和应用的数据目录、照片图库这类「包」都不进
       return name.startsWith('.') || (isDir && (PACKAGE_DIR.test(name) || (parent === this.root && HOME_SKIP.has(name))));
     }
-    return ignored(this.ignoreRules(), relative(this.root, abs).split(sep).join('/'), isDir);
+    return ignoredScoped(chain, abs, isDir);
   }
 
-  /** 从某个目录往下按层遍历，跳过不看的目录；不跟随链接进入别的目录。整台电脑模式下看太多会提前停（partial） */
+  /** 从某个目录往下按层遍历，支持多层级 .gitignore，跳过不看的目录；不跟随链接进入别的目录。 */
   *walk(dir = '', maxDepth = Infinity): Generator<Entry & { depth: number }> {
     const start = this.resolve(dir, true);
     if (!existsSync(start.abs) || !statSync(start.abs).isDirectory()) throw new WorkspaceError(`没有这个文件夹：${dir || '.'}`);
     this.partial = false;
     const deadline = Date.now() + COMPUTER_TIME_LIMIT;
     let visited = 0;
-    const queue: { abs: string; depth: number }[] = [{ abs: start.abs, depth: 0 }];
+    const queue: { abs: string; depth: number; chain: ScopedRules[] }[] = [
+      { abs: start.abs, depth: 0, chain: this.initialRuleChain(start.abs) },
+    ];
     while (queue.length) {
       const cur = queue.shift()!;
       let names: string[];
@@ -226,9 +291,55 @@ export class Workspace {
           continue;
         }
         const isDir = st.isDirectory();
-        if (this.skip(abs, name, isDir, cur.abs)) continue;
+        if (this.skip(abs, name, isDir, cur.abs, cur.chain)) continue;
         yield { abs, rel: this.show(abs), isDir, size: isDir ? 0 : st.size, depth: cur.depth + 1 };
-        if (isDir && cur.depth + 1 < maxDepth) queue.push({ abs, depth: cur.depth + 1 });
+        if (isDir && cur.depth + 1 < maxDepth) {
+          const subRules = this.rulesAt(abs);
+          const nextChain = subRules.length ? [...cur.chain, { base: abs, rules: subRules }] : cur.chain;
+          queue.push({ abs, depth: cur.depth + 1, chain: nextChain });
+        }
+      }
+    }
+  }
+
+  /** 异步非阻塞按层遍历（支持多层级 .gitignore），供高速搜索与找文件使用 */
+  async *walkAsync(dir = '', maxDepth = Infinity): AsyncGenerator<Entry & { depth: number }> {
+    const start = this.resolve(dir, true);
+    if (!existsSync(start.abs) || !statSync(start.abs).isDirectory()) throw new WorkspaceError(`没有这个文件夹：${dir || '.'}`);
+    this.partial = false;
+    const deadline = Date.now() + COMPUTER_TIME_LIMIT;
+    let visited = 0;
+    const queue: { abs: string; depth: number; chain: ScopedRules[] }[] = [
+      { abs: start.abs, depth: 0, chain: await this.initialRuleChainAsync(start.abs) },
+    ];
+    while (queue.length) {
+      const cur = queue.shift()!;
+      let names: string[];
+      try {
+        names = (await readdir(cur.abs)).sort((a, b) => a.localeCompare(b));
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (this.computer && (++visited > COMPUTER_VISIT_LIMIT || (visited % 500 === 0 && Date.now() > deadline))) {
+          this.partial = true;
+          return;
+        }
+        const abs = join(cur.abs, name);
+        let st;
+        try {
+          st = await lstat(abs);
+        } catch {
+          continue;
+        }
+        const isDir = st.isDirectory();
+        if (this.skip(abs, name, isDir, cur.abs, cur.chain)) continue;
+        yield { abs, rel: this.show(abs), isDir, size: isDir ? 0 : st.size, depth: cur.depth + 1 };
+        if (isDir && cur.depth + 1 < maxDepth) {
+          const subRules = await this.rulesAtAsync(abs);
+          const nextChain = subRules.length ? [...cur.chain, { base: abs, rules: subRules }] : cur.chain;
+          queue.push({ abs, depth: cur.depth + 1, chain: nextChain });
+        }
       }
     }
   }

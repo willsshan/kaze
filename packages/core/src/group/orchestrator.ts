@@ -7,7 +7,7 @@ import type { AgentInfo } from '../agent/agents.ts';
 import type { Activity } from '../workspace/tools.ts';
 import { label, type GroupInfo } from './groups.ts';
 
-export const MAX_PLAN_STEPS = 5;
+export const MAX_PLAN_STEPS = 8;
 export const MAX_REWORKS = 1;
 
 export type StepStatus = 'pending' | 'running' | 'reviewing' | 'rework' | 'passed' | 'failed' | 'stopped';
@@ -238,6 +238,42 @@ function stripJsonFence(text: string): string {
   return text.replace(/```(?:json)?\s*[\s\S]*?```/g, '').trim();
 }
 
+/**
+ * 按 dependsOn 把步骤排成可并行执行的 DAG 波次：
+ * 每一波里的步骤彼此没有依赖（且前置依赖都已在更早波次完成），并且同一位成员在同一波次只承担一个步骤，
+ * 不同成员的独立步骤自动同时并发执行；若模型写出环依赖，兜底按原顺序拆出剩余节点，保证不会死循环或漏步。
+ */
+export function parallelLayers(steps: TaskStep[]): TaskStep[][] {
+  const validIds = new Set(steps.map((s) => s.id));
+  const done = new Set<string>();
+  let remaining = [...steps];
+  const layers: TaskStep[][] = [];
+  while (remaining.length) {
+    const ready = remaining.filter((s) => s.dependsOn.every((d) => !validIds.has(d) || done.has(d)));
+    if (!ready.length) {
+      // 存在环依赖：取剩余队列的第一个打破环
+      const first = remaining[0];
+      layers.push([first]);
+      done.add(first.id);
+      remaining = remaining.slice(1);
+      continue;
+    }
+    // 同一波次里每位成员最多分配一个步骤，不同成员的独立步骤并发执行
+    const seenAssignee = new Set<string>();
+    const wave: TaskStep[] = [];
+    for (const s of ready) {
+      if (seenAssignee.has(s.assignee)) continue;
+      seenAssignee.add(s.assignee);
+      wave.push(s);
+    }
+    layers.push(wave);
+    for (const s of wave) done.add(s.id);
+    const waveIds = new Set(wave.map((s) => s.id));
+    remaining = remaining.filter((s) => !waveIds.has(s.id));
+  }
+  return layers;
+}
+
 /** 把子任务执行过程中的文件改动与命令结果（含关键输出）压成简报，交给独立验收人和组长汇总 */
 export function formatActivitySummary(activity?: Activity[]): string {
   if (!activity?.length) return '';
@@ -283,7 +319,7 @@ export function plannerSection(o: { group: Pick<GroupInfo, 'name' | 'reviewer'>;
     `  - **不要单独拆「验收 / 审查 / 复核」步骤**：系统会在每个执行步骤完成后自动指派独立验收人逐条核查；\n` +
     `  - 同一位成员能一次顺手做完并自测的强关联改动（例如改一个小模块并同时补齐单测、跑通测试）合并成一个步骤，不要机械拆得太碎；需要不同角色协作（如写需求→画原型→开发）时再拆步分派；\n` +
     `  - 每步指定最对口的执行成员（\`assignee\` 写成员的名字），写明具体产出（文件路径或结论）和 1–4 条**可核验的验收标准**（\`criteria\`）；\n` +
-    `  - 有先后依赖的步骤用 \`dependsOn\` 写前置步骤 id。\n` +
+    `  - 有先后依赖的步骤用 \`dependsOn\` 写前置步骤 id；彼此独立、修改不同模块/文件的步骤请保持 \`dependsOn: []\`（或只写共同前置），系统会自动**并发执行**同一波次的独立步骤，并在干净的 Git 仓库里为每个并行步骤分配隔离 Worktree 防止文件冲突。\n` +
     `- 拆任务时最后输出一个 JSON 代码块，格式：\n` +
     '```json\n{"goal":"一句话总目标","steps":[{"id":"s1","title":"步骤标题","assignee":"成员名字","task":"具体要做什么、产出放哪","criteria":["验收标准1","验收标准2"],"dependsOn":[]}]}\n```\n' +
     `- 等所有步骤执行并验收完后，系统会请你做最终汇总，届时用清晰简短的中文交代结果、产物和遗留事项即可（汇总时不要输出 JSON）。`

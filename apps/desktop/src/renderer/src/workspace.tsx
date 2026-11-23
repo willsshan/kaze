@@ -109,6 +109,7 @@ function CommandBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'comma
           {status}
           {!running && a.durationMs != null && a.status !== 'denied' && <span className="cmd-time"> · {seconds(a.durationMs)}</span>}
         </span>
+        {a.sandboxed && <span className="cmd-sb" title="命令在 OS 级沙箱内执行：仅允许写入工作文件夹与临时缓存">沙箱</span>}
         {a.auto && <span className="cmd-auto" title={`Kaze 替你批准了：${a.auto}`}>已替你批准</span>}
         {a.readOnly && <span className="cmd-ro" title="只是查看，不改东西，没问你直接执行">只看</span>}
       </button>
@@ -135,6 +136,7 @@ function CommandBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'comma
                 {!!output && <CopyButton text={output} label="复制输出" />}
               </div>
               <pre className="cmd-out" ref={outRef}>{output ? <Masked text={output} /> : running ? '等待输出…' : '（没有输出）'}</pre>
+              {a.spillPath && <div className="cmd-spill muted small">完整输出已自动保存到 <code>{a.spillPath}</code></div>}
               {a.note && <div className="cmd-note">{a.note}</div>}
             </div>
           )}
@@ -232,6 +234,79 @@ function TodoCard({ a }: { a: Extract<Activity, { kind: 'todo' }> }) {
   );
 }
 
+const PROC_STATUS: Record<Extract<Activity, { kind: 'process' }>['status'], string> = {
+  running: '运行中', exited: '已退出', stopped: '已停止', denied: '未启动',
+};
+
+/** 后台常驻进程卡片（start_background / stop_process） */
+function ProcessCard({ a }: { a: Extract<Activity, { kind: 'process' }> }) {
+  const [open, setOpen] = useState(false);
+  const firstLine = a.command.split('\n')[0];
+  return (
+    <div className={`cmd proc ${a.status} ${open ? 'open' : ''}`}>
+      <button className="cmd-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <svg className="cmd-caret" width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        <span className="cmd-verb">{a.status === 'stopped' ? '停止后台' : '后台服务'}</span>
+        <code className="cmd-text">{firstLine}</code>
+        {a.procId && <span className="muted small">#{a.procId}</span>}
+        <span className={`cmd-status ${a.status === 'running' ? 'done' : a.status === 'exited' ? 'failed' : 'stopped'}`}>
+          {PROC_STATUS[a.status]}
+          {a.status === 'exited' && a.exitCode != null ? ` (${a.exitCode})` : ''}
+        </span>
+        {a.sandboxed && <span className="cmd-sb" title="后台进程在 OS 级沙箱内执行">沙箱</span>}
+      </button>
+      {!!a.urls?.length && (
+        <div className="proc-urls">
+          {a.urls.map((u) => (
+            <a key={u} className="proc-url" href={u} target="_blank" rel="noreferrer">{u}</a>
+          ))}
+        </div>
+      )}
+      {open && a.output && (
+        <div className="cmd-body">
+          <div className="cmd-section">
+            <div className="cmd-label">
+              <span>初始输出{a.cwd ? <span className="muted">　在 <code>{a.cwd}</code></span> : null}</span>
+              <CopyButton text={a.output} label="复制输出" />
+            </div>
+            <pre className="cmd-out"><Masked text={a.output.trim()} /></pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 单会话只读子 Agent 卡片（spawn_subagent） */
+function SubagentCard({ a }: { a: Extract<Activity, { kind: 'subagent' }> }) {
+  const [open, setOpen] = useState(false);
+  const badge = a.mode === 'review' ? '独立审查' : '只读调研';
+  return (
+    <div className={`cmd subagent ${a.status} ${open ? 'open' : ''}`}>
+      <button className="cmd-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <svg className="cmd-caret" width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        <span className={`subagent-badge ${a.mode}`}>{badge}</span>
+        <span className="cmd-text">{a.task}</span>
+        <span className={`cmd-status ${a.status === 'done' ? 'done' : 'failed'}`}>
+          {a.status === 'done' ? `完成 · ${a.toolsCount} 次工具` : '失败'}
+          <span className="cmd-time"> · {seconds(a.durationMs)}</span>
+        </span>
+      </button>
+      {open && (
+        <div className="cmd-body">
+          <div className="cmd-section">
+            <div className="cmd-label">
+              <span>子代理结论</span>
+              <CopyButton text={a.summary} label="复制结论" />
+            </div>
+            <pre className="cmd-out subagent-out">{a.summary}</pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** 一轮回答里执行的命令、改过的文件和步骤清单 */
 export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }: {
   items: Activity[]; changes: Map<number, ChangeSummary>;
@@ -253,7 +328,11 @@ export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }:
                 ? <HtmlCard key={a.id} a={a} />
                 : a.kind === 'browser'
                   ? <BrowserCard key={a.id} a={a} />
-                  : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
+                  : a.kind === 'process'
+                    ? <ProcessCard key={a.id} a={a} />
+                    : a.kind === 'subagent'
+                      ? <SubagentCard key={a.id} a={a} />
+                      : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
     </div>
   );
 }

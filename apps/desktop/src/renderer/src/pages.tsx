@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, formatCost, formatTokens, resetConnection, type BalanceRow, type Config, type JournalDetail, type JournalEntry, type NotesInfo } from './api.ts';
+import { api, formatCost, formatTokens, resetConnection, type BalanceRow, type Config, type JournalDetail, type JournalEntry, type NotesInfo, type SandboxInfo } from './api.ts';
 import { ProviderSetup } from './providers.tsx';
 import { APPROVAL } from './workspace.tsx';
 import { AboutUpdate } from './update.tsx';
@@ -35,6 +35,7 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
   onKeySaved: () => Promise<void>;
 }) {
   const [config, setConfig] = useState<Config | null>(null);
+  const [sandbox, setSandbox] = useState<(SandboxInfo & { enabled: boolean }) | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [rate, setRate] = useState('');
 
@@ -43,6 +44,7 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
       setConfig(c);
       setRate(String(c.currency.usdToCny));
     });
+    void api.sandboxStatus().then(setSandbox).catch(() => {});
   }, []);
 
   const connect = async (path: string | null, create = false) => {
@@ -130,6 +132,31 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
             />
           </label>
         ))}
+        {config && sandbox && (
+          <label className="row radio-row">
+            <div>
+              OS 级命令沙箱
+              <span className={`cmd-sb ${sandbox.available ? '' : 'off'}`} style={{ marginLeft: 8 }}>{sandbox.label}</span>
+              <div className="muted small">
+                {sandbox.available
+                  ? `${sandbox.detail}；开启后，「替我审批」模式下沙箱内的常规测试/构建命令可免小模型审批直接放行。`
+                  : sandbox.detail}
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              disabled={!sandbox.available}
+              checked={sandbox.available && config.sandbox.enabled}
+              onChange={(e) => {
+                const enabled = e.target.checked;
+                void api.updateSettings({ sandbox: { enabled } }).then((c) => {
+                  setConfig(c);
+                  setSandbox((s) => (s ? { ...s, enabled } : s));
+                });
+              }}
+            />
+          </label>
+        )}
       </section>
 
       <h2>网页搜索</h2>
@@ -228,7 +255,7 @@ export function Usage() {
     void api.usage(14).then(setRows);
   }, []);
   const total = rows.reduce((s, r) => s + r.costUsd, 0);
-  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记', approve: '替你审批命令', route: '群聊挑人' };
+  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记', approve: '替你审批命令', route: '群聊挑人', subagent: '子代理调研/审查' };
   return (
     <div className="page">
       <div className="drag page-drag" />

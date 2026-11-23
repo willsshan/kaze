@@ -3,6 +3,7 @@
 // 每个成员用它在这个话题里背后的对话（Runtime 里的一个普通对话）发言，人格、记忆、模型、工具、审批都照旧。
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Runtime, ChatEvent, DisplayMessage } from '../agent/runtime.ts';
 import { DEFAULT_CODING_TEAM, ROLE_TEMPLATES, type AgentInfo, type Agents } from '../agent/agents.ts';
@@ -16,18 +17,19 @@ import type { Skills } from '../skills/skills.ts';
 import { findPreset } from '../skills/presets.ts';
 import { KAZE_AREA } from '../vault/vault.ts';
 import { Workspace } from '../workspace/workspace.ts';
+import { applyWorktreeBack, createStepWorktree, probeGitWorktree, removeStepWorktree, type StepWorktree } from '../workspace/worktree.ts';
 import {
   GroupError, ROUTE_PROMPT, introOf, isPass, label, noticePath, noticeTemplate, parseMentions, renderDelta, routeInput,
   type GroupInfo, type GroupMode, type Groups, type TurnReason,
 } from './groups.ts';
 import {
-  MAX_REWORKS, formatActivitySummary, parsePlan, parseVerdict, pickLeader, pickReviewer,
+  MAX_REWORKS, formatActivitySummary, parallelLayers, parsePlan, parseVerdict, pickLeader, pickReviewer,
   renderPlanBrief, renderReviewBrief, renderReworkBrief, renderSummaryBrief, renderWorkerBrief,
-  type OrchestrateStage, type TaskPlan,
+  type OrchestrateStage, type TaskPlan, type TaskStep,
 } from './orchestrator.ts';
 
 type Queued = { id: string; reason: TurnReason };
-type Running = { stop: boolean; current: string | null };
+type Running = { stop: boolean; active: Set<string> };
 
 export type GroupChatDeps = {
   store: Store; runtime: Runtime; groups: Groups; agents: Agents; gateway: ModelGateway; notes: Notes; journal: Journal;
@@ -52,12 +54,12 @@ export class GroupChat {
     return this.running.has(topicId);
   }
 
-  /** 停掉整个接力：正在说的停下，排队的不再说 */
+  /** 停掉整个接力或全部并行子任务：正在说的全部停下，排队的不再说 */
   abort(topicId: string) {
     const r = this.running.get(topicId);
     if (!r) return;
     r.stop = true;
-    if (r.current) this.deps.runtime.abort(r.current);
+    for (const sid of r.active) this.deps.runtime.abort(sid);
   }
 
   private members(group: GroupInfo): AgentInfo[] {
@@ -124,7 +126,7 @@ export class GroupChat {
     emit: (e: ChatEvent) => void,
   ): Promise<void> {
     const { store, runtime } = this.deps;
-    const state: Running = { stop: false, current: null };
+    const state: Running = { stop: false, active: new Set() };
     this.running.set(topicId, state);
     const topic = store.getSession(topicId)!;
     const leader = pickLeader(group, members);
@@ -142,7 +144,7 @@ export class GroupChat {
       prompt: string,
       opts: { readOnly?: boolean; images?: ImageContent[]; hideDelta?: boolean },
     ): Promise<{ reply: DisplayMessage | null; text: string; error: string | null }> => {
-      state.current = sessionId;
+      state.active.add(sessionId);
       let error: string | null = null;
       const before = runtime.displayMessages(sessionId).length;
       try {
@@ -151,7 +153,7 @@ export class GroupChat {
           prompt,
           (e) => {
             if (e.type === 'done') return;
-            if (opts.hideDelta && e.type === 'delta') return;
+            if (opts.hideDelta && (e.type === 'delta' || e.type === 'thinking')) return;
             if (e.type === 'error') error = e.message;
             emit(e);
           },
@@ -160,8 +162,9 @@ export class GroupChat {
       } catch (e) {
         error = (e as Error).message;
         emit({ type: 'error', message: error });
+      } finally {
+        state.active.delete(sessionId);
       }
-      state.current = null;
       const turns = runtime.displayMessages(sessionId);
       const added = turns.slice(before);
       const reply = added.at(-1)?.role === 'assistant' ? added.at(-1)! : null;
@@ -193,7 +196,7 @@ export class GroupChat {
     };
 
     const isFatalApiError = (err: string | null) => !!err && /\b(401|402|403)\b|insufficient[_ ]balance|invalid[_ ]api[_ ]key|authentication/i.test(err);
-    let fatalError: string | null = null;
+    const fatal: { error: string | null } = { error: null };
 
     try {
       // ---------- 阶段一：组长只读规划 ----------
@@ -223,18 +226,21 @@ export class GroupChat {
       planSeq = store.appendGroupMessage(topicId, { speaker: leader.id, kind: 'plan', text: plan.goal, meta: { plan } });
       syncPlan();
 
-      // ---------- 阶段二 & 三：子上下文隔离执行 + 独立只读验收（最多返工 1 次） ----------
+      // ---------- 阶段二 & 三：DAG 并行波次执行（干净 Git 仓库自动启用 Worktree 隔离）+ 独立只读验收 ----------
       const outputs = new Map<string, { text: string; activity: string }>();
-      for (let i = 0; i < plan.steps.length; i++) {
-        if (state.stop || fatalError) break;
-        const step = plan.steps[i];
+      const stepIndexMap = new Map(plan.steps.map((s, idx) => [s.id, idx]));
+      const waves = parallelLayers(plan.steps);
+      const wtBase = join(tmpdir(), 'kaze-worktrees', runId);
+
+      const runOneStep = async (step: TaskStep, stepWorkspace: string | null, parallelWave: boolean) => {
+        if (state.stop || fatal.error) return;
         const worker = byId.get(step.assignee) ?? members[0];
         const reviewer = pickReviewer(group, members, leader.id, worker.id);
         step.reviewer = reviewer?.id;
         step.status = 'running';
         syncPlan();
 
-        const workerSession = store.createSession(worker.id, `[task:${runId}:${step.id}] ${step.title}`, topic.workspace, topicId).id;
+        const workerSession = store.createSession(worker.id, `[task:${runId}:${step.id}] ${step.title}`, stepWorkspace, topicId).id;
         const deps = step.dependsOn
           .map((depId) => {
             const prev = plan!.steps.find((s) => s.id === depId);
@@ -246,9 +252,9 @@ export class GroupChat {
           .filter((x): x is NonNullable<typeof x> => !!x);
 
         emit({ type: 'turn', speaker: worker.id, stage: 'work', stepTitle: step.title, ...(reviewer ? { next: reviewer.id } : {}) });
-        const workerBrief = renderWorkerBrief({ goal: plan.goal, userText: text, step, stepIndex: i, totalSteps: plan.steps.length, deps, notice });
-        const worked = await invoke(workerSession, workerBrief, { images });
-        if (state.stop) break;
+        const workerBrief = renderWorkerBrief({ goal: plan!.goal, userText: text, step, stepIndex: stepIndexMap.get(step.id) ?? 0, totalSteps: plan!.steps.length, deps, notice });
+        const worked = await invoke(workerSession, workerBrief, { images, hideDelta: parallelWave });
+        if (state.stop) return;
         if (worked.error) {
           step.status = 'failed';
           step.verdict = `执行出错：${worked.error}`;
@@ -256,8 +262,8 @@ export class GroupChat {
           const t = `${worker.name} 执行「${step.title}」出错：${worked.error}`;
           store.appendGroupMessage(topicId, { speaker: worker.id, kind: 'notice', text: t });
           emit({ type: 'notice', text: t });
-          if (isFatalApiError(worked.error)) fatalError = worked.error;
-          continue;
+          if (isFatalApiError(worked.error)) fatal.error = worked.error;
+          return;
         }
         const workBody = worked.text || (worked.reply?.activity?.length ? '已完成操作，详见下方记录。' : '');
         if (workBody) saveAgent(worker, worked.reply, workBody, { stage: 'work' as OrchestrateStage, planSeq, stepId: step.id, stepTitle: step.title });
@@ -267,18 +273,18 @@ export class GroupChat {
         if (!reviewer) {
           step.status = workBody ? 'passed' : 'failed';
           syncPlan();
-          continue;
+          return;
         }
 
-        const reviewSession = store.createSession(reviewer.id, `[review:${runId}:${step.id}] ${step.title}`, topic.workspace, topicId).id;
+        const reviewSession = store.createSession(reviewer.id, `[review:${runId}:${step.id}] ${step.title}`, stepWorkspace, topicId).id;
         let attempt = 1;
-        while (!state.stop && !fatalError) {
+        while (!state.stop && !fatal.error) {
           step.status = 'reviewing';
           syncPlan();
           emit({ type: 'turn', speaker: reviewer.id, stage: 'review', stepTitle: step.title });
           const curOut = outputs.get(step.id) ?? { text: '', activity: '' };
           const reviewBrief = renderReviewBrief({
-            goal: plan.goal, userText: text, step, workerName: label(worker),
+            goal: plan!.goal, userText: text, step, workerName: label(worker),
             workerOutput: curOut.text, activitySummary: curOut.activity, attempt,
           });
           const reviewed = await invoke(reviewSession, reviewBrief, { readOnly: true, hideDelta: true });
@@ -292,7 +298,7 @@ export class GroupChat {
             const t = `${reviewer.name} 验收「${step.title}」出错：${errMsg}`;
             store.appendGroupMessage(topicId, { speaker: reviewer.id, kind: 'notice', text: t });
             emit({ type: 'notice', text: t });
-            if (isFatalApiError(reviewed.error)) fatalError = reviewed.error;
+            if (isFatalApiError(reviewed.error)) fatal.error = reviewed.error;
             break;
           }
           const verdict = parseVerdict(reviewed.text);
@@ -321,7 +327,7 @@ export class GroupChat {
           step.status = 'rework';
           syncPlan();
           emit({ type: 'turn', speaker: worker.id, stage: 'rework', stepTitle: step.title, next: reviewer.id });
-          const reworked = await invoke(workerSession, renderReworkBrief({ reviewerName: label(reviewer), verdict, attempt }), {});
+          const reworked = await invoke(workerSession, renderReworkBrief({ reviewerName: label(reviewer), verdict, attempt }), { hideDelta: parallelWave });
           if (state.stop) break;
           if (reworked.error) {
             step.status = 'failed';
@@ -330,7 +336,7 @@ export class GroupChat {
             const t = `${worker.name} 返工「${step.title}」出错：${reworked.error}`;
             store.appendGroupMessage(topicId, { speaker: worker.id, kind: 'notice', text: t });
             emit({ type: 'notice', text: t });
-            if (isFatalApiError(reworked.error)) fatalError = reworked.error;
+            if (isFatalApiError(reworked.error)) fatal.error = reworked.error;
             break;
           }
           const reworkBody = reworked.text || (reworked.reply?.activity?.length ? '已按验收意见修改，详见下方记录。' : '');
@@ -342,10 +348,58 @@ export class GroupChat {
           });
           attempt++;
         }
+      };
+
+      for (const wave of waves) {
+        if (state.stop || fatal.error) break;
+        if (wave.length === 1) {
+          await runOneStep(wave[0], topic.workspace, false);
+          continue;
+        }
+        // 多步骤并行波次：若在干净 Git 仓库中，为每步创建独立 Worktree 隔离，波次结束后统一回合并清理
+        const wtProbe = topic.workspace ? await probeGitWorktree(topic.workspace) : { ready: false };
+        const worktrees = new Map<string, StepWorktree>();
+        try {
+          if (wtProbe.ready && wtProbe.repoRoot) {
+            for (const s of wave) {
+              try {
+                const wt = await createStepWorktree(wtProbe.repoRoot, wtBase, s.id, wtProbe.subDir ?? '');
+                worktrees.set(s.id, wt);
+              } catch {
+                // 个别 worktree 创建失败时回退共享工作目录
+              }
+            }
+          }
+          const waveNotice = `开始并行执行 ${wave.length} 个独立步骤：${wave.map((s) => `「${s.title}」`).join('、')}${worktrees.size === wave.length ? '（已启用 Git Worktree 隔离）' : ''}`;
+          store.appendGroupMessage(topicId, { speaker: 'kaze', kind: 'notice', text: waveNotice });
+          emit({ type: 'notice', text: waveNotice });
+
+          await Promise.all(wave.map((s) => runOneStep(s, worktrees.get(s.id)?.workspacePath ?? topic.workspace, true)));
+
+          if (wtProbe.ready && wtProbe.repoRoot && worktrees.size) {
+            const touched = new Set<string>();
+            const allConflicts: string[] = [];
+            for (const s of wave) {
+              const wt = worktrees.get(s.id);
+              if (!wt || s.status !== 'passed') continue;
+              const merged = await applyWorktreeBack(wtProbe.repoRoot, wt.worktreeRoot, touched);
+              if (merged.conflicts.length) allConflicts.push(`${s.title}（${merged.conflicts.join('、')}）`);
+            }
+            if (allConflicts.length) {
+              const conflictMsg = `并行 Worktree 合并时发现同文件冲突，已保留先完成步骤的版本，请复核：${allConflicts.join('；')}`;
+              store.appendGroupMessage(topicId, { speaker: 'kaze', kind: 'notice', text: conflictMsg });
+              emit({ type: 'notice', text: conflictMsg });
+            }
+          }
+        } finally {
+          for (const wt of worktrees.values()) {
+            await removeStepWorktree(wt.repoRoot, wt.worktreeRoot);
+          }
+        }
       }
 
       // ---------- 阶段四：停止/致命错误收尾 或 组长只读汇总 ----------
-      if (state.stop || fatalError) {
+      if (state.stop || fatal.error) {
         let left = 0;
         for (const s of plan.steps) {
           if (s.status !== 'passed' && s.status !== 'failed') {
@@ -353,10 +407,10 @@ export class GroupChat {
             left++;
           }
         }
-        plan.status = fatalError ? 'partial' : 'stopped';
+        plan.status = fatal.error ? 'partial' : 'stopped';
         syncPlan();
-        const t = fatalError
-          ? `模型调用中止，后续步骤未继续执行（${fatalError.slice(0, 120)}）`
+        const t = fatal.error
+          ? `模型调用中止，后续步骤未继续执行（${fatal.error.slice(0, 120)}）`
           : left ? `已停止，剩余 ${left} 个子任务不再执行` : '已停止';
         store.appendGroupMessage(topicId, { speaker: 'kaze', kind: 'notice', text: t });
         emit({ type: 'notice', text: t });
@@ -401,7 +455,7 @@ export class GroupChat {
 
   private async loop(topicId: string, group: GroupInfo, queue: Queued[], everyone: boolean, emit: (e: ChatEvent) => void) {
     const { store, runtime } = this.deps;
-    const state: Running = { stop: false, current: null };
+    const state: Running = { stop: false, active: new Set() };
     this.running.set(topicId, state);
     const members = this.members(group);
     const topic = store.getSession(topicId)!;
@@ -417,7 +471,7 @@ export class GroupChat {
         const fresh = store.loadGroupMessages(topicId, seen);
         const delta = renderDelta({ me: agent, members, messages: fresh, reason, notice: this.noticeFor(group, hidden) });
         const images = fresh.flatMap((m) => (m.kind === 'user' && Array.isArray(m.meta.images) ? (m.meta.images as ImageContent[]) : []));
-        state.current = hidden;
+        state.active.add(hidden);
         let error: string | null = null;
         try {
           await runtime.chat(hidden, delta, (e) => {
@@ -428,8 +482,9 @@ export class GroupChat {
         } catch (e) {
           error = (e as Error).message;
           emit({ type: 'error', message: error });
+        } finally {
+          state.active.delete(hidden);
         }
-        state.current = null;
         const turns = runtime.displayMessages(hidden);
         const reply = turns.at(-1)?.role === 'assistant' && turns.at(-2)?.role === 'user' ? turns.at(-1)! : null;
         const text = reply?.text.trim() ?? '';

@@ -15,9 +15,10 @@ export type ApprovalRequest =
   | { kind: 'file_write'; path: string; summary: string; diff: string; isNew: boolean; outside?: boolean }
   /**
    * 执行命令；prefix 是「不再询问」记住的范围，比如 npm test。
-   * 「替我审批」时：why 是 Kaze 为什么还是要问用户（会删除文件…）；auto 是替用户批准了、没有问（理由）
+   * 「替我审批」时：why 是 Kaze 为什么还是要问用户（会删除文件…）；auto 是替用户批准了、没有问（理由）；
+   * sandboxed：这条命令将在 OS 级沙箱中运行（写入限制在工作文件夹内）
    */
-  | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string; why?: string; auto?: string }
+  | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string; why?: string; auto?: string; sandboxed?: boolean }
   /** 打开一个地址里夹带了大段内容的网页；path 是「fetch:域名」，记住时按域名；why 是为什么要问 */
   | { kind: 'fetch_url'; url: string; host: string; path: string; why: string }
   /**
