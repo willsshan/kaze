@@ -34,13 +34,15 @@ import { mentionsPath } from '../ssh/local.ts';
 import type { Databases, DbInfo } from '../databases/databases.ts';
 import type { DbClients } from '../databases/client.ts';
 import { databaseTools } from '../databases/tools.ts';
+import type { BrowserManager } from '../browser/browser.ts';
+import { browserTools } from '../browser/tools.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
 
 /** 只读模式保留的查询/阅读工具（群聊组长规划与独立验收用，物理隔绝写文件和改状态操作） */
 export const READ_ONLY_TOOLS = new Set([
   'search', 'read_note', 'list_notes', 'web_search', 'fetch_url', 'use_skill',
   'list_files', 'find_files', 'grep', 'read_file', 'local_read_file',
-  'server_read_file', 'db_schema',
+  'server_read_file', 'db_schema', 'render_html', 'browser_open', 'browser_inspect',
 ]);
 
 export type ChatEvent =
@@ -159,6 +161,8 @@ export type RuntimeDeps = {
   servers?: Servers; ssh?: Ssh;
   /** 数据库：名单、操作记录和连接 */
   databases?: Databases; dbClients?: DbClients;
+  /** 轻量浏览器（Browser Use） */
+  browser?: BrowserManager;
   /** 看图：当前模型看不了图时，找一个能看图的模型替它看 */
   vision?: Vision;
   /** Kaze 自己的数据目录：Kaze 看电脑上的文件时不能碰（里面有对话库和加密的密钥） */
@@ -267,6 +271,7 @@ export class Runtime {
     ];
     // 用户加了数据库：每个对话都能查（用名字指定哪一个）；连着数据库的对话只查它
     const dbs = session?.db ? (boundDb ? [boundDb] : []) : this.deps.databases?.list() ?? [];
+    const browserOn = !!(this.deps.browser && this.deps.config.get().browser.enabled && !session?.server);
     const tools = buildTools({
       sessionId,
       vault: () => this.deps.notes.vault,
@@ -312,6 +317,7 @@ export class Runtime {
         remembered: (req) => this.deps.approvals.isRemembered(sessionId, req),
         unattended: () => live.unattended,
       }) : [])
+      .concat(browserOn && this.deps.browser ? browserTools({ browser: this.deps.browser, confirm }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
     const activeTools = readOnly ? tools.filter((t) => READ_ONLY_TOOLS.has(t.name)) : tools;
     const model = this.gateway.resolveRef(session?.model ?? agentInfo?.model ?? null);
@@ -321,6 +327,7 @@ export class Runtime {
         systemPrompt: buildSystemPrompt({
           vaultConnected: !!this.deps.notes.vault,
           webSearch: !!webSearchKey(),
+          browser: browserOn,
           skills: orderedSkills,
           mcp: readOnly ? undefined : this.deps.mcp?.connectedNames(),
           workspace: session?.workspace

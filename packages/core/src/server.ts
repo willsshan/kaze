@@ -41,6 +41,8 @@ import { serverRoutes } from './ssh/routes.ts';
 import { databaseRoutes } from './databases/routes.ts';
 import type { Databases } from './databases/databases.ts';
 import type { DbClients } from './databases/client.ts';
+import type { BrowserManager } from './browser/browser.ts';
+import { PREVIEW_CSP, PreviewStore, type ThemeVars } from './rich/preview.ts';
 import { TodoError, viewOf, ymd, type TodoInput, type TodoPatch, type TodoRef, type Todos } from './todos/todos.ts';
 
 export type AppDeps = {
@@ -49,17 +51,56 @@ export type AppDeps = {
   changes: Changes; agents: Agents; groups: Groups; groupChat: GroupChat;
   servers: Servers; ssh: Ssh;
   databases: Databases; dbClients: DbClients;
+  browser?: BrowserManager;
+  preview?: PreviewStore;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients, browser } = deps;
+  const preview = deps.preview ?? new PreviewStore();
   /** 请求里带的 agent（查询参数或请求体）对应的记忆；没带或找不到就是 Kaze */
   const memoryFor = (id: string | null | undefined) => runtime.memoryOf(agents.resolve(id));
   const app = new Hono();
 
+  // 富交互 HTML 沙箱预览：凭 128 位随机 ID 访问，带独立严格 CSP（不暴露 Core API 令牌，也不削弱主窗口 CSP）
+  app.get('/preview/:id', (c) => {
+    const id = c.req.param('id');
+    if (!/^[a-f0-9]{32}$/.test(id)) return c.text('not found', 404);
+    const html = preview.get(id);
+    if (!html) return c.text('not found', 404);
+    c.header('Content-Security-Policy', PREVIEW_CSP);
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Cache-Control', 'no-store');
+    return c.html(html);
+  });
+
   app.use('*', async (c, next) => {
     if (c.req.header('authorization') !== `Bearer ${token}`) return c.json({ error: 'unauthorized' }, 401);
     await next();
+  });
+
+  app.post('/preview', async (c) => {
+    const body = await c.req.json<{ html?: string; vars?: ThemeVars; dark?: boolean }>().catch(() => ({} as { html?: string; vars?: ThemeVars; dark?: boolean }));
+    if (typeof body.html !== 'string' || !body.html.trim()) return c.json({ error: 'html 不能为空' }, 400);
+    try {
+      const { id } = preview.put(body.html, body.vars, !!body.dark);
+      return c.json({ id, path: `/preview/${id}` });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
+  app.get('/browser/status', async (c) => {
+    if (!browser) return c.json({ enabled: false, running: false, mode: 'dedicated', headless: true, browserName: null, version: null, detected: [], tabs: [] });
+    return c.json(await browser.status());
+  });
+  app.post('/browser/test', async (c) => {
+    if (!browser) return c.json({ ok: false, error: '浏览器模块未初始化' }, 400);
+    return c.json(await browser.test());
+  });
+  app.post('/browser/close', async (c) => {
+    await browser?.close();
+    return c.json({ ok: true });
   });
 
   app.get('/health', (c) => c.json({ ok: true }));
@@ -367,7 +408,12 @@ export function createApp(deps: AppDeps) {
   app.put('/settings', async (c) => {
     const patch = await c.req.json<Partial<Config>>();
     if (patch.approval !== undefined && !APPROVAL_MODES.includes(patch.approval)) return c.json({ error: 'bad approval mode' }, 400);
-    return c.json(config.update(patch));
+    const updated = config.update(patch);
+    if (patch.browser !== undefined) {
+      await browser?.close();
+      runtime.invalidate();
+    }
+    return c.json(updated);
   });
 
   // ---------- 笔记文件夹 ----------

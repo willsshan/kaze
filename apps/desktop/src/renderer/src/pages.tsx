@@ -4,6 +4,7 @@ import { ProviderSetup } from './providers.tsx';
 import { APPROVAL } from './workspace.tsx';
 import { AboutUpdate } from './update.tsx';
 import { Appearance } from './theme.tsx';
+import { BrowserSettings } from './rich.tsx';
 
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
 
@@ -137,6 +138,8 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
       <section className="box">
         <KeyRow provider="tavily" label="Tavily API Key" placeholder="tvly-…" valid={(k) => k.length > 8} onSaved={onKeySaved} setMsg={setMsg} />
       </section>
+
+      {config && <BrowserSettings config={config} onUpdated={setConfig} />}
 
       <h2>关于与更新</h2>
       <AboutUpdate onOpen={onOpenUpdate} />

@@ -14,6 +14,8 @@ import { parseLocal, repeatText, whenText, type Repeat, type Scheduler } from '.
 import { describeWorkspaceTool, type TodoItem } from '../workspace/tools.ts';
 import { describeServerTool } from '../ssh/tools.ts';
 import { describeDbTool } from '../databases/tools.ts';
+import { describeBrowserTool } from '../browser/tools.ts';
+import { MAX_HTML_BYTES } from '../rich/preview.ts';
 import { DEFAULT_GROUP, TodoError, dueLabel, listForModel, ymd, type TodoFilter, type TodoRepeat, type Todos } from '../todos/todos.ts';
 
 export type ToolContext = {
@@ -248,6 +250,34 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
         const items = checkTodos(todos);
         const n = (s: TodoItem['status']) => items.filter((t) => t.status === s).length;
         return text(`已更新计划：${n('pending')} 步没开始，${n('in_progress')} 步在做，${n('completed')} 步做完了。`, { activity: { kind: 'todo', id, items } });
+      },
+    }),
+    tool({
+      name: 'render_html',
+      label: '可视化展示',
+      description:
+        '在对话中直接渲染一张可交互的 HTML 预览卡片（图表、数据看板、趋势对比、流程图、交互表格、页面原型、计算器等）。' +
+        '适合回答包含数据趋势、多维对比、数据库查询结果可视化或需要直观图示的问题。' +
+        '要求：1) 自包含单份 HTML/CSS/JS，不依赖任何外网 CDN（离线安全沙箱运行）；' +
+        '2) 图表优先用清晰的内联 SVG 或 Canvas 绘制，可加悬停提示、筛选切换、排序等轻量交互；' +
+        '3) 优先使用已注入的 Kaze 主题 CSS 变量（--bg、--surface、--card、--border、--text、--muted、--accent、--chart-1 到 --chart-6、--sage、--warn、--danger），自动适配用户的浅色/深色与四套主题；' +
+        '4) 不要把同一段 HTML 再贴到文字回复里，文字只写结论和要点即可。',
+      parameters: Type.Object({
+        title: Type.String({ description: '卡片标题，简明扼要，例如「近 6 个月销售额趋势」「系统架构图」' }),
+        html: Type.String({ description: '自包含的 HTML 内容（可含 <style> 与 <script>，不能请求外网 CDN）' }),
+        height: Type.Optional(Type.Integer({ minimum: 80, maximum: 1200, description: '初始预览高度（像素，默认 360，页面加载后会自动按内容适配）' })),
+      }),
+      async execute({ title, html, height }, _signal, id) {
+        const cleanTitle = title.trim() || '交互视图';
+        const body = html.trim();
+        if (!body) throw new Error('html 不能为空');
+        if (Buffer.byteLength(body, 'utf-8') > MAX_HTML_BYTES) {
+          throw new Error(`html 太大了（超过 ${Math.round(MAX_HTML_BYTES / 1024)} KB），请精简代码或减少内联数据量`);
+        }
+        const h = height ? Math.min(1200, Math.max(80, Math.round(height))) : 360;
+        return text(`已在对话中展示交互卡片「${cleanTitle}」。不要在回复里重复贴 HTML 代码，只需简要总结核心结论即可。`, {
+          activity: { kind: 'html', id, title: cleanTitle, html: body, height: h },
+        });
       },
     }),
   ];
@@ -627,8 +657,9 @@ export function describeTool(name: string, args: Record<string, unknown>): strin
       const todos = Array.isArray(args?.todos) ? (args.todos as { status?: string }[]) : [];
       return `更新计划（做完 ${todos.filter((t) => t?.status === 'completed').length}/${todos.length}）`;
     }
+    case 'render_html': return `展示视图「${a('title') || '交互卡片'}」`;
     default: {
-      const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args) ?? describeDbTool(name, args);
+      const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args) ?? describeDbTool(name, args) ?? describeBrowserTool(name, args);
       if (w) return w;
       const m = /^mcp__(.+?)__(.+)$/.exec(name);
       return m ? `调用 ${m[1]} 的 ${m[2]}` : name;

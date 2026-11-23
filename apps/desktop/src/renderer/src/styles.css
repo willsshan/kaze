@@ -1726,3 +1726,28 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 
 /* 侧栏待办图标上的数字 */
 .rail-badge { position: absolute; top: 3px; right: 3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 72%, var(--bg)); pointer-events: none; }
+
+/* 富交互 HTML / 图表卡片与浏览器活动卡片 */
+.rich-card { margin: 8px 0; border-radius: 12px; border: 1px solid var(--border); background: var(--card); overflow: hidden; }
+.rich-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--surface) 55%, var(--card)); font-size: 12.5px; }
+.rich-title { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--text); }
+.rich-title b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rich-actions { display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.rich-actions .link.on { color: var(--accent); font-weight: 600; }
+.rich-frame { display: block; width: 100%; border: none; background: transparent; }
+.rich-frame.full { flex: 1; min-height: 70vh; }
+.rich-code { margin: 0; padding: 12px 14px; max-height: 420px; overflow: auto; font-size: 12px; line-height: 1.5; background: var(--surface); color: var(--text); white-space: pre-wrap; word-break: break-all; }
+.rich-loading, .rich-err { padding: 14px 16px; }
+.rich-err { color: var(--danger); font-size: 13px; }
+.rich-modal { width: min(1040px, 92vw); max-width: 92vw; height: min(86vh, 900px); padding: 0; display: flex; flex-direction: column; overflow: hidden; }
+.rich-modal .rich-head { padding: 12px 16px; }
+
+.browser-card { margin: 6px 0; border-radius: 10px; border: 1px solid var(--border); background: var(--card); overflow: hidden; }
+.browser-card.denied { border-color: color-mix(in srgb, var(--warn) 35%, var(--border)); }
+.browser-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 12.5px; }
+.browser-shot-wrap { padding: 0 12px 10px; }
+.browser-shot-btn { display: block; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); cursor: zoom-in; max-width: 360px; }
+.browser-shot { display: block; width: 100%; max-height: 220px; object-fit: cover; object-position: top; }
+.browser-steps { margin: 4px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--text); line-height: 1.6; }
+.browser-zoom { width: min(1080px, 92vw); max-width: 92vw; max-height: 90vh; padding: 0; display: flex; flex-direction: column; overflow: hidden; }
+.browser-zoom-img { display: block; width: 100%; max-height: calc(90vh - 52px); object-fit: contain; background: var(--surface); }

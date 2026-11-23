@@ -4,6 +4,7 @@ import { api, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeS
 import { Diff } from './pages.tsx';
 import { Masked, ServerIcon } from './servers.tsx';
 import { SqlBlock } from './databases.tsx';
+import { BrowserCard, HtmlCard } from './rich.tsx';
 import { isMac } from './platform.ts';
 
 // 在文件夹里干活：审批方式选择、执行过的命令、改过的文件（能查看、撤销）、改文件和执行命令的确认弹窗。数据库上执行的 SQL 见 databases.tsx。
@@ -248,7 +249,11 @@ export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }:
             ? <SqlBlock key={a.id} a={a} onAllowWrite={onAllowWrite} />
             : a.kind === 'transfer'
               ? <TransferRow key={a.id} a={a} onAllowWrite={onAllowWrite} />
-              : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
+              : a.kind === 'html'
+                ? <HtmlCard key={a.id} a={a} />
+                : a.kind === 'browser'
+                  ? <BrowserCard key={a.id} a={a} />
+                  : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
     </div>
   );
 }

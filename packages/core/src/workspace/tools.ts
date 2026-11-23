@@ -47,7 +47,13 @@ export type Activity =
       status: 'done' | 'failed' | 'timeout' | 'stopped' | 'denied' | 'blocked' | 'skipped';
       readOnly?: boolean; auto?: string; note?: string; error?: string; blocked?: 'readonly';
       columns?: string[]; rows?: (string | null)[][]; total?: number; truncated?: boolean;
-      affected?: number | null; durationMs?: number };
+      affected?: number | null; durationMs?: number }
+  /** 富交互 HTML / 图表预览卡片（render_html） */
+  | { kind: 'html'; id: string; title: string; html: string; height?: number }
+  /** 浏览器操作与截图记录（Browser Use） */
+  | { kind: 'browser'; id: string; action: string; url: string; title?: string;
+      status: 'done' | 'failed' | 'denied'; steps?: string[]; note?: string;
+      screenshot?: string; durationMs?: number };
 
 export type TodoItem = { content: string; status: 'pending' | 'in_progress' | 'completed' };
 

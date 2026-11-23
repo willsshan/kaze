@@ -40,6 +40,27 @@ export type CustomProvider = {
   key?: string;
 };
 
+export type BrowserConfig = {
+  /** 是否开启内置浏览器工具（Browser Use） */
+  enabled: boolean;
+  /** dedicated：Kaze 用本机 Chrome/Edge 启动独立专用资料目录；cdp：连接到已开启调试端口的浏览器 */
+  mode: 'dedicated' | 'cdp';
+  /** dedicated 模式下是否后台无头运行；false 会显示窗口方便用户手动登录 */
+  headless: boolean;
+  /** 手动指定的浏览器可执行文件路径；null 表示自动检测 */
+  executablePath: string | null;
+  /** cdp 模式下连接的调试地址 */
+  cdpUrl: string;
+};
+
+export const DEFAULT_BROWSER_CONFIG: BrowserConfig = {
+  enabled: true,
+  mode: 'dedicated',
+  headless: true,
+  executablePath: null,
+  cdpUrl: 'http://127.0.0.1:9222',
+};
+
 export type Config = {
   models: Record<LogicalModel, ModelRef>;
   /** 笔记文件夹的绝对路径；null 表示还没连接 */
@@ -58,6 +79,8 @@ export type Config = {
   noteFolder: string;
   /** 新对话默认的审批方式：ask 每次问我 / auto 自动 / full 完全放行 */
   approval: 'ask' | 'auto' | 'full';
+  /** 轻量浏览器工具（Browser Use）配置 */
+  browser: BrowserConfig;
 };
 
 export const DEFAULT_CONFIG: Config = {
@@ -74,6 +97,7 @@ export const DEFAULT_CONFIG: Config = {
   providers: [],
   noteFolder: 'Kaze/对话笔记',
   approval: 'auto',
+  browser: { ...DEFAULT_BROWSER_CONFIG },
 };
 
 export class ConfigStore {
@@ -83,7 +107,12 @@ export class ConfigStore {
   constructor(dir: string, private readonly key: Buffer | null = configKey()) {
     this.file = join(dir, 'config.json');
     const saved = existsSync(this.file) ? (JSON.parse(readFileSync(this.file, 'utf-8')) as Partial<Config>) : {};
-    this.value = { ...DEFAULT_CONFIG, ...saved, models: { ...DEFAULT_CONFIG.models, ...saved.models } };
+    this.value = {
+      ...DEFAULT_CONFIG,
+      ...saved,
+      models: { ...DEFAULT_CONFIG.models, ...saved.models },
+      browser: { ...DEFAULT_BROWSER_CONFIG, ...saved.browser },
+    };
     this.value.mcp = this.value.mcp.map((m) => mapSecrets(m, (v) => this.open(v)));
     if (existsSync(this.file)) {
       chmodSync(this.file, 0o600);
@@ -97,7 +126,12 @@ export class ConfigStore {
   }
 
   update(patch: Partial<Config>): Config {
-    this.value = { ...this.value, ...patch, models: { ...this.value.models, ...patch.models } };
+    this.value = {
+      ...this.value,
+      ...patch,
+      models: { ...this.value.models, ...patch.models },
+      browser: { ...this.value.browser, ...patch.browser },
+    };
     this.save();
     return this.get();
   }

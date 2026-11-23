@@ -21,6 +21,11 @@ export type ApprovalRequest =
   /** 打开一个地址里夹带了大段内容的网页；path 是「fetch:域名」，记住时按域名；why 是为什么要问 */
   | { kind: 'fetch_url'; url: string; host: string; path: string; why: string }
   /**
+   * 在浏览器里交互操作（点击、输入、选择、执行脚本等）；
+   * sensitive 为 true（密码框、支付/删除/提交/登录按钮、eval 脚本）时，即使「替我审批」也要问用户且不记住。
+   */
+  | { kind: 'browser_action'; action: string; url: string; host: string; path: string; target?: string; detail?: string; sensitive?: boolean; why?: string }
+  /**
    * 在服务器上执行会改东西的命令。effect / impact / undo 是 Kaze 自己的说明（做什么、影响什么、能不能撤销）；
    * redline：红线的原因，要用户输入服务器名才执行；why：替我审批时为什么还是要问用户
    */
@@ -60,6 +65,7 @@ export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean
     case 'file_write': return mode === 'ask' || !!req.outside;
     case 'command': return mode === 'ask' || !isSafeCommand(req.command);
     case 'fetch_url': return true;
+    case 'browser_action': return mode === 'ask' || !!req.sensitive;
   }
   return true;
 }
@@ -70,6 +76,7 @@ function rememberKey(req: ApprovalRequest): string | null {
     case 'edit_note':
     case 'mcp_tool':
     case 'fetch_url': return `${req.kind}:${req.path}`;
+    case 'browser_action': return req.sensitive ? null : `${req.kind}:${req.path}`;
     case 'file_write': return req.outside ? `file_write:${req.path}` : 'file_write:*';
     case 'command': return /[;&|<>`$\n\r]/.test(req.command) ? null : `command:${commandPrefix(req.command)}`;
     // 红线、连着好几步的命令、改服务器上的文件，每次都问
@@ -99,6 +106,7 @@ export function taskGrant(req: ApprovalRequest, dir: string | null = null): Omit
       return { key: `command:${dir}\n${req.command.trim()}`, what: '运行命令', target: req.command.trim(), where };
     }
     case 'fetch_url': return { key: rememberKey(req)!, what: '打开网页（地址里带着大段内容）', target: req.host };
+    case 'browser_action': return req.sensitive ? null : { key: rememberKey(req)!, what: '在网页上操作', target: req.host };
     case 'mcp_tool': return { key: rememberKey(req)!, what: '调用工具', target: `${req.server} / ${req.tool}` };
     case 'edit_note': return { key: rememberKey(req)!, what: '改笔记', target: req.path };
     case 'file_write': return { key: rememberKey(req)!, what: '改文件', target: req.outside ? req.path : '工作文件夹里的文件' };

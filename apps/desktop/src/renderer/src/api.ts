@@ -1,6 +1,6 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
-export type { Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
+import type { BrowserConfig, BrowserStatus, DetectedBrowser, DbInfo, DbKind, DbLogEntry, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
 /** 服务器：busy 表示有对话正在改它 */
@@ -239,6 +239,17 @@ export const api = {
   continueRelay(id: string, seq: number, onEvent: (e: ChatEvent) => void): { done: Promise<void>; abort: () => void } {
     return sse(`/sessions/${id}/relay/${seq}/continue`, {}, onEvent);
   },
+
+  // 富交互 HTML 沙箱预览：拿到 Core 上带独立严格 CSP 的本机地址
+  registerPreview: async (html: string, vars?: Record<string, string>, dark = false): Promise<{ id: string; url: string }> => {
+    const { port } = await connection();
+    const r = await json<{ id: string; path: string }>('/preview', { method: 'POST', body: JSON.stringify({ html, vars, dark }) });
+    return { id: r.id, url: `http://127.0.0.1:${port}${r.path}` };
+  },
+  // 轻量浏览器（Browser Use）
+  browserStatus: () => json<BrowserStatus>('/browser/status'),
+  testBrowser: () => json<{ ok: boolean; version?: string; browser?: string; error?: string }>('/browser/test', { method: 'POST', body: '{}' }),
+  closeBrowser: () => json<{ ok: boolean }>('/browser/close', { method: 'POST', body: '{}' }),
 
   // 对话整理成笔记
   noteInfo: (id: string) => json<NoteInfo>(`/sessions/${id}/note`),

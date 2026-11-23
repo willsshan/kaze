@@ -16,6 +16,7 @@ import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
 import { getLive, liveSetters, retainLive, updateLive, useLive, useLiveStatus, type Turn } from './live.ts';
 import { CopyButton, RefChips, RenameInput, loadDraft, loadSent, rememberSent, saveDraft, splitRefs, withRefs } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
+import { BrowserApproval } from './rich.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
@@ -1359,6 +1360,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
         ? <ServerApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
         : approval.kind === 'db_sql'
         ? <DbApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
+        : approval.kind === 'browser_action'
+        ? <BrowserApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />
         : approval.kind === 'file_write' || approval.kind === 'command'
         ? <WorkspaceApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} folder={detail?.workspace ? folderName(detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
         : <ApprovalDialog req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />)}
