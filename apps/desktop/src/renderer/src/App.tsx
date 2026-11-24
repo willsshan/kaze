@@ -277,10 +277,11 @@ export function App() {
     try { localStorage.setItem('kaze.serversTab', tab); } catch { /* 记不住就算了 */ }
     setView('servers');
   };
-  // 侧边栏：绑定了文件夹的对话和群聊话题按项目分组，其余的放在「最近对话 / 话题」
+  // 侧边栏：绑定了文件夹的对话和群聊话题按项目分组（独立 Worktree 会话归回主项目文件夹下），其余的放在「最近对话 / 话题」
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const projects = [...sessions.reduce((m, s) => {
-    if (s.workspace) m.set(s.workspace, [...(m.get(s.workspace) ?? []), s]);
+    const proj = s.worktreeParent || s.workspace;
+    if (proj) m.set(proj, [...(m.get(proj) ?? []), s]);
     return m;
   }, new Map<string, Session[]>())];
   // 连着服务器的对话按服务器分组，连着数据库的按数据库分组
@@ -294,7 +295,10 @@ export function App() {
   }, new Map<string, Session[]>())];
   const plain = sessions.filter((s) => !s.workspace && !s.server && !s.db);
   const deleteSession = async (s: Session) => {
-    if (!confirm(`删除对话「${s.title}」？\n\n对话内容会彻底删掉，以后也搜不到；Kaze 在这个对话里改过的笔记不受影响。`)) return;
+    const msg = s.worktreeBranch
+      ? `删除 Worktree 分支对话「${s.title}」？\n\n对话内容会彻底删掉，对应的隔离 Worktree 目录（分支 ${s.worktreeBranch}）及其中未提交的改动也会一并清理；主仓库与笔记不受影响。`
+      : `删除对话「${s.title}」？\n\n对话内容会彻底删掉，以后也搜不到；Kaze 在这个对话里改过的笔记不受影响。`;
+    if (!confirm(msg)) return;
     try {
       await api.deleteSession(s.id);
     } catch (e) {
@@ -317,24 +321,41 @@ export function App() {
     await refreshSessions();
   };
 
-  const sessionButton = (s: Session, nested = false) => (
-    <div key={s.id} className={`session ${nested ? 'nested' : ''} ${s.id === current && view === 'chat' ? 'active' : ''} ${renaming === s.id ? 'renaming' : ''}`}>
-      {renaming === s.id ? (
-        <RenameInput value={s.title} className="session-rename" onDone={(t) => void renameSession(s.id, t)} />
-      ) : (
-        <button className="session-title" title={s.memoryOff ? '不带记忆的对话 · 双击改名' : '双击改名'} onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>
-          {s.memoryOff && <NoMemoryIcon className="session-nomem" />}{s.title}
+  const sessionButton = (s: Session, nested = false) => {
+    const wtShort = s.worktreeBranch ? s.worktreeBranch.replace(/^kaze\//, '') : null;
+    const tipParts = [
+      s.worktreeBranch ? `独立 Worktree 分支：${s.worktreeBranch}` : '',
+      s.worktreeParent && s.workspace ? `目录：${s.workspace}` : '',
+      s.memoryOff ? '不带记忆的对话' : '',
+      '双击改名',
+    ].filter(Boolean);
+    return (
+      <div key={s.id} className={`session ${nested ? 'nested' : ''} ${s.worktreeBranch ? 'is-wt' : ''} ${s.id === current && view === 'chat' ? 'active' : ''} ${renaming === s.id ? 'renaming' : ''}`}>
+        {renaming === s.id ? (
+          <RenameInput value={s.title} className="session-rename" onDone={(t) => void renameSession(s.id, t)} />
+        ) : (
+          <button className="session-title" title={tipParts.join(' · ')} onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>
+            {s.worktreeBranch && (
+              <svg className="session-wt-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <circle cx="4.5" cy="4" r="1.7" /><circle cx="4.5" cy="12" r="1.7" /><circle cx="11.5" cy="6" r="1.7" />
+                <path d="M4.5 5.7v4.6M11.5 7.7c0 2.1-2 2.4-7 2.4" />
+              </svg>
+            )}
+            {s.memoryOff && <NoMemoryIcon className="session-nomem" />}
+            <span className="session-title-text">{s.title}</span>
+            {wtShort && !s.title.includes(wtShort) && <span className="session-wt-badge">{wtShort}</span>}
+          </button>
+        )}
+        <LiveDot id={s.id} />
+        <button className="session-act" title="改名" aria-label={`给对话「${s.title}」改名`} onClick={() => setRenaming(s.id)}>
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M10.5 2.75 13.25 5.5 5.5 13.25H2.75V10.5Z" /></svg>
         </button>
-      )}
-      <LiveDot id={s.id} />
-      <button className="session-act" title="改名" aria-label={`给对话「${s.title}」改名`} onClick={() => setRenaming(s.id)}>
-        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M10.5 2.75 13.25 5.5 5.5 13.25H2.75V10.5Z" /></svg>
-      </button>
-      <button className="session-act session-del" title="删除对话" aria-label={`删除对话「${s.title}」`} onClick={() => void deleteSession(s)}>
-        <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden><path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
-      </button>
-    </div>
-  );
+        <button className="session-act session-del" title="删除对话" aria-label={`删除对话「${s.title}」`} onClick={() => void deleteSession(s)}>
+          <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden><path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+        </button>
+      </div>
+    );
+  };
   /** 侧边栏里一台服务器、一个数据库下面的对话：可以收起，旁边的「+」在它上面开新对话；它被删掉了就用 gone 的名字、没有「+」 */
   const connGroup = (key: string, list: Session[], icon: ReactNode, it: { name: string; env: Server['env']; title: string; addTitle: string; onAdd: () => void } | undefined, gone: { name: string; title: string }) => {
     const shut = collapsed.has(key);
@@ -1296,12 +1317,14 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
             detail.workspaceMissing ? (
               <span className="chip-btn folder-chip missing" title={`文件夹不见了：${detail.workspace}`}>
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
-                {folderName(detail.workspace)}（不见了）
+                {folderName(detail.worktreeParent || detail.workspace)}（不见了）
               </span>
             ) : (
               <button
                 className={`chip-btn folder-chip ${showFiles ? 'on' : ''}`}
-                title={`${detail.workspace}\n点一下展开或收起右侧文件浏览与预览栏`}
+                title={detail.worktreeParent
+                  ? `项目：${detail.worktreeParent}\nWorktree 隔离目录：${detail.workspace}\n点一下展开或收起右侧文件浏览与预览栏`
+                  : `${detail.workspace}\n点一下展开或收起右侧文件浏览与预览栏`}
                 onClick={() => {
                   if (showFiles) {
                     setShowFiles(false);
@@ -1313,7 +1336,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
                 }}
               >
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
-                <span className="folder-chip-name">{folderName(detail.workspace)}</span>
+                <span className="folder-chip-name">{folderName(detail.worktreeParent || detail.workspace)}</span>
                 {activeChangedFiles > 0 && <span className="git-dirty-tag" title={`本会话改了 ${activeChangedFiles} 个文件`}>{activeChangedFiles}</span>}
               </button>
             )
@@ -1353,7 +1376,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
           ? <GroupWelcome group={group} members={members} skillNames={skillNames} folder={detail?.workspace} onFolder={onPickFolder} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />
           : <Welcome
               agent={agent}
-              folder={detail?.workspace}
+              folder={detail?.worktreeParent || detail?.workspace}
               db={detail?.database && !detail.database.missing ? detail.database.name : undefined}
               onPick={(t) => { setInput(t); inputRef.current?.focus(); }}
               memory={detail?.memoryAvailable ? { off: detail.memoryOff, onToggle: (off) => void toggleMemory(off) } : undefined}
@@ -1501,7 +1524,9 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
                   : detail?.interactionMode === 'plan'
                     ? `【规划模式】先和 ${agent?.name ?? 'Kaze'} 对齐方案（打 @ 可快速引用项目文件）…`
                     : detail?.workspace
-                      ? `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么（打 @ 引用文件）…`
+                      ? detail.worktreeBranch
+                        ? `在「${folderName(detail.worktreeParent || detail.workspace)}」的隔离分支 ${detail.worktreeBranch} 里做点什么（打 @ 引用文件）…`
+                        : `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么（打 @ 引用文件）…`
                       : `和 ${agent?.name ?? 'Kaze'} 说点什么…`
             }
             rows={2}
@@ -1615,7 +1640,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
         : approval.kind === 'browser_action'
         ? <BrowserApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />
         : approval.kind === 'file_write' || approval.kind === 'command'
-        ? <WorkspaceApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} folder={detail?.workspace ? folderName(detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
+        ? <WorkspaceApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} folder={detail?.workspace ? folderName(detail.worktreeParent || detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
         : <ApprovalDialog req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />)}
       {group && showSettings && (
         <GroupSettings

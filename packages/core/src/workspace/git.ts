@@ -1,7 +1,7 @@
 // 单聊一等公民 Git 工作流：查询分支与未提交状态、生成完整 Diff、提交改动、以及创建/销毁独立分支 Worktree。
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { unifiedDiff } from '../vault/journal.ts';
 import { MAX_FILE_BYTES, toLf } from './workspace.ts';
@@ -188,13 +188,14 @@ export async function gitCommit(dir: string, message: string, paths?: string[]):
   };
 }
 
-/** 为新单聊会话创建独立分支的 Git Worktree（主仓库必须已有至少一次提交） */
+/** 为新单聊会话创建独立分支的 Git Worktree（主仓库必须已有至少一次提交；支持子目录工作区保持相对路径） */
 export async function createSessionWorktree(
   dir: string,
   baseDir: string,
   requestedBranch?: string,
-): Promise<{ repoRoot: string; worktreePath: string; branch: string }> {
-  const top = await git(dir, ['rev-parse', '--show-toplevel']);
+): Promise<{ repoRoot: string; worktreeRoot: string; worktreePath: string; branch: string }> {
+  const realDir = realpathSync(dir);
+  const top = await git(realDir, ['rev-parse', '--show-toplevel']);
   if (!top.ok || !top.stdout.trim()) throw new Error('该文件夹不是 Git 仓库，无法创建独立 Worktree');
   const repoRoot = realpathSync(top.stdout.trim());
   const head = await git(repoRoot, ['rev-parse', '--verify', 'HEAD']);
@@ -207,7 +208,9 @@ export async function createSessionWorktree(
     .replace(/^\/+|\/+$/g, '')
     .slice(0, 40);
   const branch = cleanSlug || `kaze/work-${shortId}`;
-  const wtDir = join(baseDir, `${branch.replace(/\//g, '-')}-${shortId}`);
+  const repoSlug = basename(repoRoot).replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'repo';
+  const dirLabel = cleanSlug ? `${cleanSlug.replace(/\//g, '-')}-${shortId}` : `work-${shortId}`;
+  const wtDir = join(baseDir, `${repoSlug}-${dirLabel}`);
   mkdirSync(dirname(wtDir), { recursive: true });
 
   // 若分支已存在则直接检出该分支，否则基于 HEAD 新建分支
@@ -218,16 +221,82 @@ export async function createSessionWorktree(
   const res = await git(repoRoot, args);
   if (!res.ok) throw new Error(`创建 Worktree 失败：${res.stderr.trim() || res.stdout.trim()}`);
 
-  return { repoRoot, worktreePath: realpathSync(wtDir), branch };
+  const worktreeRoot = realpathSync(wtDir);
+  const rel = relative(repoRoot, realDir);
+  const worktreePath = rel && !rel.startsWith('..') ? join(worktreeRoot, rel) : worktreeRoot;
+  return { repoRoot, worktreeRoot, worktreePath, branch };
+}
+
+function isInsideDir(target: string, base: string): boolean {
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const a = norm(target);
+  const b = norm(base).replace(/[\\/]+$/, '');
+  return a === b || a.startsWith(b + sep) || a.startsWith(b + '/');
+}
+
+/** 同步检查某个路径是否属于 Kaze 管理的 Git Worktree，并反推出主项目目录与当前分支（供历史会话自动修复归组） */
+export function inspectManagedWorktree(
+  workspacePath: string,
+  managedRoot: string,
+): { parent: string; branch: string | null; worktreeRoot: string } | null {
+  if (!workspacePath || !existsSync(workspacePath)) return null;
+  let realWs: string;
+  let realBase: string;
+  try {
+    realWs = realpathSync(workspacePath);
+    realBase = existsSync(managedRoot) ? realpathSync(managedRoot) : resolve(managedRoot);
+  } catch {
+    return null;
+  }
+  if (!isInsideDir(realWs, realBase)) return null;
+
+  // 向上查找到含 .git 文件的 worktree 根目录（不超过 managedRoot）
+  let wtRoot = realWs;
+  while (isInsideDir(wtRoot, realBase) && wtRoot !== realBase) {
+    const dotGit = join(wtRoot, '.git');
+    try {
+      if (existsSync(dotGit) && statSync(dotGit).isFile()) {
+        const content = readFileSync(dotGit, 'utf-8');
+        const m = /^gitdir:\s*(.+)$/m.exec(content);
+        if (!m) return null;
+        const gitDir = resolve(wtRoot, m[1].trim());
+        const commonFile = join(gitDir, 'commondir');
+        let commonGitDir: string | null = null;
+        if (existsSync(commonFile)) {
+          commonGitDir = resolve(gitDir, readFileSync(commonFile, 'utf-8').trim());
+        } else {
+          // 兜底：<repo>/.git/worktrees/<name>
+          commonGitDir = dirname(dirname(gitDir));
+        }
+        if (!commonGitDir) return null;
+        const repoRoot = dirname(commonGitDir);
+        const parentRepo = existsSync(repoRoot) ? realpathSync(repoRoot) : repoRoot;
+        const rel = relative(wtRoot, realWs);
+        const parent = rel && !rel.startsWith('..') ? join(parentRepo, rel) : parentRepo;
+        let branch: string | null = null;
+        try {
+          const headText = readFileSync(join(gitDir, 'HEAD'), 'utf-8').trim();
+          if (headText.startsWith('ref: refs/heads/')) branch = headText.slice('ref: refs/heads/'.length).trim() || null;
+        } catch { /* ignore */ }
+        return { parent, branch, worktreeRoot: wtRoot };
+      }
+    } catch { /* continue */ }
+    const up = dirname(wtRoot);
+    if (up === wtRoot) break;
+    wtRoot = up;
+  }
+  return null;
 }
 
 /** 删除会话绑定的独立 Worktree（仅在目录位于 Kaze 管理的 worktrees 目录下时调用） */
 export async function removeSessionWorktree(worktreePath: string, managedRoot: string): Promise<void> {
   if (!worktreePath || !existsSync(worktreePath)) return;
-  const realWt = realpathSync(worktreePath);
+  const realWs = realpathSync(worktreePath);
   const realBase = existsSync(managedRoot) ? realpathSync(managedRoot) : resolve(managedRoot);
-  const normCmp = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
-  if (!normCmp(realWt).startsWith(normCmp(realBase))) return;
+  if (!isInsideDir(realWs, realBase)) return;
+
+  const info = inspectManagedWorktree(realWs, realBase);
+  const realWt = info?.worktreeRoot ?? realWs;
 
   const common = await git(realWt, ['rev-parse', '--git-common-dir']);
   const mainGitDir = common.ok && common.stdout.trim() ? resolve(realWt, common.stdout.trim()) : null;

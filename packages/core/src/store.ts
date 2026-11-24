@@ -35,6 +35,10 @@ export type Session = {
   memoryOff: boolean;
   /** 单聊交互模式：chat=正常执行模式，plan=只读规划模式（先对齐方案再动手） */
   interactionMode: 'chat' | 'plan';
+  /** 独立 Git Worktree 会话所属的主项目目录（用于侧边栏归组与共享项目记忆）；普通会话为 null */
+  worktreeParent: string | null;
+  /** 独立 Git Worktree 会话创建时绑定的分支名；普通会话为 null */
+  worktreeBranch: string | null;
 };
 
 /** 群聊话题里的一条：用户的话、成员的发言，以及「由谁回答」「没有补充」「接力到上限」「任务单」「独立验收」这类卡片 */
@@ -126,6 +130,9 @@ const MIGRATIONS = [
   AGENT_SKILLS_MIGRATION,
   // 单聊交互模式（chat / plan）
   `ALTER TABLE sessions ADD COLUMN interaction_mode TEXT;`,
+  // 独立 Git Worktree 会话归属的主项目路径与分支名
+  `ALTER TABLE sessions ADD COLUMN worktree_parent TEXT;
+   ALTER TABLE sessions ADD COLUMN worktree_branch TEXT;`,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
@@ -230,13 +237,45 @@ export class Store {
     this.db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
   }
 
-  createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null, parentId: string | null = null, server: string | null = null, db: string | null = null): Session {
+  createSession(
+    agentId = 'kaze',
+    title = '新对话',
+    workspace: string | null = null,
+    parentId: string | null = null,
+    server: string | null = null,
+    db: string | null = null,
+    worktree: { parent: string; branch: string } | null = null,
+  ): Session {
     const now = Date.now();
-    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId, server, serverPerm: null, db, dbPerm: null, memoryOff: false, interactionMode: 'chat' };
+    const worktreeParent = worktree?.parent ?? null;
+    const worktreeBranch = worktree?.branch ?? null;
+    const s: Session = {
+      id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null,
+      workspace, approval: null, parentId, server, serverPerm: null, db, dbPerm: null, memoryOff: false,
+      interactionMode: 'chat', worktreeParent, worktreeBranch,
+    };
     this.db
-      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id, server, db) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId, server, db);
+      .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id, server, db, worktree_parent, worktree_branch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId, server, db, worktreeParent, worktreeBranch);
     return s;
+  }
+
+  /** 为历史 Worktree 会话回填主项目目录与分支名 */
+  setSessionWorktree(id: string, parent: string | null, branch: string | null) {
+    this.db.prepare('UPDATE sessions SET worktree_parent = ?, worktree_branch = ? WHERE id = ?').run(parent, branch, id);
+  }
+
+  /** 统计仍有几个会话绑定在同一工作目录（避免分叉会话删掉共享的 Worktree 目录） */
+  countSessionsByWorkspace(workspace: string): number {
+    const r = this.db.prepare('SELECT count(*) AS n FROM sessions WHERE workspace = ?').get(workspace) as { n: number };
+    return r?.n ?? 0;
+  }
+
+  /** 列出尚未标记主项目路径的工作区会话（供启动时自动修复历史 Worktree 归组） */
+  listUnlinkedWorkspaceSessions(): { id: string; workspace: string }[] {
+    return this.db
+      .prepare('SELECT id, workspace FROM sessions WHERE workspace IS NOT NULL AND worktree_parent IS NULL')
+      .all() as { id: string; workspace: string }[];
   }
 
   /** 导入外部历史会话（例如 DSH）：保留原始创建/更新时间、自动建全文检索索引，并标记已复盘避免触发批量旧会话后台复盘 */
@@ -249,6 +288,7 @@ export class Store {
       id, agentId, title: input.title, createdAt, updatedAt,
       model: null, thinking: null, workspace: input.workspace, approval: null,
       parentId: null, server: null, serverPerm: null, db: null, dbPerm: null, memoryOff: false, interactionMode: 'chat',
+      worktreeParent: null, worktreeBranch: null,
     };
     tx(this.db, () => {
       this.db
@@ -364,13 +404,13 @@ export class Store {
     tx(this.db, () => {
       this.db
         .prepare(
-          `INSERT INTO sessions (id, agent_id, title, created_at, updated_at, model, thinking, workspace, approval, server, server_perm, db, db_perm, memory_off, interaction_mode, reviewed_upto)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO sessions (id, agent_id, title, created_at, updated_at, model, thinking, workspace, approval, server, server_perm, db, db_perm, memory_off, interaction_mode, worktree_parent, worktree_branch, reviewed_upto)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           forked.id, forked.agentId, forked.title, now, now, forked.model, forked.thinking,
           forked.workspace, forked.approval, forked.server, forked.serverPerm, forked.db, forked.dbPerm,
-          forked.memoryOff ? 1 : 0, forked.interactionMode, rows.length,
+          forked.memoryOff ? 1 : 0, forked.interactionMode, forked.worktreeParent, forked.worktreeBranch, rows.length,
         );
       const ins = this.db.prepare('INSERT INTO messages (session_id, seq, role, json, created_at) VALUES (?, ?, ?, ?, ?)');
       rows.forEach((r, idx) => {
@@ -539,6 +579,8 @@ function toSession(r: Record<string, never>): Session {
     parentId: r.parent_id ?? null, server: r.server ?? null, serverPerm: r.server_perm ?? null,
     db: r.db ?? null, dbPerm: r.db_perm ?? null, memoryOff: !!r.memory_off,
     interactionMode: (r.interaction_mode as string | null) === 'plan' ? 'plan' : 'chat',
+    worktreeParent: r.worktree_parent ?? null,
+    worktreeBranch: r.worktree_branch ?? null,
   };
 }
 

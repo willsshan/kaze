@@ -390,7 +390,12 @@ nav { display: flex; flex-direction: column; gap: 1px; }
 .session:hover { background: color-mix(in srgb, var(--card) 60%, transparent); }
 .session.active { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
 .session { display: flex; align-items: center; gap: 2px; padding: 0; }
-.session-title { flex: 1; min-width: 0; padding: 7px 10px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: inherit; font: inherit; }
+.session-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; padding: 7px 10px; text-align: left; color: inherit; font: inherit; }
+.session-title-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-wt-icon { flex-shrink: 0; color: var(--accent); opacity: .85; }
+.session-wt-badge { flex-shrink: 0; max-width: 84px; padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 10.5px; line-height: 1.4; color: var(--muted); background: color-mix(in srgb, var(--text) 7%, transparent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session.active .session-wt-badge { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.session:hover .session-wt-badge { display: none; }
 .session-act { flex-shrink: 0; display: none; place-items: center; width: 22px; height: 22px; border-radius: 6px; color: var(--muted); transition: background .15s; }
 .session-del { margin-right: 4px; }
 .session:hover .session-act, .session-act:focus-visible { display: grid; }

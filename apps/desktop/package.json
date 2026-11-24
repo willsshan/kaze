@@ -1,6 +1,6 @@
 {
   "name": "@kaze/desktop",
-  "version": "0.0.38",
+  "version": "0.0.39",
   "private": true,
   "type": "module",
   "main": "out/main/index.js",

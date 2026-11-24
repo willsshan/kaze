@@ -31,7 +31,7 @@ import { Workspace, WorkspaceError, sensitivePaths } from './workspace/workspace
 import { sandboxInfo } from './workspace/sandbox.ts';
 import { fastFind } from './workspace/search.ts';
 import { listWorkspaceTree, previewWorkspaceFile } from './workspace/preview.ts';
-import { createSessionWorktree, gitCommit, gitDiff, gitStatus } from './workspace/git.ts';
+import { createSessionWorktree, gitCommit, gitDiff, gitStatus, inspectManagedWorktree } from './workspace/git.ts';
 import { gitPushBranch, prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod } from './workspace/forge.ts';
 import type { Questions, QuestionAnswers } from './agent/questions.ts';
 import type { Changes } from './workspace/changes.ts';
@@ -73,6 +73,15 @@ export function createApp(deps: AppDeps) {
   /** 请求里带的 agent（查询参数或请求体）对应的记忆；没带或找不到就是 Kaze */
   const memoryFor = (id: string | null | undefined) => runtime.memoryOf(agents.resolve(id));
   const app = new Hono();
+
+  // 启动时自动为历史独立 Worktree 会话补齐主项目路径与分支名，让侧边栏归回所属项目文件夹下
+  if (dataDir) {
+    const wtRoot = join(dataDir, 'worktrees');
+    for (const row of store.listUnlinkedWorkspaceSessions()) {
+      const info = inspectManagedWorktree(row.workspace, wtRoot);
+      if (info) store.setSessionWorktree(row.id, info.parent, info.branch);
+    }
+  }
 
   // 富交互 HTML 沙箱预览：凭 128 位随机 ID 访问，带独立严格 CSP（不暴露 Core API 令牌，也不削弱主窗口 CSP）
   app.get('/preview/:id', (c) => {
@@ -196,7 +205,7 @@ export function createApp(deps: AppDeps) {
       const root = new Workspace(body.workspace).root;
       if (body.worktree && dataDir) {
         const wt = await createSessionWorktree(root, join(dataDir, 'worktrees'), body.branch);
-        return created(store.createSession(agent, `分支 ${wt.branch}`.slice(0, 40), wt.worktreePath));
+        return created(store.createSession(agent, '新对话', wt.worktreePath, null, null, null, { parent: root, branch: wt.branch }));
       }
       return created(store.createSession(agent, '新对话', root));
     } catch (e) {
@@ -233,8 +242,8 @@ export function createApp(deps: AppDeps) {
       workspaceMissing: !!s.workspace && !ws,
       // 连着笔记文件夹才有记忆可带，欢迎页上才给「不带记忆」的开关
       memoryAvailable: memory.available,
-      // 绑定了文件夹（还在）、连着笔记文件夹、带记忆：这个文件夹的项目记忆有几条，标题栏上显示
-      project: ws && memory.available && !s.server && !s.memoryOff ? (() => { const p = memory.readProject(ws.root); return { root: ws.root, path: p.path, items: p.exists ? countItems(p.body) : 0 }; })() : null,
+      // 绑定了文件夹（还在）、连着笔记文件夹、带记忆：这个文件夹的项目记忆有几条，标题栏上显示（Worktree 会话共享主仓库的项目记忆）
+      project: ws && memory.available && !s.server && !s.memoryOff ? (() => { const projRoot = s.worktreeParent ?? ws.root; const p = memory.readProject(projRoot); return { root: projRoot, path: p.path, items: p.exists ? countItems(p.body) : 0 }; })() : null,
       server: s.server ? serverView(s.id, s.server) : null,
       database: s.db ? dbView(s.id, s.db) : null,
       usage: store.sessionUsage(s.id),

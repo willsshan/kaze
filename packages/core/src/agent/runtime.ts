@@ -313,8 +313,8 @@ export class Runtime {
     }
     // 不带记忆的对话：不读不写记忆，也翻不到以前的对话（笔记照常能用）
     const memoryOff = !!session?.memoryOff;
-    // 项目记忆跟着绑定的文件夹走：只有绑了文件夹（而且文件夹还在）的对话才读、才能记
-    const project = session?.workspace && workspace && !memoryOff ? workspace.root : undefined;
+    // 项目记忆跟着绑定的主项目文件夹走：独立 Worktree 会话共享主仓库的项目记忆
+    const project = session?.workspace && workspace && !memoryOff ? (session.worktreeParent ?? workspace.root) : undefined;
     const skills = this.deps.skills?.active() ?? [];
     const pinnedSkills = new Set(agentInfo?.skills ?? []);
     const orderedSkills = [
@@ -430,8 +430,16 @@ export class Runtime {
           mcp: readOnly || planMode ? undefined : this.deps.mcp?.connectedNames(),
           workspace: session?.workspace
             ? workspace
-              ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace), sandboxed: sandboxActive }
-              : { root: session.workspace, name: session.workspace, shell: '', missing: true }
+              ? {
+                  root: workspace.root,
+                  name: session.worktreeParent
+                    ? `${basename(session.worktreeParent)}${session.worktreeBranch ? `（Worktree 分支 ${session.worktreeBranch}）` : '（Worktree）'}`
+                    : workspace.name,
+                  shell: shellFor('').name,
+                  instructions: projectInstructions(workspace),
+                  sandboxed: sandboxActive,
+                }
+              : { root: session.workspace, name: session.worktreeParent ? basename(session.worktreeParent) : session.workspace, shell: '', missing: true }
             : undefined,
           computer: !session?.workspace && !session?.server && !session?.db && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
           server: session?.server
@@ -874,7 +882,7 @@ export class Runtime {
     this.deps.processes?.stopSession(sessionId);
     this.live.delete(sessionId);
     this.store.deleteSession(sessionId);
-    if (session?.workspace && this.deps.dataDir) {
+    if (session?.workspace && this.deps.dataDir && this.store.countSessionsByWorkspace(session.workspace) === 0) {
       void removeSessionWorktree(session.workspace, join(this.deps.dataDir, 'worktrees'));
     }
     return null;

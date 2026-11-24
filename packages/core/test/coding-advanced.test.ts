@@ -11,7 +11,7 @@ import { buildTools } from '../src/agent/tools.ts';
 import { Questions } from '../src/agent/questions.ts';
 import { PLAN_MODE_TOOLS } from '../src/agent/runtime.ts';
 import { LspManager } from '../src/workspace/lsp.ts';
-import { createSessionWorktree, gitCommit, gitDiff, gitStatus, removeSessionWorktree } from '../src/workspace/git.ts';
+import { createSessionWorktree, gitCommit, gitDiff, gitStatus, inspectManagedWorktree, removeSessionWorktree } from '../src/workspace/git.ts';
 import { runPreStopHooks } from '../src/workspace/hooks.ts';
 import { createApp } from '../src/server.ts';
 
@@ -297,6 +297,40 @@ describe('6. 单聊一等公民 Git 工作流与独立分支 Worktree', () => {
     expect(wtStatus.isWorktree).toBe(true);
     expect(wtStatus.branch).toBe('kaze/feature-demo');
 
+    // 验证反推主项目路径与分支名（供历史 Worktree 会话自动归回主项目文件夹）
+    const inspected = inspectManagedWorktree(wt.worktreePath, wtRoot);
+    expect(inspected?.parent).toBe(wt.repoRoot);
+    expect(inspected?.branch).toBe('kaze/feature-demo');
+
+    // 验证子目录创建 Worktree 时保持相对路径，且 Store 分叉保留归属与引用计数保护
+    mkdirSync(join(repo, 'apps', 'web'), { recursive: true });
+    writeFileSync(join(repo, 'apps', 'web', 'page.ts'), 'export const page = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'add web app'], { cwd: repo });
+    const subWt = await createSessionWorktree(join(repo, 'apps', 'web'), wtRoot);
+    expect(subWt.worktreePath.endsWith(join('apps', 'web'))).toBe(true);
+    expect(existsSync(join(subWt.worktreePath, 'page.ts'))).toBe(true);
+    const subInspected = inspectManagedWorktree(subWt.worktreePath, wtRoot);
+    expect(subInspected?.parent).toBe(join(subWt.repoRoot, 'apps', 'web'));
+    expect(subInspected?.branch).toBe(subWt.branch);
+
+    const dbDir = makeTempDir('kaze-wt-store-');
+    const store = new Store(join(dbDir, 'kaze.db'));
+    const s1 = store.createSession('kaze', '新对话', subWt.worktreePath, null, null, null, { parent: join(subWt.repoRoot, 'apps', 'web'), branch: subWt.branch });
+    expect(s1.worktreeParent).toBe(join(subWt.repoRoot, 'apps', 'web'));
+    expect(s1.worktreeBranch).toBe(subWt.branch);
+    const forked = store.forkSession(s1.id);
+    expect(forked.session.worktreeParent).toBe(s1.worktreeParent);
+    expect(forked.session.worktreeBranch).toBe(s1.worktreeBranch);
+    expect(store.countSessionsByWorkspace(subWt.worktreePath)).toBe(2);
+    store.deleteSession(forked.session.id);
+    expect(store.countSessionsByWorkspace(subWt.worktreePath)).toBe(1);
+    store.deleteSession(s1.id);
+    expect(store.countSessionsByWorkspace(subWt.worktreePath)).toBe(0);
+    store.db.close();
+
+    await removeSessionWorktree(subWt.worktreePath, wtRoot);
+    expect(existsSync(subWt.worktreeRoot)).toBe(false);
     await removeSessionWorktree(wt.worktreePath, wtRoot);
     expect(existsSync(wt.worktreePath)).toBe(false);
   });

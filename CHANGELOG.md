@@ -4,6 +4,11 @@ Kaze 每个版本更新了什么。更新后第一次打开 Kaze 会弹出新版
 
 <!-- 发版时在最上面加一节「## 版本号」，下面是给用户看的条目。.github/release-notes.md 的「这个版本的新东西」照抄这一节 -->
 
+## 0.0.39
+
+- **修复 Git Worktree 会话侧边栏归组与完整体验**：独立 Worktree 会话不再在侧边栏新建一堆 `kaze-work-xxx` 顶级目录，统一收纳回所属主项目文件夹下并以分支图标与紧凑分支标签区分；启动时自动扫描并修复旧版已创建的历史 Worktree 会话归组。
+- **补齐 Worktree 自动标题、共享项目记忆与删除保护**：新建 Worktree 会话恢复首轮自动总结标题，顶栏/欢迎页/审批弹窗正确显示主项目名称并共享主仓库项目记忆；保留 Monorepo 子目录相对路径，分叉会话共享引用计数保护，删除确认明确提示会清理对应隔离目录。
+
 ## 0.0.38
 
 - **修复自建 GitLab（`glab`）自定义域名识别与登录校验**：支持不含 `gitlab` 关键字的自建域名（如 `git.example.com`），自动结合 `glab-cli/config.yml`、`.gitlab-ci.yml` 与 `glab auth status` 输出识别平台；兼容默认 `gitlab.com` 未登录导致 `glab auth status` 返回非零退出码以及旧版 `glab` 不支持 `--hostname` 的情况，并为所有 `glab` 操作自动透传 `GITLAB_HOST`。

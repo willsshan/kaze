@@ -163,11 +163,11 @@ export class Background {
     const day = dayKey(new Date(session.updatedAt));
     const transcript = renderTranscript(msgs);
     const { today } = memory.recent(new Date(session.updatedAt));
-    // 绑定的文件夹还在才分流到项目记忆；路径按对话里用的那样取真实路径，和对话时读的是同一篇
+    // 绑定的文件夹还在才分流到项目记忆；Worktree 会话归入主项目记忆，和对话时读的是同一篇
     let project: Workspace | null = null;
     if (session.workspace && !session.server) {
       try {
-        project = new Workspace(session.workspace);
+        project = new Workspace(session.worktreeParent ?? session.workspace);
       } catch {
         project = null;
       }
