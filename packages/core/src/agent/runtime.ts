@@ -47,7 +47,7 @@ import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision
 /** 只读模式保留的查询/阅读工具（群聊组长规划、独立验收与单会话只读子 Agent 用，物理隔绝写文件和改状态操作） */
 export const READ_ONLY_TOOLS = new Set([
   'search', 'read_note', 'list_notes', 'web_search', 'fetch_url', 'use_skill',
-  'list_files', 'find_files', 'grep', 'read_file', 'local_read_file', 'read_process', 'list_processes', 'lsp_diagnostics',
+  'list_files', 'find_files', 'grep', 'read_file', 'local_read_file', 'read_process', 'list_processes', 'lsp_diagnostics', 'pr_view', 'ci_logs',
   'server_read_file', 'db_schema', 'render_html', 'browser_open', 'browser_inspect',
 ]);
 
@@ -270,6 +270,9 @@ export class Runtime {
         return false;
       }
       if (mode === 'auto' && req.kind === 'command' && !this.deps.approvals.isRemembered(sessionId, req)) {
+        if (req.why) {
+          return this.deps.approvals.request(sessionId, req, (e) => live.emit(e), signal);
+        }
         // OS 沙箱已激活且属于常规开发/测试/构建命令：直接放行，免小模型审批往返
         if (req.sandboxed && isRoutineDevCommand(req.command) && !dangerousCommand(req.command)) {
           req.auto = 'OS 沙箱内常规开发命令';

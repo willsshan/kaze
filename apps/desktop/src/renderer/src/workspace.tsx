@@ -5,7 +5,7 @@ import { Diff } from './pages.tsx';
 import { Masked, ServerIcon } from './servers.tsx';
 import { SqlBlock } from './databases.tsx';
 import { BrowserCard, HtmlCard } from './rich.tsx';
-import { PatchCard, QuestionHistoryCard } from './coding.tsx';
+import { PatchCard, PrCard, QuestionHistoryCard } from './coding.tsx';
 import { isMac } from './platform.ts';
 
 // 在文件夹里干活：审批方式选择、执行过的命令、改过的文件（能查看、撤销）、改文件和执行命令的确认弹窗。数据库上执行的 SQL 见 databases.tsx。
@@ -337,7 +337,9 @@ export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }:
                         ? <PatchCard key={a.id} a={a} changes={changes} onView={onView} onRevert={onRevert} />
                         : a.kind === 'question'
                           ? <QuestionHistoryCard key={a.id} a={a} />
-                          : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
+                          : a.kind === 'pr'
+                            ? <PrCard key={a.id} a={a} />
+                            : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
     </div>
   );
 }

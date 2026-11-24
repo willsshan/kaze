@@ -810,6 +810,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
   const [showChanges, setShowChanges] = useState(false);
   const changeMap = new Map(changes.map((c) => [c.id, c]));
   const [git, setGit] = useState<GitStatusInfo | null>(null);
+  const [prOv, setPrOv] = useState<import('./api.ts').PullRequestOverview | null>(null);
   const [showGit, setShowGit] = useState(false);
   const [steerHint, setSteerHint] = useState<string | null>(null);
   // 群聊：成员、正在说话的人后面排着谁、群设置
@@ -821,8 +822,12 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
   const speaking = turns.findLast((t) => t.streaming)?.speaker;
   const loadChanges = useCallback(() => { void api.changes(sessionId).then(setChanges).catch(() => {}); }, [sessionId]);
   const loadGit = useCallback((ws?: string | null) => {
-    if (group || !(ws ?? detail?.workspace)) { setGit(null); return; }
-    void api.gitStatus(sessionId).then(setGit).catch(() => {});
+    if (group || !(ws ?? detail?.workspace)) { setGit(null); setPrOv(null); return; }
+    void api.gitStatus(sessionId).then((st) => {
+      setGit(st);
+      if (st.isRepo) void api.gitPr(sessionId).then(setPrOv).catch(() => {});
+      else setPrOv(null);
+    }).catch(() => {});
   }, [sessionId, group, detail?.workspace]);
 
   const load = useCallback(async () => {
@@ -1279,7 +1284,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
               {folderName(detail.workspace)}{detail.workspaceMissing && '（不见了）'}
             </button>
           )}
-          {!group && git?.isRepo && <GitChip git={git} onClick={() => setShowGit(true)} />}
+          {!group && git?.isRepo && <GitChip git={git} pr={prOv?.pr} onClick={() => setShowGit(true)} />}
           {detail?.memoryOff && (
             <span className="chip-btn nomem-chip" title="这个对话不带记忆：不看你的记忆和以前的对话，聊完也不会记下来。笔记照常能用">
               <NoMemoryIcon />不带记忆
@@ -1589,7 +1594,20 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
         />
       )}
       {question && <QuestionDialog key={question.id} req={question} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a) => void answerQuestion(a)} />}
-      {showGit && git?.isRepo && <GitDialog sessionId={sessionId} git={git} onCommitted={() => { loadGit(); loadChanges(); }} onClose={() => setShowGit(false)} />}
+      {showGit && git?.isRepo && (
+        <GitDialog
+          sessionId={sessionId}
+          git={git}
+          initialPr={prOv}
+          onCommitted={() => { loadGit(); loadChanges(); }}
+          onAskAgent={(promptText) => {
+            setShowGit(false);
+            if (detail?.interactionMode === 'plan') void changeMode('chat');
+            void send(promptText);
+          }}
+          onClose={() => setShowGit(false)}
+        />
+      )}
       {showChanges && <ChangesDialog changes={changes} onClose={() => setShowChanges(false)} onView={setViewing} onRevert={(id) => void revertChange(id)} />}
       {viewing !== null && <DiffDialog changeId={viewing} change={changeMap.get(viewing)} onClose={() => setViewing(null)} onRevert={() => { void revertChange(viewing); setViewing(null); }} />}
       {noting && <NoteDialog sessionId={sessionId} onClose={() => setNoting(false)} onSaved={onTurnDone} />}

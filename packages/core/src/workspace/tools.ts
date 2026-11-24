@@ -18,6 +18,7 @@ import type { LspManager } from './lsp.ts';
 import { parseCodexPatch, planPatchOperations, type PatchOperation } from './patch.ts';
 import { discoverSubdirRules } from './rules.ts';
 import { runPostEditHooks } from './hooks.ts';
+import { prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod } from './forge.ts';
 
 /** 界面上显示的一步：执行的命令、后台进程、改过的文件、多文件补丁、只读子 Agent、结构化问答等 */
 export type Activity =
@@ -50,7 +51,9 @@ export type Activity =
       urls?: string[]; output?: string; sandboxed?: boolean; logPath?: string }
   | { kind: 'subagent'; id: string; mode: 'explore' | 'review'; task: string;
       status: 'done' | 'failed'; toolsCount: number; durationMs: number; summary: string }
-  | { kind: 'question'; id: string; items: { question: string; answer: string }[]; skipped?: boolean };
+  | { kind: 'question'; id: string; items: { question: string; answer: string }[]; skipped?: boolean }
+  | { kind: 'pr'; id: string; action: 'create' | 'comment' | 'merge'; provider: 'github' | 'gitlab';
+      number: number; title?: string; url: string; detail?: string };
 
 export type TodoItem = { content: string; status: 'pending' | 'in_progress' | 'completed' };
 
@@ -644,6 +647,183 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     );
   }
 
+  if (!pc) {
+    tools.push(
+      tool({
+        name: 'pr_view',
+        label: '查看 PR 与评论',
+        executionMode: 'parallel',
+        description: '查看当前分支（或指定编号）关联的 GitHub PR / GitLab MR 状态、可合并性、CI 检查结果汇总以及代码审查（Review）评论。',
+        parameters: Type.Object({
+          pr_number: Type.Optional(Type.Integer({ minimum: 1, description: '可选 PR / MR 编号；不填则自动查当前分支关联的 PR' })),
+        }),
+        execute: async ({ pr_number }) => {
+          const ov = await prStatus(ws.root, pr_number);
+          if (ov.forge.provider === 'unknown' || !ov.forge.cliAvailable || !ov.forge.authOk) {
+            return text(ov.forge.hint ?? '当前仓库未配置可用的 GitHub（gh）或 GitLab（glab）CLI。');
+          }
+          const prefix = ov.forge.provider === 'gitlab' ? '!' : '#';
+          if (!ov.pr) {
+            return text(`当前分支「${ov.branch ?? 'HEAD'}」（默认主干 ${ov.defaultBranch}，未推送提交 ${ov.ahead}）尚未关联打开的 PR / MR。可用 pr_create 一键推送并创建。`);
+          }
+          const p = ov.pr;
+          const lines = [
+            `${ov.forge.provider === 'gitlab' ? 'MR' : 'PR'} ${prefix}${p.number}：${p.title}`,
+            `状态：${p.state}${p.isDraft ? '（草稿 Draft）' : ''}｜分支：${p.headBranch} → ${p.baseBranch}｜可合并性：${p.mergeable}`,
+            `链接：${p.url}`,
+            `CI 检查：共 ${p.checksSummary.total} 项（通过 ${p.checksSummary.passed} · 失败 ${p.checksSummary.failed} · 进行中 ${p.checksSummary.pending}）`,
+          ];
+          if (p.checks.length) {
+            lines.push('', '### CI 检查明细');
+            for (const c of p.checks.slice(0, 25)) {
+              const mark = c.status === 'pass' ? '✓' : c.status === 'fail' ? '✗' : c.status === 'skipped' ? '-' : '…';
+              lines.push(`- [${mark}] ${c.workflow ? `${c.workflow} / ` : ''}${c.name}${c.jobId ? ` (job_id=${c.jobId})` : c.runId ? ` (run_id=${c.runId})` : ''}`);
+            }
+          }
+          if (p.body.trim()) {
+            lines.push('', '### PR 描述', p.body.trim().slice(0, 3_000));
+          }
+          if (p.comments.length) {
+            lines.push('', `### Review 评论（共 ${p.comments.length} 条）`);
+            for (const c of p.comments.slice(-25)) {
+              const loc = c.path ? ` [${c.path}${c.line ? `:${c.line}` : ''}]` : '';
+              lines.push(`- [comment_id=${c.id}] @${c.author}${loc} (${c.kind}):\n  ${c.body.replace(/\n/g, '\n  ').slice(0, 1_200)}`);
+            }
+          }
+          return text(lines.join('\n'));
+        },
+      }),
+      tool({
+        name: 'ci_logs',
+        label: '拉取失败 CI 日志',
+        executionMode: 'parallel',
+        description: '拉取当前分支或 PR 中失败的 GitHub Actions / GitLab CI 任务日志（自动清洗颜色控制符并提取关键报错栈），用于快速定位远端构建或测试失败原因。',
+        parameters: Type.Object({
+          pr_number: Type.Optional(Type.Integer({ minimum: 1, description: '可选 PR / MR 编号' })),
+          job_id: Type.Optional(Type.String({ description: 'pr_view 中显示的失败检查项 job_id' })),
+          run_id: Type.Optional(Type.String({ description: '可选运行编号 run_id' })),
+          check_name: Type.Optional(Type.String({ description: '按检查项名称模糊筛选，例如 build (windows-latest)' })),
+          tail_lines: Type.Optional(Type.Integer({ minimum: 30, maximum: 600, description: '返回末尾行数（默认 200）' })),
+        }),
+        execute: async ({ pr_number, job_id, run_id, check_name, tail_lines }) => {
+          const res = await prCiLogs(ws.root, {
+            prNumber: pr_number,
+            jobId: job_id,
+            runId: run_id,
+            checkName: check_name,
+            tailLines: tail_lines,
+            spillDir: ctx.spillDir,
+          });
+          const spillNote = res.spillPath ? `\n（完整 CI 日志已保存至 ${res.spillPath}，如需查看更早内容可用 read_file 分段读取）` : '';
+          return text(`【${res.checkName}】失败日志${res.truncated ? '（尾部节选）' : ''}：${spillNote}\n\n${res.log}`);
+        },
+      }),
+      tool({
+        name: 'pr_create',
+        label: '推送并创建 PR',
+        description: '将当前功能分支（或独立 Worktree 分支）自动推送到远端，并创建 GitHub Pull Request 或 GitLab Merge Request。',
+        parameters: Type.Object({
+          title: Type.String({ description: 'PR / MR 标题' }),
+          body: Type.String({ description: 'PR / MR 变更摘要、改动点与验证情况（支持 Markdown）' }),
+          base: Type.Optional(Type.String({ description: '目标基础分支（不填自动用远端默认主干如 main）' })),
+          draft: Type.Optional(Type.Boolean({ description: '是否创建为草稿（Draft）' })),
+        }),
+        execute: async ({ title, body, base, draft }, signal, id) => {
+          const cmdLabel = `git push & create PR "${title}"${base ? ` -> ${base}` : ''}${draft ? ' (draft)' : ''}`;
+          const ok = await ctx.confirm({
+            kind: 'command',
+            command: cmdLabel,
+            cwd: '.',
+            reason: `推送当前分支并创建远端 PR：${title}`,
+            prefix: 'git push',
+          }, signal);
+          if (!ok) return text('用户取消了推送与创建 PR。', { approved: false });
+          const created = await prCreate(ws.root, { title, body, base, draft });
+          const prefix = created.provider === 'gitlab' ? '!' : '#';
+          const activity: Activity = {
+            kind: 'pr',
+            id,
+            action: 'create',
+            provider: created.provider,
+            number: created.number,
+            title: created.title,
+            url: created.url,
+            detail: `${created.isDraft ? '草稿 ' : ''}${created.pushed ? '已推送分支并创建' : '已关联创建'}`,
+          };
+          return text(`已就绪 ${created.provider === 'gitlab' ? 'MR' : 'PR'} ${prefix}${created.number}：${created.title}\n链接：${created.url}`, { activity });
+        },
+      }),
+      tool({
+        name: 'pr_comment',
+        label: '回复 PR 评论',
+        description: '在当前分支（或指定编号）的 PR / MR 下发表总结说明，或传入 comment_id 直接回复某条行级代码 Review 评论线程。',
+        parameters: Type.Object({
+          body: Type.String({ description: '要发送的评论或修改回复正文（支持 Markdown）' }),
+          pr_number: Type.Optional(Type.Integer({ minimum: 1, description: '可选 PR / MR 编号；不填默认当前分支关联的 PR' })),
+          comment_id: Type.Optional(Type.String({ description: 'pr_view 中行级评论的 comment_id（传入则直接挂在该代码行线程下回复）' })),
+        }),
+        execute: async ({ body, pr_number, comment_id }, signal, id) => {
+          const cmdLabel = `pr comment${pr_number ? ` #${pr_number}` : ''}${comment_id ? ` (reply ${comment_id})` : ''}`;
+          const ok = await ctx.confirm({
+            kind: 'command',
+            command: cmdLabel,
+            cwd: '.',
+            reason: `向远端 PR 发送回复：${body.slice(0, 80)}`,
+            prefix: 'gh pr comment',
+          }, signal);
+          if (!ok) return text('用户取消了发送 PR 评论。', { approved: false });
+          const r = await prReply(ws.root, { prNumber: pr_number, body, commentId: comment_id });
+          const prefix = r.provider === 'gitlab' ? '!' : '#';
+          const activity: Activity = {
+            kind: 'pr',
+            id,
+            action: 'comment',
+            provider: r.provider,
+            number: r.number,
+            url: r.url,
+            detail: r.repliedInline ? `已回复行级 Review (#${comment_id})` : '已发表 PR 评论',
+          };
+          return text(`已在 ${prefix}${r.number} 发送回复${r.url ? `（${r.url}）` : ''}。`, { activity });
+        },
+      }),
+      tool({
+        name: 'pr_merge',
+        label: '合并远端 PR',
+        description: '合并当前分支（或指定编号）的 GitHub PR / GitLab MR（直接调用远端合并接口，在独立 Git Worktree 会话中也安全可用）。合并前务必确认 CI 已通过。',
+        parameters: Type.Object({
+          pr_number: Type.Optional(Type.Integer({ minimum: 1, description: '可选 PR / MR 编号' })),
+          method: Type.Optional(Type.Union([Type.Literal('squash'), Type.Literal('merge'), Type.Literal('rebase')], { description: '合并策略，默认 squash' })),
+          delete_remote_branch: Type.Optional(Type.Boolean({ description: '合并后是否顺带删除远端源分支' })),
+        }),
+        execute: async ({ pr_number, method, delete_remote_branch }, signal, id) => {
+          const mergeMethod: PrMergeMethod = method ?? 'squash';
+          const cmdLabel = `pr merge${pr_number ? ` #${pr_number}` : ''} --${mergeMethod}`;
+          const ok = await ctx.confirm({
+            kind: 'command',
+            command: cmdLabel,
+            cwd: '.',
+            reason: `按 ${mergeMethod} 方式合并远端 PR`,
+            prefix: 'gh pr merge',
+            why: '合并 PR 会直接修改远端主干分支，请确认后再合并',
+          }, signal);
+          if (!ok) return text('用户取消了合并 PR。', { approved: false });
+          const r = await prMerge(ws.root, { prNumber: pr_number, method: mergeMethod, deleteRemoteBranch: delete_remote_branch });
+          const prefix = r.provider === 'gitlab' ? '!' : '#';
+          const activity: Activity = {
+            kind: 'pr',
+            id,
+            action: 'merge',
+            provider: r.provider,
+            number: r.number,
+            url: r.url,
+            detail: `已通过 ${r.method} 合并上线`,
+          };
+          return text(`已成功合并 ${prefix}${r.number}（方式：${r.method}）。`, { activity });
+        },
+      }),
+    );
+  }
+
   if (ctx.processes) {
     const pm = ctx.processes;
     tools.push(
@@ -769,6 +949,11 @@ export function describeWorkspaceTool(name: string, args: Record<string, unknown
     case 'move_file': return `移动 ${a('from_path')} → ${a('to_path')}`;
     case 'apply_patch': return '批量应用跨文件补丁';
     case 'lsp_diagnostics': return '运行 TypeScript 类型检查';
+    case 'pr_view': return `查看 PR${args?.pr_number ? ` #${a('pr_number')}` : ' 状态与评论'}`;
+    case 'ci_logs': return `拉取失败 CI 日志${args?.check_name ? `（${a('check_name')}）` : ''}`;
+    case 'pr_create': return `创建 PR「${a('title').slice(0, 40)}」`;
+    case 'pr_comment': return `回复 PR${args?.pr_number ? ` #${a('pr_number')}` : ''} 评论`;
+    case 'pr_merge': return `合并 PR${args?.pr_number ? ` #${a('pr_number')}` : ''}`;
     case 'run_command': return `执行 ${a('command').split('\n')[0].slice(0, 80)}`;
     case 'start_background': return `后台启动 ${a('command').split('\n')[0].slice(0, 70)}`;
     case 'read_process': return `查看后台进程 ${a('id')}`;

@@ -30,6 +30,7 @@ import { Workspace, WorkspaceError } from './workspace/workspace.ts';
 import { sandboxInfo } from './workspace/sandbox.ts';
 import { fastFind } from './workspace/search.ts';
 import { createSessionWorktree, gitCommit, gitDiff, gitStatus } from './workspace/git.ts';
+import { gitPushBranch, prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod } from './workspace/forge.ts';
 import type { Questions, QuestionAnswers } from './agent/questions.ts';
 import type { Changes } from './workspace/changes.ts';
 import { AGENT_TEMPLATES, AgentError, DEFAULT_AGENT, GROUP_TEMPLATES, ROLE_TEMPLATES, type Agents, type AgentInfo } from './agent/agents.ts';
@@ -417,6 +418,74 @@ export function createApp(deps: AppDeps) {
     const body = await c.req.json<{ message: string; paths?: string[] }>();
     try {
       return c.json(await gitCommit(s.workspace, body.message ?? '', body.paths));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/sessions/:id/git/push', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    try {
+      return c.json(await gitPushBranch(s.workspace));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.get('/sessions/:id/git/pr', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    const numRaw = c.req.query('number');
+    const prNumber = numRaw ? Number(numRaw) || undefined : undefined;
+    try {
+      return c.json(await prStatus(s.workspace, prNumber));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/sessions/:id/git/pr', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    const body = await c.req.json<{ title: string; body?: string; base?: string; draft?: boolean; autoPush?: boolean }>();
+    try {
+      return c.json(await prCreate(s.workspace, body));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.get('/sessions/:id/git/ci-logs', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    const prNumber = c.req.query('number') ? Number(c.req.query('number')) || undefined : undefined;
+    const tailLines = c.req.query('tailLines') ? Number(c.req.query('tailLines')) || undefined : undefined;
+    try {
+      return c.json(await prCiLogs(s.workspace, {
+        prNumber,
+        jobId: c.req.query('jobId') || undefined,
+        runId: c.req.query('runId') || undefined,
+        checkName: c.req.query('checkName') || undefined,
+        tailLines,
+        spillDir: dataDir ? join(dataDir, 'command-logs') : undefined,
+      }));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/sessions/:id/git/pr/reply', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    const body = await c.req.json<{ prNumber?: number; body: string; commentId?: string }>();
+    try {
+      return c.json(await prReply(s.workspace, body));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/sessions/:id/git/pr/merge', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    const body = await c.req.json<{ prNumber?: number; method?: PrMergeMethod; deleteRemoteBranch?: boolean }>().catch(() => ({} as { prNumber?: number; method?: PrMergeMethod; deleteRemoteBranch?: boolean }));
+    try {
+      return c.json(await prMerge(s.workspace, body));
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);
     }

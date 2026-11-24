@@ -9,6 +9,17 @@ export { sandboxInfo, type SandboxInfo, type SandboxKind } from './workspace/san
 export { ProcessManager, type ManagedProcessInfo, type ManagedProcessStatus } from './workspace/processes.ts';
 export { LspManager, type SemanticDiagnostic, type SemanticCheckResult } from './workspace/lsp.ts';
 export { type GitStatusInfo, type GitFileStatus } from './workspace/git.ts';
+export {
+  type ForgeProvider,
+  type ForgeInfo,
+  type PrCheckItem,
+  type PrReviewComment,
+  type PullRequestInfo,
+  type PullRequestOverview,
+  type PrCreateInput,
+  type PrCreateResult,
+  type PrMergeMethod,
+} from './workspace/forge.ts';
 export { Questions, type UserQuestion, type QuestionAnswers, type QuestionEvent } from './agent/questions.ts';
 export type { BrowserStatus, BrowserTab } from './browser/browser.ts';
 export type { DetectedBrowser } from './browser/detect.ts';

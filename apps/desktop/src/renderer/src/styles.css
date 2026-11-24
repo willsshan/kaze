@@ -1826,3 +1826,56 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .git-diff-box .diff { max-height: none; border: none; }
 .git-commit-bar { display: flex; gap: 8px; align-items: center; }
 .git-commit-bar .input { flex: 1; }
+
+/* GitHub / GitLab PR · CI · Review 工作台 */
+.git-pr-tag { display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 99px; background: var(--surface); border: 1px solid var(--border); }
+.git-pr-tag.st-merged { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
+.git-ci-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.git-ci-dot.pass { background: var(--sage); }
+.git-ci-dot.fail { background: var(--danger); }
+.git-ci-dot.pending { background: var(--warn); }
+.git-ci-dot.skipped { background: var(--muted); }
+
+.git-tabs { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 2px; flex-shrink: 0; }
+.git-tab { font-size: 12px; padding: 5px 11px; border-radius: 7px; color: var(--muted); font-weight: 500; }
+.git-tab.on { background: var(--card); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.06); font-weight: 600; }
+
+.git-clean-box { padding: 24px 16px; border: 1px dashed var(--border); border-radius: 10px; display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
+.git-clean-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+
+.git-pr-pane { flex: 1; min-height: 220px; max-height: 58vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding-right: 2px; }
+.git-forge-hint { padding: 16px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
+.git-pr-create { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
+.git-pr-form-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.git-pr-body { width: 100%; resize: vertical; font-family: var(--sans); line-height: 1.5; }
+.git-pr-create-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+
+.git-pr-detail { display: flex; flex-direction: column; gap: 12px; }
+.git-pr-banner { padding: 11px 14px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 5px; }
+.git-pr-banner-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.git-pr-title { font-size: 14px; }
+.git-pr-banner-sub { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.git-pr-state { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 99px; letter-spacing: .02em; background: var(--add-bg); color: var(--sage); }
+.git-pr-state.st-merged { background: var(--accent-soft); color: var(--accent); }
+.git-pr-state.st-closed { background: var(--del-bg); color: var(--danger); }
+
+.git-sec { border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px; background: var(--card); display: flex; flex-direction: column; gap: 8px; }
+.git-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.git-checks-list { display: flex; flex-direction: column; gap: 5px; }
+.git-check-item { border-radius: 8px; padding: 6px 9px; background: var(--surface); border: 1px solid var(--border); }
+.git-check-item.fail { border-color: color-mix(in srgb, var(--danger) 38%, var(--border)); }
+.git-check-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.git-check-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-fix-btn { padding: 2px 8px; font-size: 11.5px; }
+.git-ci-log { margin: 7px 0 2px; padding: 9px 11px; max-height: 200px; overflow: auto; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
+
+.git-comments-list { display: flex; flex-direction: column; gap: 8px; max-height: 220px; overflow-y: auto; }
+.git-comment-card { padding: 8px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 5px; }
+.git-comment-head { display: flex; align-items: center; gap: 7px; font-size: 12px; flex-wrap: wrap; }
+.git-comment-loc { font-size: 11px; padding: 1px 6px; border-radius: 5px; background: var(--card); border: 1px solid var(--border); }
+.git-comment-body { font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.git-reply-inline { display: flex; gap: 7px; align-items: center; margin-top: 2px; }
+.git-reply-inline .input { flex: 1; font-size: 12.5px; padding: 6px 10px; }
+
+.git-merge-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 13px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
+.git-merge-select { width: auto; font-size: 12.5px; padding: 6px 10px; }

@@ -2,7 +2,7 @@
 // 当工作区存在 tsconfig.json 且安装了 typescript 时，按需拉起沙箱隔离的常驻增量检查子进程，
 // 在 edit_file / write_file / apply_patch / lsp_diagnostics 时毫秒级返回跨文件类型错误、未导入符号与参数不匹配。
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { commandEnv, killTree } from './command.ts';
 import { wrapSandboxedProgram, type SandboxOptions } from './sandbox.ts';
@@ -33,19 +33,20 @@ export type TsProjectInfo = {
 
 /** 向上查找最近的 tsconfig.json 与已安装的 TypeScript（同时兼容 TS 4/5 LanguageService 与 TS 7 tsgo 原生增量守护进程） */
 export function findTsProject(absFileOrDir: string, stopRoot: string): TsProjectInfo | null {
-  let cur = existsSync(absFileOrDir) && !extname(absFileOrDir) ? resolve(absFileOrDir) : dirname(resolve(absFileOrDir));
-  const root = resolve(stopRoot);
+  const safeReal = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  let cur = existsSync(absFileOrDir) && !extname(absFileOrDir) ? safeReal(absFileOrDir) : safeReal(dirname(resolve(absFileOrDir)));
+  const root = safeReal(stopRoot);
   let tsconfigPath: string | null = null;
   // 先在 stopRoot 范围内找最近的 tsconfig.json
   while (true) {
     const candidate = join(cur, 'tsconfig.json');
-    if (!tsconfigPath && existsSync(candidate)) tsconfigPath = candidate;
+    if (!tsconfigPath && existsSync(candidate)) tsconfigPath = safeReal(candidate);
     if (cur === root || dirname(cur) === cur) break;
     cur = dirname(cur);
   }
   if (!tsconfigPath) {
     const rootCfg = join(root, 'tsconfig.json');
-    if (existsSync(rootCfg)) tsconfigPath = rootCfg;
+    if (existsSync(rootCfg)) tsconfigPath = safeReal(rootCfg);
   }
   if (!tsconfigPath) return null;
 
@@ -173,7 +174,9 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
-const [tsApiPath, tsconfigPath] = process.argv.slice(1);
+const [tsApiPath, rawTsconfigPath] = process.argv.slice(1);
+let tsconfigPath = path.resolve(rawTsconfigPath);
+try { tsconfigPath = fs.realpathSync(tsconfigPath); } catch {}
 const { API, DiagnosticCategory } = await import(pathToFileURL(tsApiPath).href);
 const projectDir = path.dirname(tsconfigPath);
 const overrides = new Map();

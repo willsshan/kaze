@@ -243,15 +243,20 @@ describe('5. 跨文件语义/类型诊断（LspManager / lsp_diagnostics）', ()
     const lsp = new LspManager();
     lsps.push(lsp);
 
-    const bad = await lsp.checkFiles(dir, [{ absPath: join(dir, 'app.ts') }], { timeoutMs: 10_000 });
+    // 额外通过软链别名路径访问（模拟 macOS /var/folders -> /private/var/folders 软链场景）
+    const aliasParent = makeTempDir('kaze-lsp-alias-');
+    const aliasDir = join(aliasParent, 'linked-ws');
+    symlinkSync(dir, aliasDir, 'junction');
+
+    const bad = await lsp.checkFiles(aliasDir, [{ absPath: join(aliasDir, 'app.ts') }], { timeoutMs: 10_000 });
     expect(bad.available).toBe(true);
     expect(bad.diagnostics.length).toBeGreaterThan(0);
     expect(bad.diagnostics.map((d) => d.code)).toContain(2345);
 
     // 传入修复后的内存内容立即增量复检（毫秒级）
     const fixed = await lsp.checkFiles(
-      dir,
-      [{ absPath: join(dir, 'app.ts'), content: "import { add } from './math';\nexport const ok: number = add(1, 2);\n" }],
+      aliasDir,
+      [{ absPath: join(aliasDir, 'app.ts'), content: "import { add } from './math';\nexport const ok: number = add(1, 2);\n" }],
       { timeoutMs: 5_000 },
     );
     expect(fixed.diagnostics).toEqual([]);

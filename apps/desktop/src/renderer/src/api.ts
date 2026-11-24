@@ -1,6 +1,6 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, GitFileStatus, GitStatusInfo, QuestionAnswers, QuestionEvent, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, UserQuestion, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
-export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, GitFileStatus, GitStatusInfo, QuestionAnswers, QuestionEvent, UserQuestion, SandboxConfig, SandboxInfo, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
+import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, UserQuestion, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, UserQuestion, SandboxConfig, SandboxInfo, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
 /** 服务器：busy 表示有对话正在改它 */
@@ -165,6 +165,23 @@ export const api = {
   gitStatus: (id: string) => json<GitStatusInfo>(`/sessions/${id}/git`),
   gitDiff: (id: string, path?: string) => json<{ diff: string }>(`/sessions/${id}/git/diff${path ? `?${new URLSearchParams({ path })}` : ''}`),
   gitCommit: (id: string, message: string, paths?: string[]) => json<{ sha: string; branch: string | null; summary: string }>(`/sessions/${id}/git/commit`, { method: 'POST', body: JSON.stringify({ message, ...(paths ? { paths } : {}) }) }),
+  gitPush: (id: string) => json<{ branch: string; remote: string; summary: string }>(`/sessions/${id}/git/push`, { method: 'POST', body: '{}' }),
+  gitPr: (id: string, number?: number) => json<PullRequestOverview>(`/sessions/${id}/git/pr${number ? `?number=${number}` : ''}`),
+  gitPrCreate: (id: string, b: PrCreateInput) => json<PrCreateResult>(`/sessions/${id}/git/pr`, { method: 'POST', body: JSON.stringify(b) }),
+  gitCiLogs: (id: string, opts: { prNumber?: number; jobId?: string; runId?: string; checkName?: string; tailLines?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.prNumber) q.set('number', String(opts.prNumber));
+    if (opts.jobId) q.set('jobId', opts.jobId);
+    if (opts.runId) q.set('runId', opts.runId);
+    if (opts.checkName) q.set('checkName', opts.checkName);
+    if (opts.tailLines) q.set('tailLines', String(opts.tailLines));
+    const qs = q.toString();
+    return json<{ checkName: string; log: string; truncated: boolean; spillPath?: string }>(`/sessions/${id}/git/ci-logs${qs ? `?${qs}` : ''}`);
+  },
+  gitPrReply: (id: string, b: { prNumber?: number; body: string; commentId?: string }) =>
+    json<{ provider: 'github' | 'gitlab'; number: number; url: string; repliedInline: boolean }>(`/sessions/${id}/git/pr/reply`, { method: 'POST', body: JSON.stringify(b) }),
+  gitPrMerge: (id: string, b: { prNumber?: number; method?: PrMergeMethod; deleteRemoteBranch?: boolean } = {}) =>
+    json<{ provider: 'github' | 'gitlab'; number: number; url: string; method: PrMergeMethod }>(`/sessions/${id}/git/pr/merge`, { method: 'POST', body: JSON.stringify(b) }),
   changes: (id: string) => json<ChangeSummary[]>(`/sessions/${id}/changes`),
   changeDiff: (id: number) => json<{ path: string; diff: string; isNew: boolean; isDeleted?: boolean }>(`/changes/${id}`),
   revertChange: (id: number) => json<ChangeSummary>(`/changes/${id}/revert`, { method: 'POST' }),

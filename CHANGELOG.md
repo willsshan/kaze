@@ -4,6 +4,11 @@ Kaze 每个版本更新了什么。更新后第一次打开 Kaze 会弹出新版
 
 <!-- 发版时在最上面加一节「## 版本号」，下面是给用户看的条目。.github/release-notes.md 的「这个版本的新东西」照抄这一节 -->
 
+## 0.0.36
+
+- **GitHub / GitLab PR & CI 远程全链路闭环**：标题栏 Git 胶囊新增关联 `#PR编号` 与实时 CI 状态指示点；升级双栏 `Git · PR · CI · Review` 工作台，支持一键推送分支创建 PR/MR（或让 Kaze 总结改动提 PR）、直接预览失败的 Actions / GitLab CI 日志并一键唤起 Kaze 定位修复、查看带代码行坐标的 Review 评论并在面板内或交给 Kaze 修改回复，以及支持独立 Git Worktree 环境下安全合并上线（`Squash / Merge / Rebase`）。
+- **新增 5 个原生 PR / CI 协同工具**：内置 `pr_view`、`ci_logs`（只读并发，在规划模式与只读子 Agent 中同样可用）以及受审批门禁保护的 `pr_create`、`pr_comment`、`pr_merge`，打通从本地 Worktree 编码到合并上线的最后一公里。
+
 ## 0.0.35
 
 - **运行中插话纠偏与消息排队**：Kaze 正在思考、读文件或执行命令时，输入框保持可输入——按 `Enter` 立即插话纠偏（当前工具步结束后马上生效），按 `Alt+Enter` 排队到本轮结束后继续跟进，无需点停止重来。

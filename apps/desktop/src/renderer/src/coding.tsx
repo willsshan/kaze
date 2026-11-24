@@ -1,5 +1,5 @@
 import { useEffect, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { api, type Activity, type ChangeSummary, type GitStatusInfo, type QuestionAnswers, type QuestionEvent } from './api.ts';
+import { api, type Activity, type ChangeSummary, type GitStatusInfo, type PrCheckItem, type PrMergeMethod, type PullRequestInfo, type PullRequestOverview, type QuestionAnswers, type QuestionEvent } from './api.ts';
 import { Diff } from './pages.tsx';
 
 /** 输入框底部「执行 / 规划」模式切换胶囊（支持 Shift+Tab 切换） */
@@ -275,14 +275,44 @@ export function useFileMentions(
   return { popup, onKeyDown, sync, close: () => setState(null) };
 }
 
-/** 标题栏 Git 分支与变更状态胶囊 */
-export function GitChip({ git, onClick }: { git: GitStatusInfo; onClick: () => void }) {
+/** 对话流中的 PR / MR 操作记录卡片（创建 PR、回复 Review、合并上线） */
+export function PrCard({ a }: { a: Extract<Activity, { kind: 'pr' }> }) {
+  const prefix = a.provider === 'gitlab' ? '!' : '#';
+  const kindLabel = a.provider === 'gitlab' ? 'MR' : 'PR';
+  const verb = a.action === 'create' ? `创建 ${kindLabel}` : a.action === 'merge' ? `合并 ${kindLabel}` : `回复 ${kindLabel}`;
+  return (
+    <div className="file-row pr-act-row">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+        <circle cx="4.5" cy="4" r="1.75" />
+        <circle cx="4.5" cy="12" r="1.75" />
+        <circle cx="11.5" cy="12" r="1.75" />
+        <path d="M4.5 5.75v4.5M11.5 10.25V6a2 2 0 0 0-2-2H7.5" />
+      </svg>
+      <span className="file-verb">{verb}</span>
+      <code className="file-path">{prefix}{a.number}{a.title ? ` ${a.title}` : ''}</code>
+      {a.detail && <span className="muted small">{a.detail}</span>}
+      <span className="spacer" />
+      {a.url && (
+        <a className="proc-url" href={a.url} target="_blank" rel="noreferrer">
+          打开 ↗
+        </a>
+      )}
+    </div>
+  );
+}
+
+/** 标题栏 Git 分支、PR 编号与实时 CI 状态胶囊 */
+export function GitChip({ git, pr, onClick }: { git: GitStatusInfo; pr?: PullRequestInfo | null; onClick: () => void }) {
   if (!git.isRepo) return null;
   const count = git.files.length;
+  const ciState = pr && pr.checksSummary.total > 0
+    ? pr.checksSummary.failed > 0 ? 'fail' : pr.checksSummary.pending > 0 ? 'pending' : 'pass'
+    : null;
+  const prSummary = pr ? `\n关联 PR #${pr.number}（${pr.state}${ciState === 'fail' ? ' · CI 失败' : ciState === 'pass' ? ' · CI 通过' : ciState === 'pending' ? ' · CI 运行中' : ''}）` : '';
   return (
     <button
       className={`chip-btn git-chip ${git.isWorktree ? 'wt' : ''}`}
-      title={`${git.isWorktree ? '独立 Git Worktree 分支' : 'Git 分支'}：${git.branch ?? 'HEAD'}\n点击查看工作区 Diff 并提交`}
+      title={`${git.isWorktree ? '独立 Git Worktree 分支' : 'Git 分支'}：${git.branch ?? 'HEAD'}${prSummary}\n点击打开 Git · PR · CI 工作台`}
       onClick={onClick}
     >
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -294,33 +324,84 @@ export function GitChip({ git, onClick }: { git: GitStatusInfo; onClick: () => v
       <span>{git.branch ?? 'HEAD'}</span>
       {git.isWorktree && <span className="git-wt-tag">Worktree</span>}
       {count > 0 && <span className="git-dirty-tag">{count}</span>}
+      {pr && (
+        <span className={`git-pr-tag st-${pr.state.toLowerCase()}`}>
+          #{pr.number}
+          {ciState && <span className={`git-ci-dot ${ciState}`} />}
+        </span>
+      )}
     </button>
   );
 }
 
-/** Git 状态、Diff 审阅与一键提交弹窗 */
-export function GitDialog({ sessionId, git, onCommitted, onClose }: {
+/** Git 本地变更、分支推送与 GitHub / GitLab PR · CI · Review 全链路工作台 */
+export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, onClose }: {
   sessionId: string;
   git: GitStatusInfo;
+  initialPr?: PullRequestOverview | null;
   onCommitted: () => void;
+  onAskAgent?: (prompt: string) => void;
   onClose: () => void;
 }) {
+  const [tab, setTab] = useState<'local' | 'pr'>(() => (git.clean && (initialPr?.pr || git.ahead > 0) ? 'pr' : 'local'));
   const [selectedPath, setSelectedPath] = useState<string | undefined>(undefined);
   const [diffText, setDiffText] = useState<string>('');
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [msg, setMsg] = useState('');
   const [committing, setCommitting] = useState(false);
+  const [pushing, setPushing] = useState(false);
+
+  const [prOv, setPrOv] = useState<PullRequestOverview | null>(initialPr ?? null);
+  const [loadingPr, setLoadingPr] = useState(false);
+  const [prTitle, setPrTitle] = useState(() => {
+    const b = git.branch ?? '';
+    return b && b !== 'main' && b !== 'master' ? b.replace(/^kaze\//, '').replace(/[-_/]+/g, ' ').trim() : '';
+  });
+  const [prBody, setPrBody] = useState('');
+  const [prBase, setPrBase] = useState(initialPr?.defaultBranch ?? 'main');
+  const [prDraft, setPrDraft] = useState(false);
+  const [creatingPr, setCreatingPr] = useState(false);
+
+  const [expandedLogKey, setExpandedLogKey] = useState<string | null>(null);
+  const [ciLogsMap, setCiLogsMap] = useState<Record<string, { loading: boolean; text: string }>>({});
+
+  const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [newComment, setNewComment] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
+
+  const [mergeMethod, setMergeMethod] = useState<PrMergeMethod>('squash');
+  const [deleteRemoteBranch, setDeleteRemoteBranch] = useState(true);
+  const [merging, setMerging] = useState(false);
+
   const [err, setErr] = useState<string | null>(null);
   const [okNotice, setOkNotice] = useState<string | null>(null);
 
+  const refreshPr = async () => {
+    setLoadingPr(true);
+    try {
+      const ov = await api.gitPr(sessionId);
+      setPrOv(ov);
+      if (ov.defaultBranch) setPrBase((prev) => prev || ov.defaultBranch);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setLoadingPr(false);
+    }
+  };
+
   useEffect(() => {
-    if (git.clean) { setDiffText(''); return; }
+    void refreshPr();
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (tab !== 'local' || git.clean) { setDiffText(''); return; }
     setLoadingDiff(true);
     void api.gitDiff(sessionId, selectedPath)
       .then((r) => setDiffText(r.diff))
       .catch((e: Error) => setErr(e.message))
       .finally(() => setLoadingDiff(false));
-  }, [sessionId, selectedPath, git.clean, git.files.length]);
+  }, [sessionId, tab, selectedPath, git.clean, git.files.length]);
 
   const doCommit = async () => {
     if (!msg.trim() || committing) return;
@@ -331,12 +412,119 @@ export function GitDialog({ sessionId, git, onCommitted, onClose }: {
       setMsg('');
       setOkNotice(`已提交 ${r.sha}：${r.summary}`);
       onCommitted();
+      void refreshPr();
     } catch (e) {
       setErr((e as Error).message);
     } finally {
       setCommitting(false);
     }
   };
+
+  const doPush = async () => {
+    if (pushing) return;
+    setPushing(true);
+    setErr(null);
+    try {
+      const r = await api.gitPush(sessionId);
+      setOkNotice(`已推送至 ${r.remote}/${r.branch}`);
+      onCommitted();
+      await refreshPr();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setPushing(false);
+    }
+  };
+
+  const doCreatePr = async () => {
+    if (!prTitle.trim() || creatingPr) return;
+    setCreatingPr(true);
+    setErr(null);
+    try {
+      const r = await api.gitPrCreate(sessionId, {
+        title: prTitle.trim(),
+        body: prBody.trim(),
+        base: prBase.trim() || undefined,
+        draft: prDraft,
+      });
+      setOkNotice(`已创建 ${r.provider === 'gitlab' ? 'MR !' : 'PR #'}${r.number}：${r.title}`);
+      onCommitted();
+      await refreshPr();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setCreatingPr(false);
+    }
+  };
+
+  const toggleCiLog = async (c: PrCheckItem, idx: number) => {
+    const key = c.jobId ?? `${c.name}-${idx}`;
+    if (expandedLogKey === key) {
+      setExpandedLogKey(null);
+      return;
+    }
+    setExpandedLogKey(key);
+    if (ciLogsMap[key] && !ciLogsMap[key].loading) return;
+    setCiLogsMap((m) => ({ ...m, [key]: { loading: true, text: '' } }));
+    try {
+      const r = await api.gitCiLogs(sessionId, {
+        prNumber: prOv?.pr?.number,
+        jobId: c.jobId,
+        runId: c.runId,
+        checkName: c.name,
+        tailLines: 160,
+      });
+      setCiLogsMap((m) => ({ ...m, [key]: { loading: false, text: r.log } }));
+    } catch (e) {
+      setCiLogsMap((m) => ({ ...m, [key]: { loading: false, text: `读取日志失败：${(e as Error).message}` } }));
+    }
+  };
+
+  const doReply = async (body: string, commentId?: string) => {
+    if (!body.trim() || sendingReply) return;
+    setSendingReply(true);
+    setErr(null);
+    try {
+      await api.gitPrReply(sessionId, { prNumber: prOv?.pr?.number, body: body.trim(), commentId });
+      if (commentId) {
+        setReplyTargetId(null);
+        setReplyText('');
+      } else {
+        setNewComment('');
+      }
+      setOkNotice('回复已发送');
+      await refreshPr();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setSendingReply(false);
+    }
+  };
+
+  const doMerge = async () => {
+    const pr = prOv?.pr;
+    if (!pr || merging) return;
+    const prefix = prOv?.forge.provider === 'gitlab' ? '!' : '#';
+    if (!confirm(`确认以 ${mergeMethod} 方式将 ${prefix}${pr.number}（${pr.headBranch} → ${pr.baseBranch}）合并上线？`)) return;
+    setMerging(true);
+    setErr(null);
+    try {
+      await api.gitPrMerge(sessionId, { prNumber: pr.number, method: mergeMethod, deleteRemoteBranch });
+      setOkNotice(`已合并 ${prefix}${pr.number} 到 ${pr.baseBranch}`);
+      onCommitted();
+      await refreshPr();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setMerging(false);
+    }
+  };
+
+  const pr = prOv?.pr ?? null;
+  const forge = prOv?.forge;
+  const isGitlab = forge?.provider === 'gitlab';
+  const prNoun = isGitlab ? 'MR' : 'PR';
+  const prPrefix = isGitlab ? '!' : '#';
 
   return (
     <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -345,57 +533,328 @@ export function GitDialog({ sessionId, git, onCommitted, onClose }: {
           <div className="dialog-icon file">
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="4.5" cy="4" r="1.75" /><circle cx="4.5" cy="12" r="1.75" /><circle cx="11.5" cy="6" r="1.75" /><path d="M4.5 5.75v4.5M11.5 7.75c0 2.2-2 2.5-7 2.5" /></svg>
           </div>
-          <div>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <div className="dialog-title">
               Git 分支：<code>{git.branch ?? 'HEAD'}</code>
               {git.isWorktree && <span className="cmd-sb" style={{ marginLeft: 8 }}>独立 Worktree</span>}
+              {forge?.repoSlug && <span className="muted small" style={{ marginLeft: 8, fontWeight: 400 }}>{forge.repoSlug}</span>}
             </div>
             <div className="muted small">
-              {git.clean
-                ? '工作区干净，没有未提交改动'
-                : `共 ${git.files.length} 个变更文件（修改 ${git.modified} · 暂存 ${git.staged} · 未追踪 ${git.untracked}）`}
-              {(git.ahead > 0 || git.behind > 0) && ` · 领先远程 ${git.ahead} / 落后 ${git.behind}`}
+              {git.clean ? '本地工作区干净' : `共 ${git.files.length} 个未提交文件`}
+              {(git.ahead > 0 || git.behind > 0) && ` · 待推送 ${git.ahead} / 待拉取 ${git.behind}`}
+              {pr && ` · 关联 ${prNoun} ${prPrefix}${pr.number} (${pr.state})`}
             </div>
+          </div>
+          <div className="git-tabs">
+            <button className={`git-tab ${tab === 'local' ? 'on' : ''}`} onClick={() => setTab('local')}>
+              本地变更{git.files.length > 0 ? ` (${git.files.length})` : ''}
+            </button>
+            <button className={`git-tab ${tab === 'pr' ? 'on' : ''}`} onClick={() => setTab('pr')}>
+              {prNoun} · CI · Review{pr ? ` (${prPrefix}${pr.number})` : ''}
+            </button>
           </div>
         </div>
 
         {err && <div className="error">{err}</div>}
         {okNotice && <div className="dsh-result"><span>{okNotice}</span></div>}
 
-        {!git.clean && (
-          <>
-            <div className="git-files">
-              <button className={`git-file-pill ${selectedPath === undefined ? 'on' : ''}`} onClick={() => setSelectedPath(undefined)}>
-                全部变更 ({git.files.length})
-              </button>
-              {git.files.map((f) => (
-                <button key={f.path} className={`git-file-pill ${selectedPath === f.path ? 'on' : ''}`} onClick={() => setSelectedPath(f.path)} title={f.path}>
-                  <span className={`git-st st-${f.status === '?' ? 'U' : f.status}`}>{f.status}</span>
-                  <span>{f.path.split('/').pop()}</span>
+        {tab === 'local' ? (
+          git.clean ? (
+            <div className="git-clean-box">
+              <div className="muted">本地没有未提交的文件改动。</div>
+              <div className="git-clean-actions">
+                {(git.ahead > 0 || (prOv && !prOv.hasUpstream && git.branch && git.branch !== prOv.defaultBranch)) && (
+                  <button className="btn-outline" disabled={pushing} onClick={() => void doPush()}>
+                    {pushing ? '推送中…' : `推送分支到远端${git.ahead > 0 ? ` (${git.ahead})` : ''}`}
+                  </button>
+                )}
+                <button className="btn-primary" onClick={() => setTab('pr')}>
+                  {pr ? `查看关联 ${prNoun} ${prPrefix}${pr.number} →` : `去创建 ${prNoun} / 查看 CI →`}
                 </button>
-              ))}
+              </div>
             </div>
-            <div className="git-diff-box">
-              {loadingDiff ? <div className="muted small">正在加载 Diff…</div> : diffText ? <Diff text={diffText} /> : <div className="muted small">（无可展示的文本 Diff）</div>}
-            </div>
-            <div className="git-commit-bar">
-              <input
-                className="input"
-                placeholder="输入提交说明（git add -A && git commit -m …）"
-                value={msg}
-                onChange={(e) => setMsg(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void doCommit(); }}
-              />
-              <button className="btn-primary" disabled={!msg.trim() || committing} onClick={() => void doCommit()}>
-                {committing ? '提交中…' : '提交到本地分支'}
-              </button>
-            </div>
-          </>
+          ) : (
+            <>
+              <div className="git-files">
+                <button className={`git-file-pill ${selectedPath === undefined ? 'on' : ''}`} onClick={() => setSelectedPath(undefined)}>
+                  全部变更 ({git.files.length})
+                </button>
+                {git.files.map((f) => (
+                  <button key={f.path} className={`git-file-pill ${selectedPath === f.path ? 'on' : ''}`} onClick={() => setSelectedPath(f.path)} title={f.path}>
+                    <span className={`git-st st-${f.status === '?' ? 'U' : f.status}`}>{f.status}</span>
+                    <span>{f.path.split('/').pop()}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="git-diff-box">
+                {loadingDiff ? <div className="muted small">正在加载 Diff…</div> : diffText ? <Diff text={diffText} /> : <div className="muted small">（无可展示的文本 Diff）</div>}
+              </div>
+              <div className="git-commit-bar">
+                <input
+                  className="input"
+                  placeholder="输入提交说明（git add -A && git commit -m …）"
+                  value={msg}
+                  onChange={(e) => setMsg(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void doCommit(); }}
+                />
+                <button className="btn-primary" disabled={!msg.trim() || committing} onClick={() => void doCommit()}>
+                  {committing ? '提交中…' : '提交到本地分支'}
+                </button>
+              </div>
+            </>
+          )
+        ) : (
+          <div className="git-pr-pane">
+            {loadingPr && !prOv ? (
+              <div className="muted small" style={{ padding: '18px 4px' }}>正在读取远端仓库与 {prNoun} 状态…</div>
+            ) : !forge || forge.provider === 'unknown' || !forge.cliAvailable || !forge.authOk ? (
+              <div className="git-forge-hint">
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>尚未就绪远端 {prNoun} / CI 工具连接</div>
+                <div className="muted small">{forge?.hint ?? '请配置 Git 远端仓库并安装登录 GitHub CLI（gh）或 GitLab CLI（glab）。'}</div>
+                <div style={{ marginTop: 10 }}>
+                  <button className="btn-outline small" onClick={() => void refreshPr()}>重新检测</button>
+                </div>
+              </div>
+            ) : !pr ? (
+              <div className="git-pr-create">
+                <div className="git-sec-head">
+                  <b>将分支 <code>{git.branch}</code> 发起 {prNoun}</b>
+                  {onAskAgent && (
+                    <button
+                      className="btn-outline small"
+                      onClick={() => onAskAgent(`请检查当前分支相对于 ${prBase || prOv?.defaultBranch || 'main'} 的全部代码改动，总结清晰的标题与变更说明，并用 pr_create 工具推送分支创建 ${prNoun}。`)}
+                    >
+                      ✨ 让 Kaze 总结并提 {prNoun}
+                    </button>
+                  )}
+                </div>
+                {!git.clean && (
+                  <div className="muted small" style={{ color: 'var(--warn)' }}>
+                    提示：当前还有 {git.files.length} 个本地未提交文件，建议先切回「本地变更」提交后再提 {prNoun}。
+                  </div>
+                )}
+                <div className="git-pr-form-row">
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    placeholder={`${prNoun} 标题`}
+                    value={prTitle}
+                    onChange={(e) => setPrTitle(e.target.value)}
+                  />
+                  <span className="muted small">合并至</span>
+                  <input
+                    className="input"
+                    style={{ width: 120 }}
+                    placeholder="目标分支"
+                    value={prBase}
+                    onChange={(e) => setPrBase(e.target.value)}
+                  />
+                </div>
+                <textarea
+                  className="input git-pr-body"
+                  rows={4}
+                  placeholder="变更摘要、背景与测试验证说明（支持 Markdown，留空也可创建）…"
+                  value={prBody}
+                  onChange={(e) => setPrBody(e.target.value)}
+                />
+                <div className="git-pr-create-foot">
+                  <label className="check small">
+                    <input type="checkbox" checked={prDraft} onChange={(e) => setPrDraft(e.target.checked)} />
+                    创建为草稿（Draft）
+                  </label>
+                  <button
+                    className="btn-primary"
+                    disabled={!prTitle.trim() || creatingPr || git.branch === prBase}
+                    onClick={() => void doCreatePr()}
+                  >
+                    {creatingPr ? '正在推送并创建…' : `推送并创建 ${prNoun}`}
+                  </button>
+                </div>
+                {git.branch === prBase && (
+                  <div className="muted small" style={{ color: 'var(--warn)' }}>
+                    当前位于主干分支 <code>{prBase}</code>，请在侧栏使用「新建独立分支（Worktree）对话」或切换到功能分支后再提 {prNoun}。
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="git-pr-detail">
+                {/* 1. PR 概览头 */}
+                <div className="git-pr-banner">
+                  <div className="git-pr-banner-main">
+                    <span className={`git-pr-state st-${pr.state.toLowerCase()}`}>
+                      {pr.isDraft ? 'DRAFT' : pr.state}
+                    </span>
+                    <b className="git-pr-title">{prPrefix}{pr.number} {pr.title}</b>
+                    {pr.mergeable === 'CONFLICTING' && <span className="git-pr-state st-closed">存在冲突</span>}
+                  </div>
+                  <div className="git-pr-banner-sub muted small">
+                    <span><code>{pr.headBranch}</code> → <code>{pr.baseBranch}</code></span>
+                    <span>·</span>
+                    <button className="link" onClick={() => void refreshPr()}>{loadingPr ? '刷新中…' : '刷新状态'}</button>
+                    {pr.url && (
+                      <>
+                        <span>·</span>
+                        <a className="link" href={pr.url} target="_blank" rel="noreferrer">在浏览器打开 ↗</a>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* 2. CI 检查列表与失败日志定位闭环 */}
+                <div className="git-sec">
+                  <div className="git-sec-head">
+                    <b>CI 流水线检查（{pr.checksSummary.total}）</b>
+                    <span className="muted small">
+                      通过 {pr.checksSummary.passed} · 失败 {pr.checksSummary.failed} · 进行中 {pr.checksSummary.pending}
+                    </span>
+                  </div>
+                  {pr.checks.length === 0 ? (
+                    <div className="muted small">暂无关联的 CI 检查记录</div>
+                  ) : (
+                    <div className="git-checks-list">
+                      {pr.checks.map((c, idx) => {
+                        const key = c.jobId ?? `${c.name}-${idx}`;
+                        const logEntry = ciLogsMap[key];
+                        return (
+                          <div key={key} className={`git-check-item ${c.status}`}>
+                            <div className="git-check-row">
+                              <span className={`git-ci-dot ${c.status}`} />
+                              <span className="git-check-name">{c.workflow ? `${c.workflow} / ` : ''}{c.name}</span>
+                              <span className="spacer" />
+                              {c.status === 'fail' && (
+                                <>
+                                  <button className="link small" onClick={() => void toggleCiLog(c, idx)}>
+                                    {expandedLogKey === key ? '收起日志' : '失败日志'}
+                                  </button>
+                                  {onAskAgent && (
+                                    <button
+                                      className="btn-outline small git-fix-btn"
+                                      onClick={() => onAskAgent(`当前 ${prNoun} ${prPrefix}${pr.number} 的 CI 检查「${c.name}」失败了${c.jobId ? `（job_id=${c.jobId}）` : ''}。请先用 ci_logs 工具拉取失败日志定位根因，修改代码并在本地验证通过后告诉我。`)}
+                                    >
+                                      🔧 让 Kaze 定位修复
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                              {c.detailsUrl && (
+                                <a className="link muted small" href={c.detailsUrl} target="_blank" rel="noreferrer">详情 ↗</a>
+                              )}
+                            </div>
+                            {expandedLogKey === key && (
+                              <pre className="git-ci-log">
+                                {logEntry?.loading ? '正在拉取失败步骤日志…' : (logEntry?.text || '（无日志输出）')}
+                              </pre>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 3. Review 评论与行级一键修复回复 */}
+                <div className="git-sec">
+                  <div className="git-sec-head">
+                    <b>代码审查与评论（{pr.comments.length}）</b>
+                  </div>
+                  {pr.comments.length > 0 && (
+                    <div className="git-comments-list">
+                      {pr.comments.map((cm) => {
+                        const loc = cm.path ? `${cm.path}${cm.line ? `:${cm.line}` : ''}` : null;
+                        const replying = replyTargetId === cm.id;
+                        return (
+                          <div key={cm.id} className="git-comment-card">
+                            <div className="git-comment-head">
+                              <b>@{cm.author}</b>
+                              {loc && <code className="git-comment-loc">{loc}</code>}
+                              <span className="spacer" />
+                              {cm.kind === 'inline' && (
+                                <button className="link small" onClick={() => { setReplyTargetId(replying ? null : cm.id); setReplyText(''); }}>
+                                  {replying ? '取消回复' : '回复线程'}
+                                </button>
+                              )}
+                              {onAskAgent && (
+                                <button
+                                  className="link small"
+                                  onClick={() => onAskAgent(
+                                    `请处理 ${prNoun} ${prPrefix}${pr.number} 中 @${cm.author}${loc ? ` 在 \`${loc}\`` : ''} 提出的审查意见（comment_id=${cm.id}）：\n\n> ${cm.body.slice(0, 500)}\n\n请阅读相关代码完成修改与验证，并用 pr_comment 回复处理结果。`,
+                                  )}
+                                >
+                                  ✨ 让 Kaze 修改并回复
+                                </button>
+                              )}
+                            </div>
+                            <div className="git-comment-body">{cm.body}</div>
+                            {replying && (
+                              <div className="git-reply-inline">
+                                <input
+                                  className="input"
+                                  placeholder={`回复 @${cm.author} 的行级评论…`}
+                                  value={replyText}
+                                  onChange={(e) => setReplyText(e.target.value)}
+                                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void doReply(replyText, cm.id); }}
+                                />
+                                <button className="btn-primary small" disabled={!replyText.trim() || sendingReply} onClick={() => void doReply(replyText, cm.id)}>
+                                  发送
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="git-reply-inline">
+                    <input
+                      className="input"
+                      placeholder={`在 ${prNoun} ${prPrefix}${pr.number} 下发表新评论…`}
+                      value={newComment}
+                      onChange={(e) => setNewComment(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void doReply(newComment); }}
+                    />
+                    <button className="btn-outline small" disabled={!newComment.trim() || sendingReply} onClick={() => void doReply(newComment)}>
+                      发表评论
+                    </button>
+                  </div>
+                </div>
+
+                {/* 4. 合并上线栏（独立 Worktree 同样安全合并） */}
+                {pr.state === 'OPEN' && !pr.isDraft && (
+                  <div className="git-merge-bar">
+                    <select className="input git-merge-select" value={mergeMethod} onChange={(e) => setMergeMethod(e.target.value as PrMergeMethod)}>
+                      <option value="squash">Squash 合并（推荐）</option>
+                      <option value="merge">普通 Merge 提交</option>
+                      <option value="rebase">Rebase 变基合并</option>
+                    </select>
+                    <label className="check small">
+                      <input type="checkbox" checked={deleteRemoteBranch} onChange={(e) => setDeleteRemoteBranch(e.target.checked)} />
+                      合并后删除远端分支
+                    </label>
+                    <span className="spacer" />
+                    <button
+                      className="btn-primary"
+                      disabled={merging || pr.mergeable === 'CONFLICTING'}
+                      onClick={() => void doMerge()}
+                    >
+                      {merging ? '合并中…' : `合并 ${prNoun} 上线`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         <div className="dialog-foot">
-          <span className="muted small">推送到远程（git push）请在对话里让 Kaze 执行或确认</span>
+          <span className="muted small">
+            {git.ahead > 0 && tab === 'pr' ? `本地还有 ${git.ahead} 个已提交未推送改动` : '支持 GitHub（gh）与 GitLab（glab）双平台闭环'}
+          </span>
           <div className="dialog-actions">
+            {git.ahead > 0 && (
+              <button className="btn-outline" disabled={pushing} onClick={() => void doPush()}>
+                {pushing ? '推送中…' : `推送新提交 (${git.ahead})`}
+              </button>
+            )}
             <button className="btn-outline" onClick={onClose}>关闭</button>
           </div>
         </div>
