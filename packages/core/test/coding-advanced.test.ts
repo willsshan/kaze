@@ -9,7 +9,7 @@ import { Store } from '../src/store.ts';
 import { parsePathWithRange, workspaceTools, type Activity } from '../src/workspace/tools.ts';
 import { buildTools } from '../src/agent/tools.ts';
 import { Questions } from '../src/agent/questions.ts';
-import { PLAN_MODE_TOOLS } from '../src/agent/runtime.ts';
+import { PLAN_MODE_TOOLS, classifyPrematureStop, isRetryableStreamError } from '../src/agent/runtime.ts';
 import { LspManager } from '../src/workspace/lsp.ts';
 import { createSessionWorktree, gitCommit, gitDiff, gitStatus, inspectManagedWorktree, removeSessionWorktree } from '../src/workspace/git.ts';
 import { runPreStopHooks } from '../src/workspace/hooks.ts';
@@ -282,9 +282,13 @@ describe('6. 单聊一等公民 Git 工作流与独立分支 Worktree', () => {
     expect(st.clean).toBe(false);
     expect(st.modified).toBe(1);
     expect(st.untracked).toBe(1);
+    expect(st.files.find((f) => f.path === 'index.ts')?.added).toBe(1);
+    expect(st.files.find((f) => f.path === 'index.ts')?.removed).toBe(1);
+    expect(st.files.find((f) => f.path === 'extra.ts')?.added).toBe(1);
 
     const diff = await gitDiff(repo);
     expect(diff).toContain('+export const v = 2;');
+    expect(diff).toContain('diff --git a/extra.ts b/extra.ts');
     expect(diff).toContain('+export const extra = true;');
 
     const committed = await gitCommit(repo, 'feat: update v and add extra');
@@ -521,5 +525,35 @@ describe('8. @ 文件模糊搜索路由与运行中插话纠偏接口（/files /
     expect(store.countSessionsByWorkspace(s1.workspace)).toBe(0);
     expect(existsSync(s1.workspace)).toBe(false);
     store.db.close();
+  });
+});
+
+describe('9. 模型早停（仅吐少量思考/空内容）与流中途断连分类判定', () => {
+  const mkMsg = (patch: Record<string, unknown>) => ({
+    role: 'assistant',
+    content: [],
+    api: 'openai-completions',
+    provider: 'deepseek',
+    model: 'deepseek-v4-pro',
+    usage: { input: 100, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 102, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: 'stop',
+    timestamp: Date.now(),
+    ...patch,
+  }) as never;
+
+  it('准确识别仅吐 3 个字思考就停、空内容、流中途断连，且不误判正常回复/工具调用/鉴权错误', () => {
+    // 典型现象：仅输出 3 字思考「The」后突然停止（无正文无工具）
+    expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'The' }], stopReason: 'stop' }))?.kind).toBe('empty');
+    // 思考耗尽输出上限
+    expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'Let me think...' }], stopReason: 'length' }))?.kind).toBe('empty');
+    // 流中途闪断错误
+    expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'The' }], stopReason: 'error', errorMessage: 'Stream ended without finish_reason' }))?.kind).toBe('transient_error');
+    expect(isRetryableStreamError('Anthropic stream ended before message_stop')).toBe(true);
+    expect(isRetryableStreamError('401 Unauthorized: invalid_api_key')).toBe(false);
+    // 正常正文、工具调用、用户主动停止、鉴权报错都不应被判定为可重试早停
+    expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'The' }, { type: 'text', text: '好的，已经整理完毕。' }], stopReason: 'stop' }))).toBeNull();
+    expect(classifyPrematureStop(mkMsg({ content: [{ type: 'toolCall', id: 'tc1', name: 'read_file', arguments: { path: 'a.ts' } }], stopReason: 'toolUse' }))).toBeNull();
+    expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'The' }], stopReason: 'aborted' }))).toBeNull();
+    expect(classifyPrematureStop(mkMsg({ content: [], stopReason: 'error', errorMessage: '401 invalid_api_key' }))).toBeNull();
   });
 });

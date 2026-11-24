@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import type { ApprovalEvent, DisplayMessage, QuestionEvent } from './api.ts';
 
-/** looking：当前模型看不了图，正由这个模型替它看图 */
-export type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean; looking?: string };
+/** looking：当前模型看不了图，正由这个模型替它看图；retrying：流意外中断正在自动重试 */
+export type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean; looking?: string; retrying?: string };
 
 /**
  * 每个对话正在进行的那一轮：消息、是否在回答、出错、等确认的操作、怎么停下。

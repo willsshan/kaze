@@ -1180,11 +1180,16 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
       return reviewing >= 0 ? [...ts.slice(0, reviewing), card, ...ts.slice(reviewing + 1)] : [...stopStreaming(ts), card];
     });
     else if (e.type === 'notice') setTurns((ts) => [...stopStreaming(ts), { role: 'notice', text: e.text }]);
-    else if (e.type === 'delta') patchLast((t) => ({ ...t, text: t.text + e.text }));
-    else if (e.type === 'thinking') patchLast((t) => ({ ...t, thinking: (t.thinking ?? '') + e.text }));
+    else if (e.type === 'delta') patchLast((t) => ({ ...t, text: t.text + e.text, retrying: undefined }));
+    else if (e.type === 'thinking') patchLast((t) => ({ ...t, thinking: (t.thinking ?? '') + e.text, retrying: undefined }));
+    else if (e.type === 'retry') patchLast((t) => ({
+      ...t,
+      ...(e.resetStep ? { text: '', thinking: '' } : {}),
+      retrying: `${e.reason}，正在自动重试（${e.attempt}/${e.max}）…`,
+    }));
     // 工具调用前后是两段话，中间空一行，和重新打开时的显示一致
     else if (e.type === 'tool' && e.state === 'start')
-      patchLast((t) => ({ ...t, text: t.text && !t.text.endsWith('\n\n') ? `${t.text}\n\n` : t.text, tools: [...(t.tools ?? []), e.label], ...(e.activity ? { activity: upsert(t.activity, e.activity) } : {}) }));
+      patchLast((t) => ({ ...t, retrying: undefined, text: t.text && !t.text.endsWith('\n\n') ? `${t.text}\n\n` : t.text, tools: [...(t.tools ?? []), e.label], ...(e.activity ? { activity: upsert(t.activity, e.activity) } : {}) }));
     // 命令跑完、文件改完：换成最终结果；改了文件就刷新改动列表
     else if (e.type === 'tool' && e.state === 'end' && e.activity) {
       const act = e.activity;
@@ -1242,7 +1247,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
       setQuestion(null);
       setSteerHint(null);
       setNextUp(null);
-      setTurns((ts) => ts.map((t) => (t.streaming ? { ...t, streaming: false } : t)));
+      setTurns((ts) => ts.map((t) => (t.streaming ? { ...t, streaming: false, retrying: undefined } : t)));
       void api.session(sessionId).then(setDetail);
       loadChanges();
       loadGit();
@@ -1548,6 +1553,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
               )}
               {t.compacting && <div className="compacting">对话比较长了，正在把前面的内容整理成摘要…</div>}
               {t.looking && <div className="compacting">{models.find((m) => m.ref === detail?.model)?.name ?? '现在的模型'} 看不了图，正在请 {t.looking} 看图、把图里的字抄下来…</div>}
+              {t.retrying && <div className="compacting">{t.retrying}</div>}
               {!!t.thinking && <ThinkingBlock text={t.thinking} live={!!t.streaming && !t.text} />}
               {!!t.tools?.length && <ToolTrail tools={t.tools} />}
               {!!t.activity?.length && <ActivityList items={t.activity} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview}
@@ -1795,6 +1801,10 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
             setShowGit(false);
             if (detail?.interactionMode === 'plan') void changeMode('chat');
             void send(promptText);
+          }}
+          onPreviewFile={(filePath) => {
+            setShowGit(false);
+            openFilePreview(filePath);
           }}
           onClose={() => setShowGit(false)}
         />

@@ -73,6 +73,8 @@ export type ChatEvent =
   | { type: 'question'; id: string; questions: UserQuestion[] }
   /** 运行中插话纠偏（steer）或排队消息（queue）被正式注入当前回合 */
   | { type: 'user_injected'; text: string; mode: 'steer' | 'queue' }
+  /** 模型输出异常中断或返回空内容时自动重试（resetStep=true 表示丢弃刚才残缺的半截思考/文字） */
+  | { type: 'retry'; attempt: number; max: number; reason: string; resetStep?: boolean }
   | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
   /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
   | { type: 'compact'; state: 'start' | 'end'; ok?: boolean }
@@ -598,12 +600,45 @@ export class Runtime {
     try {
       // 压缩上下文时点了停止：这句话不发给模型了
       if (!turn.signal.aborted) {
+        const turnStartIdx = agent.state.messages.length;
         await agent.prompt(withTime(text), opts.images?.length ? opts.images : undefined);
+
+        // 自动恢复：若模型仅吐出几个字思考就提前结束（无正文且无工具调用），或流中途遇到网络/代理闪断，
+        // 丢弃该残缺回合后原地 agent.continue() 自动重试（最多 2 次），不重复执行此前已成功的工具调用。
+        const MAX_STREAM_RETRIES = 2;
+        let streamRetries = 0;
+        let exhaustedError: string | null = null;
+        while (!turn.signal.aborted && agent.state.messages.length > turnStartIdx) {
+          const lastMsg = agent.state.messages.at(-1);
+          if (!lastMsg || lastMsg.role !== 'assistant') break;
+          const issue = classifyPrematureStop(lastMsg as AssistantMessage);
+          if (!issue) break;
+          if (streamRetries < MAX_STREAM_RETRIES) {
+            streamRetries++;
+            agent.state.messages = agent.state.messages.slice(0, -1);
+            const resetStep = agent.state.messages.length === turnStartIdx + 1;
+            emit({ type: 'retry', attempt: streamRetries, max: MAX_STREAM_RETRIES, reason: issue.reason, resetStep });
+            await abortableSleep(650 * streamRetries, turn.signal);
+            if (turn.signal.aborted) break;
+            const tail = agent.state.messages.at(-1);
+            if (!tail || tail.role === 'assistant') break;
+            await agent.continue();
+            continue;
+          }
+          if (issue.kind === 'empty') {
+            // 重试耗尽仍无有效正文：移出残缺空思考消息，避免污染后续对话历史，并给出明确报错提示
+            agent.state.messages = agent.state.messages.slice(0, -1);
+            exhaustedError = `${issue.reason}（已自动重试 ${MAX_STREAM_RETRIES} 次仍未恢复，请重发或切换模型）`;
+          }
+          break;
+        }
+
         // 若本轮修改过项目文件且配置了 .kaze/hooks.json 的 preStop 门禁，自动运行检查，失败时最多打回修复 2 次
         let preStopRetries = 0;
         while (
           !turn.signal.aborted &&
           !agent.state.errorMessage &&
+          !exhaustedError &&
           live.filesMutatedThisTurn &&
           live.workspaceRef &&
           !live.readOnly &&
@@ -627,7 +662,20 @@ export class Runtime {
           await agent.prompt(feedback);
         }
         // 点了停止不算出错
-        if (agent.state.errorMessage && !turn.signal.aborted) emit({ type: 'error', message: agent.state.errorMessage });
+        const finalErr = exhaustedError ?? agent.state.errorMessage;
+        if (finalErr && !turn.signal.aborted) {
+          emit({ type: 'error', message: finalErr });
+        } else if (!turn.signal.aborted && agent.state.messages.length > turnStartIdx) {
+          const tail = agent.state.messages.at(-1);
+          if (
+            tail?.role === 'assistant' &&
+            (tail as AssistantMessage).stopReason === 'length' &&
+            !(tail as AssistantMessage).content.some((c) => c.type === 'toolCall') &&
+            textOf(tail.content).trim().length > 0
+          ) {
+            emit({ type: 'notice', text: '本次回复已达单次输出长度上限被截断，回复「继续」即可接着输出剩余内容。' });
+          }
+        }
       }
     } finally {
       unsubscribe();
@@ -1050,6 +1098,62 @@ function addActivity(list: Activity[] | undefined, a: Activity): Activity[] {
 
 function sumUsage(a: NonNullable<DisplayMessage['usage']>, b: NonNullable<DisplayMessage['usage']>) {
   return { input: a.input + b.input, cacheRead: a.cacheRead + b.cacheRead, output: a.output + b.output, costUsd: a.costUsd + b.costUsd };
+}
+
+/** 判断模型错误是否属于流中途网络/网关瞬时抖动（适合自动重试） */
+export function isRetryableStreamError(message?: string): boolean {
+  if (!message) return false;
+  const s = message.toLowerCase();
+  if (/invalid.?api.?key|unauthorized|authentication|forbidden|invalid_request|context.?length|too many tokens|400\b|401\b|403\b|404\b/.test(s)) {
+    return false;
+  }
+  return /stream ended|without finish_reason|before message_stop|terminated|premature close|econnreset|etimedout|socket hang up|fetch failed|network|connection closed|overloaded|rate.?limit|429\b|500\b|502\b|503\b|504\b|bad gateway|service unavailable/.test(s);
+}
+
+/**
+ * 识别模型异常早停：
+ * 1) 仅吐出少量思考内容（如「The」）或空内容就停止，既无正文也无工具调用；
+ * 2) 流式传输刚开始就发生瞬时断连错误（无工具调用且几乎未输出正文）。
+ */
+export function classifyPrematureStop(msg: AssistantMessage): { kind: 'empty' | 'transient_error'; reason: string } | null {
+  if (msg.stopReason === 'aborted') return null;
+  const hasToolCall = Array.isArray(msg.content) && msg.content.some((c) => c.type === 'toolCall');
+  if (hasToolCall) return null;
+  const text = textOf(msg.content).trim();
+  const thinking = Array.isArray(msg.content)
+    ? msg.content.flatMap((c) => (c.type === 'thinking' && c.thinking ? [c.thinking] : [])).join('').trim()
+    : '';
+  if (msg.stopReason === 'error') {
+    if (text.length < 80 && isRetryableStreamError(msg.errorMessage)) {
+      return { kind: 'transient_error', reason: `流式传输意外中断（${(msg.errorMessage ?? '').slice(0, 80)}）` };
+    }
+    return null;
+  }
+  if (!text) {
+    if (msg.stopReason === 'length') {
+      return { kind: 'empty', reason: '思考阶段耗尽了单次输出上限，未生成正文' };
+    }
+    return {
+      kind: 'empty',
+      reason: thinking ? '模型仅输出少量思考后意外中断，未生成回答' : '模型返回了空内容',
+    };
+  }
+  return null;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolvePromise) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolvePromise();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolvePromise();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /** 给模型看的系统名称 */

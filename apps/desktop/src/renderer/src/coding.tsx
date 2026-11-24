@@ -1,6 +1,6 @@
 import { useEffect, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { api, type Activity, type ChangeSummary, type GitStatusInfo, type PrCheckItem, type PrMergeMethod, type PullRequestInfo, type PullRequestOverview, type QuestionAnswers, type QuestionEvent } from './api.ts';
-import { Diff } from './pages.tsx';
+import { DiffViewer } from './diff.tsx';
 
 /** 输入框底部「执行 / 规划」模式切换胶囊（支持 Shift+Tab 切换） */
 export function ModeToggle({ mode, disabled, onChange }: {
@@ -342,16 +342,18 @@ export function GitChip({ git, pr, onClick }: { git: GitStatusInfo; pr?: PullReq
 }
 
 /** Git 本地变更、分支推送与 GitHub / GitLab PR · CI · Review 全链路工作台 */
-export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, onClose }: {
+export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, onPreviewFile, onClose }: {
   sessionId: string;
   git: GitStatusInfo;
   initialPr?: PullRequestOverview | null;
   onCommitted: () => void;
   onAskAgent?: (prompt: string) => void;
+  onPreviewFile?: (path: string) => void;
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<'local' | 'pr'>(() => (git.clean && (initialPr?.pr || git.ahead > 0) ? 'pr' : 'local'));
   const [selectedPath, setSelectedPath] = useState<string | undefined>(undefined);
+  const [fileFilter, setFileFilter] = useState('');
   const [diffText, setDiffText] = useState<string>('');
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [msg, setMsg] = useState('');
@@ -588,20 +590,85 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
               </div>
             </div>
           ) : (
-            <>
-              <div className="git-files">
-                <button className={`git-file-pill ${selectedPath === undefined ? 'on' : ''}`} onClick={() => setSelectedPath(undefined)}>
-                  全部变更 ({git.files.length})
-                </button>
-                {git.files.map((f) => (
-                  <button key={f.path} className={`git-file-pill ${selectedPath === f.path ? 'on' : ''}`} onClick={() => setSelectedPath(f.path)} title={f.path}>
-                    <span className={`git-st st-${f.status === '?' ? 'U' : f.status}`}>{f.status}</span>
-                    <span>{f.path.split('/').pop()}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="git-diff-box">
-                {loadingDiff ? <div className="muted small">正在加载 Diff…</div> : diffText ? <Diff text={diffText} /> : <div className="muted small">（无可展示的文本 Diff）</div>}
+            <div className="git-local-wrap">
+              <div className="git-local-split">
+                <aside className="git-file-sidebar">
+                  <div className="git-fs-head">
+                    <span className="git-fs-title">变更文件 ({git.files.length})</span>
+                    {(() => {
+                      const totAdd = git.files.reduce((s, f) => s + (f.added ?? 0), 0);
+                      const totDel = git.files.reduce((s, f) => s + (f.removed ?? 0), 0);
+                      return (totAdd > 0 || totDel > 0) ? (
+                        <span className="git-fs-stat">
+                          {totAdd > 0 && <span className="dv-stat-add">+{totAdd}</span>}
+                          {totDel > 0 && <span className="dv-stat-del">−{totDel}</span>}
+                        </span>
+                      ) : null;
+                    })()}
+                  </div>
+                  {git.files.length > 5 && (
+                    <div className="git-fs-search">
+                      <input
+                        className="git-fs-input"
+                        placeholder="筛选文件…"
+                        value={fileFilter}
+                        onChange={(e) => setFileFilter(e.target.value)}
+                      />
+                      {fileFilter && <button type="button" className="fd-clear" onClick={() => setFileFilter('')}>×</button>}
+                    </div>
+                  )}
+                  <div className="git-fs-list">
+                    <button
+                      type="button"
+                      className={`git-fs-item all ${selectedPath === undefined ? 'on' : ''}`}
+                      onClick={() => setSelectedPath(undefined)}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                        <path d="M2.5 4h11M2.5 8h11M2.5 12h7" />
+                      </svg>
+                      <span className="git-fs-name">全部变更</span>
+                      <span className="git-fs-badge-num">{git.files.length}</span>
+                    </button>
+                    {git.files
+                      .filter((f) => !fileFilter.trim() || f.path.toLowerCase().includes(fileFilter.trim().toLowerCase()))
+                      .map((f) => {
+                        const slash = f.path.lastIndexOf('/');
+                        const base = slash >= 0 ? f.path.slice(slash + 1) : f.path;
+                        const dir = slash >= 0 ? f.path.slice(0, slash) : '';
+                        const stKey = f.status === '?' ? 'U' : f.status;
+                        return (
+                          <button
+                            key={f.path}
+                            type="button"
+                            className={`git-fs-item ${selectedPath === f.path ? 'on' : ''}`}
+                            onClick={() => setSelectedPath(f.path)}
+                            title={f.path}
+                          >
+                            <span className={`dv-badge st-${stKey === 'U' ? 'A' : stKey}`}>{f.status}</span>
+                            <span className="git-fs-text">
+                              <span className="git-fs-base">{base}</span>
+                              {dir && <span className="git-fs-dir">{dir}</span>}
+                            </span>
+                            {(f.added !== undefined || f.removed !== undefined) && (
+                              <span className="git-fs-counts">
+                                {(f.added ?? 0) > 0 && <span className="dv-stat-add">+{f.added}</span>}
+                                {(f.removed ?? 0) > 0 && <span className="dv-stat-del">−{f.removed}</span>}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </aside>
+                <div className="git-diff-pane">
+                  {loadingDiff ? (
+                    <div className="dv-empty muted small">正在加载 Diff…</div>
+                  ) : diffText ? (
+                    <DiffViewer text={diffText} showToolbar showFileHeaders onOpenFile={onPreviewFile} />
+                  ) : (
+                    <div className="dv-empty muted small">（无可展示的文本 Diff）</div>
+                  )}
+                </div>
               </div>
               <div className="git-commit-bar">
                 <input
@@ -611,11 +678,21 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
                   onChange={(e) => setMsg(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void doCommit(); }}
                 />
+                {onAskAgent && (
+                  <button
+                    type="button"
+                    className="btn-outline"
+                    title="让 Kaze 审查全部未提交改动并整理提交说明"
+                    onClick={() => onAskAgent('请先检查当前工作区未提交的 git diff，总结清晰的改动摘要与建议的 commit message，先交给我审查确认再提交。')}
+                  >
+                    ✨ Kaze 审查
+                  </button>
+                )}
                 <button className="btn-primary" disabled={!msg.trim() || committing} onClick={() => void doCommit()}>
                   {committing ? '提交中…' : '提交到本地分支'}
                 </button>
               </div>
-            </>
+            </div>
           )
         ) : (
           <div className="git-pr-pane">

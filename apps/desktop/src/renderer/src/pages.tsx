@@ -5,23 +5,14 @@ import { APPROVAL } from './workspace.tsx';
 import { AboutUpdate } from './update.tsx';
 import { Appearance } from './theme.tsx';
 import { BrowserSettings } from './rich.tsx';
+import { DiffViewer } from './diff.tsx';
 
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
 
 // ---------- diff ----------
 
 export function Diff({ text }: { text: string }) {
-  const lines = text.split('\n').filter((l) => !l.startsWith('\\'));
-  if (!lines.some((l) => l.startsWith('+') || l.startsWith('-'))) return <div className="diff"><div className="hunk">（没有文字变化）</div></div>;
-  return (
-    <div className="diff">
-      {lines.map((l, i) => {
-        const cls = l.startsWith('@@') ? 'hunk' : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '';
-        const shown = cls === 'hunk' ? '⋯' : `${l[0] === ' ' ? ' ' : l[0] ?? ' '} ${l.slice(1)}`;
-        return <div key={i} className={cls}>{shown}</div>;
-      })}
-    </div>
-  );
+  return <DiffViewer text={text} compact showFileHeaders={false} />;
 }
 
 // ---------- 设置 ----------

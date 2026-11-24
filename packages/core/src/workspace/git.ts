@@ -3,7 +3,6 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { unifiedDiff } from '../vault/journal.ts';
 import { MAX_FILE_BYTES, toLf } from './workspace.ts';
 
 function git(cwd: string, args: string[], timeoutMs = 15_000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
@@ -18,6 +17,8 @@ export type GitFileStatus = {
   path: string;
   status: 'M' | 'A' | 'D' | 'R' | '?';
   staged: boolean;
+  added?: number;
+  removed?: number;
 };
 
 export type GitStatusInfo = {
@@ -100,6 +101,55 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
     files.push({ path, status: code, staged: isStaged });
   }
 
+  // 附带每个文件的增删行数统计（供 Diff 侧栏展示 +N -M，失败时静默降级）
+  if (files.length > 0) {
+    const numstatRes = await git(repoRoot, ['diff', '--numstat', '-z', 'HEAD']);
+    const rawNumstat = numstatRes.ok ? numstatRes.stdout : (await git(repoRoot, ['diff', '--numstat', '-z'])).stdout;
+    if (rawNumstat) {
+      const statMap = new Map<string, { added: number; removed: number }>();
+      const parts = rawNumstat.split('\0');
+      for (let i = 0; i < parts.length; i++) {
+        const entry = parts[i];
+        if (!entry) continue;
+        const tab1 = entry.indexOf('\t');
+        const tab2 = tab1 >= 0 ? entry.indexOf('\t', tab1 + 1) : -1;
+        if (tab1 < 0 || tab2 < 0) continue;
+        const a = Number(entry.slice(0, tab1));
+        const r = Number(entry.slice(tab1 + 1, tab2));
+        let p = entry.slice(tab2 + 1);
+        if (!p) {
+          // 重命名在 -z 模式下格式为 "a\tr\t\0old\0new"
+          p = parts[i + 2] ?? '';
+          i += 2;
+        }
+        if (p && Number.isFinite(a) && Number.isFinite(r)) {
+          statMap.set(p.replace(/\\/g, '/'), { added: a, removed: r });
+        }
+      }
+      for (const f of files) {
+        const hit = statMap.get(f.path);
+        if (hit) {
+          f.added = hit.added;
+          f.removed = hit.removed;
+        }
+      }
+    }
+    for (const f of files.filter((x) => x.status === '?').slice(0, 40)) {
+      const abs = join(repoRoot, f.path);
+      try {
+        const s = statSync(abs);
+        if (s.isFile() && s.size <= 128 * 1024) {
+          const raw = readFileSync(abs);
+          if (!raw.subarray(0, 4000).includes(0)) {
+            const txt = toLf(raw.toString('utf-8'));
+            f.added = txt ? txt.split('\n').length - (txt.endsWith('\n') ? 1 : 0) : 0;
+            f.removed = 0;
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
   return {
     isRepo: true,
     branch,
@@ -117,6 +167,21 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
 
 const MAX_DIFF_CHARS = 180_000;
 
+/** 把未追踪的新文本文件包装成带标准 diff --git 文件头的统一补丁，避免与其它文件混叠 */
+function formatNewFileDiff(relPath: string, body: string): string {
+  const clean = relPath.replace(/\\/g, '/');
+  const norm = toLf(body);
+  const lines = norm === '' ? [] : norm.endsWith('\n') ? norm.slice(0, -1).split('\n') : norm.split('\n');
+  const header = [
+    `diff --git a/${clean} b/${clean}`,
+    'new file mode 100644',
+    '--- /dev/null',
+    `+++ b/${clean}`,
+  ];
+  if (lines.length === 0) return header.join('\n');
+  return [...header, `@@ -0,0 +1,${lines.length} @@`, ...lines.map((l) => `+${l}`)].join('\n');
+}
+
 /** 生成工作区（或指定文件）相对于 HEAD 的完整统一 Diff（含未追踪的新文本文件预览） */
 export async function gitDiff(dir: string, filePath?: string): Promise<string> {
   const st = await gitStatus(dir);
@@ -130,8 +195,12 @@ export async function gitDiff(dir: string, filePath?: string): Promise<string> {
     if (target?.status === '?') {
       const abs = join(root, filePath);
       if (existsSync(abs) && statSync(abs).isFile() && statSync(abs).size <= MAX_FILE_BYTES) {
-        const body = toLf(readFileSync(abs, 'utf-8'));
-        parts.push(unifiedDiff(filePath, null, body));
+        const raw = readFileSync(abs);
+        if (!raw.subarray(0, 4000).includes(0)) {
+          parts.push(formatNewFileDiff(filePath, raw.toString('utf-8')));
+        } else {
+          parts.push(`diff --git a/${filePath} b/${filePath}\nnew file mode 100644\nBinary files /dev/null and b/${filePath} differ`);
+        }
       }
     } else {
       const d = await git(root, hasHead ? ['diff', 'HEAD', '--', filePath] : ['diff', '--cached', '--', filePath]);
@@ -155,7 +224,9 @@ export async function gitDiff(dir: string, filePath?: string): Promise<string> {
         if (s.isFile() && s.size <= 128 * 1024) {
           const raw = readFileSync(abs);
           if (!raw.subarray(0, 4000).includes(0)) {
-            parts.push(unifiedDiff(f.path, null, toLf(raw.toString('utf-8'))));
+            parts.push(formatNewFileDiff(f.path, raw.toString('utf-8')));
+          } else {
+            parts.push(`diff --git a/${f.path} b/${f.path}\nnew file mode 100644\nBinary files /dev/null and b/${f.path} differ`);
           }
         }
       } catch { /* ignore */ }

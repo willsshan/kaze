@@ -317,6 +317,10 @@ export const api = {
 /** POST 一个请求，按 SSE 逐条解析返回的事件 */
 function sse<E>(path: string, body: unknown, onEvent: (e: E) => void): { done: Promise<void>; abort: () => void } {
   const ctrl = new AbortController();
+  const dispatch = (block: string) => {
+    const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
+    if (data) onEvent(JSON.parse(data) as E);
+  };
   const done = (async () => {
     const res = await call(path, { method: 'POST', body: JSON.stringify(body), signal: ctrl.signal });
     const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
@@ -324,15 +328,15 @@ function sse<E>(path: string, body: unknown, onEvent: (e: E) => void): { done: P
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
-      buf += value;
+      buf += value.replace(/\r\n/g, '\n');
       let i: number;
       while ((i = buf.indexOf('\n\n')) >= 0) {
         const block = buf.slice(0, i);
         buf = buf.slice(i + 2);
-        const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
-        if (data) onEvent(JSON.parse(data) as E);
+        dispatch(block);
       }
     }
+    if (buf.trim()) dispatch(buf);
   })();
   return { done, abort: () => ctrl.abort() };
 }
