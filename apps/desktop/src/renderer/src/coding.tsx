@@ -879,3 +879,128 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
     </div>
   );
 }
+
+/** 新建独立 Git Worktree 弹窗：可自定义分支名与基于分支（留空自动生成），创建后可在同一 Worktree 下开多个会话 */
+export function NewWorktreeDialog({ projectPath, projectName, onCreate, onClose }: {
+  projectPath: string;
+  projectName: string;
+  onCreate: (opts: { branch?: string; baseRef?: string }) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [branch, setBranch] = useState('');
+  const [baseRef, setBaseRef] = useState('');
+  const [branches, setBranches] = useState<string[]>([]);
+  const [currentBranch, setCurrentBranch] = useState<string | null>(null);
+  const [notRepo, setNotRepo] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void api.gitBranches(projectPath).then((res) => {
+      if (!alive) return;
+      setLoading(false);
+      if (!res.isRepo) {
+        setNotRepo(true);
+        return;
+      }
+      setCurrentBranch(res.current);
+      setBranches(res.branches);
+      if (res.current) setBaseRef(res.current);
+    }).catch(() => {
+      if (alive) setLoading(false);
+    });
+    return () => { alive = false; };
+  }, [projectPath]);
+
+  const submit = async () => {
+    if (submitting || notRepo) return;
+    setSubmitting(true);
+    setErr(null);
+    try {
+      await onCreate({
+        ...(branch.trim() ? { branch: branch.trim() } : {}),
+        ...(baseRef.trim() ? { baseRef: baseRef.trim() } : {}),
+      });
+    } catch (e) {
+      setErr((e as Error).message);
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="overlay" onClick={(e) => { if (e.target === e.currentTarget && !submitting) onClose(); }}>
+      <div className="dialog wt-dialog" role="dialog" aria-modal="true">
+        <div className="dialog-head">
+          <div className="dialog-icon tool">
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="4.5" cy="4" r="1.7" /><circle cx="4.5" cy="12" r="1.7" /><circle cx="11.5" cy="6" r="1.7" />
+              <path d="M4.5 5.7v4.6M11.5 7.7c0 2.1-2 2.4-7 2.4" />
+            </svg>
+          </div>
+          <div>
+            <div className="dialog-title">新建独立 Worktree</div>
+            <div className="muted small">在「{projectName}」下创建一个隔离目录与分支，后续可在这个 Worktree 里开多个对话</div>
+          </div>
+        </div>
+
+        {notRepo ? (
+          <div className="pr-warn">
+            <strong>当前文件夹不是 Git 仓库</strong>
+            <div className="muted small">请先在项目目录初始化 Git 并至少提交一次（HEAD），再创建独立 Worktree。</div>
+          </div>
+        ) : (
+          <div className="wt-form">
+            <label className="wt-field">
+              <span className="wt-label">分支名称 <span className="muted">（选填，留空自动生成 kaze/work-xxxxxx）</span></span>
+              <input
+                className="input"
+                autoFocus
+                placeholder="例如 feat/login、fix/auth-timeout"
+                value={branch}
+                disabled={submitting}
+                onChange={(e) => setBranch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') { e.preventDefault(); void submit(); }
+                  else if (e.key === 'Escape' && !submitting) onClose();
+                }}
+              />
+            </label>
+            <label className="wt-field">
+              <span className="wt-label">基于分支</span>
+              <select
+                className="input"
+                value={baseRef}
+                disabled={loading || submitting || branches.length === 0}
+                onChange={(e) => setBaseRef(e.target.value)}
+              >
+                {branches.length === 0 ? (
+                  <option value="">{loading ? '正在读取本地分支…' : '当前 HEAD'}</option>
+                ) : (
+                  branches.map((b) => (
+                    <option key={b} value={b}>{b === currentBranch ? `${b}（当前分支）` : b}</option>
+                  ))
+                )}
+              </select>
+            </label>
+          </div>
+        )}
+
+        {err && <div className="err">{err}</div>}
+
+        <div className="dialog-foot">
+          <span className="muted small">与主目录代码完全隔离，互不干扰</span>
+          <div className="dialog-actions">
+            <button className="btn-outline" disabled={submitting} onClick={onClose}>取消</button>
+            {!notRepo && (
+              <button className="btn-primary" disabled={submitting} onClick={() => void submit()}>
+                {submitting ? '正在创建…' : '创建 Worktree'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

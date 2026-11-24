@@ -265,10 +265,23 @@ export class Store {
     this.db.prepare('UPDATE sessions SET worktree_parent = ?, worktree_branch = ? WHERE id = ?').run(parent, branch, id);
   }
 
-  /** 统计仍有几个会话绑定在同一工作目录（避免分叉会话删掉共享的 Worktree 目录） */
+  /** 统计仍有几个会话绑定在同一工作目录（避免分叉或同 Worktree 多会话删掉共享目录） */
   countSessionsByWorkspace(workspace: string): number {
     const r = this.db.prepare('SELECT count(*) AS n FROM sessions WHERE workspace = ?').get(workspace) as { n: number };
     return r?.n ?? 0;
+  }
+
+  /** 列出绑定在同一工作目录的所有顶层会话（供整组删除 Worktree 时校验与清理） */
+  listSessionsByWorkspace(workspace: string): Session[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sessions WHERE workspace = ? AND parent_id IS NULL ORDER BY updated_at DESC')
+      .all(workspace) as Record<string, never>[];
+    return rows.map(toSession);
+  }
+
+  /** 同步同一 Worktree 下全部会话记录的当前分支名（用户在 Worktree 里切换分支后保持侧边栏一致） */
+  syncWorktreeBranch(workspace: string, branch: string) {
+    this.db.prepare('UPDATE sessions SET worktree_branch = ? WHERE workspace = ? AND worktree_parent IS NOT NULL').run(branch, workspace);
   }
 
   /** 列出尚未标记主项目路径的工作区会话（供启动时自动修复历史 Worktree 归组） */

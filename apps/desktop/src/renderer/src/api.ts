@@ -111,8 +111,12 @@ const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path
 
 export const api = {
   sessions: (agent: string) => json<Session[]>(`/sessions?agent=${encodeURIComponent(agent)}`),
-  createSession: (agent: string, workspace?: string, server?: string, db?: string, opts?: { worktree?: boolean; branch?: string }) =>
-    json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}), ...(server ? { server } : {}), ...(db ? { db } : {}), ...(opts?.worktree ? { worktree: true } : {}), ...(opts?.branch ? { branch: opts.branch } : {}) }) }),
+  createSession: (agent: string, workspace?: string, server?: string, db?: string, opts?: { worktree?: boolean; branch?: string; baseRef?: string }) =>
+    json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}), ...(server ? { server } : {}), ...(db ? { db } : {}), ...(opts?.worktree ? { worktree: true } : {}), ...(opts?.branch ? { branch: opts.branch } : {}), ...(opts?.baseRef ? { baseRef: opts.baseRef } : {}) }) }),
+  gitBranches: (workspace: string) =>
+    json<{ isRepo: boolean; current: string | null; branches: string[] }>(`/git/branches?workspace=${encodeURIComponent(workspace)}`),
+  deleteWorktree: (workspace: string) =>
+    json<{ ok: boolean; deletedSessions: number }>('/worktrees', { method: 'DELETE', body: JSON.stringify({ workspace }) }),
   // 服务器
   servers: () => json<Server[]>('/servers'),
   sshHosts: () => json<SshTarget[]>('/servers/ssh-hosts'),

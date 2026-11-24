@@ -31,7 +31,7 @@ import { Workspace, WorkspaceError, sensitivePaths } from './workspace/workspace
 import { sandboxInfo } from './workspace/sandbox.ts';
 import { fastFind } from './workspace/search.ts';
 import { listWorkspaceTree, previewWorkspaceFile } from './workspace/preview.ts';
-import { createSessionWorktree, gitCommit, gitDiff, gitStatus, inspectManagedWorktree } from './workspace/git.ts';
+import { createSessionWorktree, gitCommit, gitDiff, gitStatus, inspectManagedWorktree, listGitBranches, removeSessionWorktree } from './workspace/git.ts';
 import { gitPushBranch, prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod } from './workspace/forge.ts';
 import type { Questions, QuestionAnswers } from './agent/questions.ts';
 import type { Changes } from './workspace/changes.ts';
@@ -165,9 +165,9 @@ export function createApp(deps: AppDeps) {
       since: days > 0 ? Date.now() - days * 86_400_000 : undefined,
     }));
   });
-  // 新对话；带 workspace 就绑定这个文件夹（可选 worktree=true 在独立 Git Worktree 分支里隔离开发）
+  // 新对话；带 workspace 就绑定这个文件夹（可选 worktree=true 在独立 Git Worktree 分支里隔离开发；若传入的 workspace 本身就是已有 Worktree，则自动归入该 Worktree 允许多会话共享）
   app.post('/sessions', async (c) => {
-    type Body = { workspace?: string; agent?: string; server?: string; db?: string; memoryOff?: boolean; worktree?: boolean; branch?: string };
+    type Body = { workspace?: string; agent?: string; server?: string; db?: string; memoryOff?: boolean; worktree?: boolean; branch?: string; baseRef?: string };
     const body = await c.req.json<Body>().catch(() => ({}) as Body);
     // 群聊的新话题：传了 workspace 就用传入的，否则默认绑定群的工作文件夹（文件夹不在了就不绑）
     const group = isGroupId(body.agent) ? groups.get(body.agent) : undefined;
@@ -204,8 +204,13 @@ export function createApp(deps: AppDeps) {
     try {
       const root = new Workspace(body.workspace).root;
       if (body.worktree && dataDir) {
-        const wt = await createSessionWorktree(root, join(dataDir, 'worktrees'), body.branch);
+        const wt = await createSessionWorktree(root, join(dataDir, 'worktrees'), body.branch, body.baseRef);
         return created(store.createSession(agent, '新对话', wt.worktreePath, null, null, null, { parent: root, branch: wt.branch }));
+      }
+      // 若传入的路径本身就是 Kaze 管理的已有 Worktree 目录，自动继承主项目归属与实时分支名，支持同一 Worktree 下开多个会话
+      const existingWt = dataDir ? inspectManagedWorktree(root, join(dataDir, 'worktrees')) : null;
+      if (existingWt) {
+        return created(store.createSession(agent, '新对话', root, null, null, null, { parent: existingWt.parent, branch: existingWt.branch ?? 'worktree' }));
       }
       return created(store.createSession(agent, '新对话', root));
     } catch (e) {
@@ -432,11 +437,50 @@ export function createApp(deps: AppDeps) {
     }
   });
 
+  // 列出指定项目文件夹的本地 Git 分支（供新建 Worktree 弹窗选择基准分支）
+  app.get('/git/branches', async (c) => {
+    const wsPath = (c.req.query('workspace') ?? '').trim();
+    if (!wsPath) return c.json({ isRepo: false, current: null, branches: [] });
+    try {
+      const root = new Workspace(wsPath).root;
+      return c.json(await listGitBranches(root));
+    } catch {
+      return c.json({ isRepo: false, current: null, branches: [] });
+    }
+  });
+
+  // 整组删除一个受管理的独立 Worktree 及其下全部会话
+  app.delete('/worktrees', async (c) => {
+    if (!dataDir) return c.json({ error: '当前未启用 Worktree 存储目录' }, 400);
+    const { workspace } = await c.req.json<{ workspace?: string }>().catch(() => ({ workspace: '' }));
+    const target = (workspace ?? '').trim();
+    if (!target) return c.json({ error: '缺少 workspace 参数' }, 400);
+    const wtRoot = join(dataDir, 'worktrees');
+    const sessionsInWt = store.listSessionsByWorkspace(target);
+    const managed = inspectManagedWorktree(target, wtRoot);
+    if (!managed && !sessionsInWt.some((s) => !!s.worktreeParent)) {
+      return c.json({ error: '目标目录不是由 Kaze 管理的独立 Worktree，无法删除' }, 400);
+    }
+    for (const s of sessionsInWt) {
+      if (runtime.isBusy(s.id)) return c.json({ error: `对话「${s.title}」正在回答中，请先停止再删除 Worktree` }, 409);
+    }
+    for (const s of sessionsInWt) {
+      const err = runtime.deleteSession(s.id);
+      if (err) return c.json({ error: err }, 409);
+    }
+    await removeSessionWorktree(target, wtRoot);
+    return c.json({ ok: true, deletedSessions: sessionsInWt.length });
+  });
+
   // 单聊 Git 状态、完整 Diff 与提交
   app.get('/sessions/:id/git', async (c) => {
     const s = store.getSession(c.req.param('id'));
     if (!s?.workspace) return c.json({ isRepo: false, branch: null, clean: true, staged: 0, modified: 0, untracked: 0, ahead: 0, behind: 0, isWorktree: false, files: [] });
-    return c.json(await gitStatus(s.workspace));
+    const st = await gitStatus(s.workspace);
+    if (s.worktreeParent && st.branch && st.branch !== s.worktreeBranch) {
+      store.syncWorktreeBranch(s.workspace, st.branch);
+    }
+    return c.json(st);
   });
   app.get('/sessions/:id/git/diff', async (c) => {
     const s = store.getSession(c.req.param('id'));

@@ -1144,6 +1144,23 @@ kbd { font-family: inherit; font-size: 11px; line-height: 1; padding: 3px 5px; b
 .project-add:hover { background: var(--accent-soft); color: var(--accent); }
 .session.nested { font-size: 13.5px; }
 .session.nested .session-title { padding-left: 33px; }
+.wt-group { display: flex; flex-direction: column; gap: 1px; margin-left: 14px; padding-left: 8px; border-left: 1px solid color-mix(in srgb, var(--border) 80%, transparent); }
+.wt-head { display: flex; align-items: center; border-radius: 7px; }
+.wt-head:hover { background: color-mix(in srgb, var(--card) 45%, transparent); }
+.wt-head:hover .project-add, .wt-head .project-add:focus-visible { opacity: 1; }
+.wt-name { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; padding: 5px 4px 5px 5px; font-size: 12.5px; font-weight: 500; color: color-mix(in srgb, var(--text) 82%, var(--muted)); }
+.wt-name svg { flex-shrink: 0; color: var(--muted); }
+.wt-branch-icon { color: var(--accent) !important; opacity: .88; }
+.wt-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 12px; }
+.wt-count { flex-shrink: 0; padding: 0 5px; border-radius: 99px; font-size: 10.5px; color: var(--muted); background: color-mix(in srgb, var(--text) 6%, transparent); font-variant-numeric: tabular-nums; }
+.wt-head:hover .wt-count { display: none; }
+.wt-del:hover { background: var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent)); color: var(--danger); }
+.session.nested-wt { font-size: 13px; }
+.session.nested-wt .session-title { padding-left: 22px; }
+.wt-dialog { width: min(480px, calc(100vw - 48px)); }
+.wt-form { display: flex; flex-direction: column; gap: 12px; }
+.wt-field { display: flex; flex-direction: column; gap: 5px; }
+.wt-label { font-size: 12.5px; font-weight: 500; color: var(--text); }
 .empty-actions { display: flex; gap: 10px; }
 
 .folder-chip { max-width: 220px; }

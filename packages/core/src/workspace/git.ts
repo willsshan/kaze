@@ -188,16 +188,42 @@ export async function gitCommit(dir: string, message: string, paths?: string[]):
   };
 }
 
+function canonicalPath(p: string): string {
+  try {
+    return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
+  } catch {
+    try { return realpathSync(p); } catch { return resolve(p); }
+  }
+}
+
+/** 列出仓库的本地分支（供新建 Worktree 时选择基准分支） */
+export async function listGitBranches(dir: string): Promise<{ isRepo: boolean; current: string | null; branches: string[] }> {
+  if (!dir || !existsSync(dir)) return { isRepo: false, current: null, branches: [] };
+  const top = await git(dir, ['rev-parse', '--show-toplevel']);
+  if (!top.ok || !top.stdout.trim()) return { isRepo: false, current: null, branches: [] };
+  const repoRoot = canonicalPath(top.stdout.trim());
+  const [curRes, listRes] = await Promise.all([
+    git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    git(repoRoot, ['branch', '--format=%(refname:short)']),
+  ]);
+  const current = curRes.ok && curRes.stdout.trim() && curRes.stdout.trim() !== 'HEAD' ? curRes.stdout.trim() : null;
+  const raw = listRes.ok ? toLf(listRes.stdout).split('\n').map((s) => s.trim()).filter(Boolean) : [];
+  const branches = current ? [current, ...raw.filter((b) => b !== current)] : raw;
+  return { isRepo: true, current, branches };
+}
+
 /** 为新单聊会话创建独立分支的 Git Worktree（主仓库必须已有至少一次提交；支持子目录工作区保持相对路径） */
 export async function createSessionWorktree(
   dir: string,
   baseDir: string,
   requestedBranch?: string,
+  baseRef?: string,
 ): Promise<{ repoRoot: string; worktreeRoot: string; worktreePath: string; branch: string }> {
-  const realDir = realpathSync(dir);
-  const top = await git(realDir, ['rev-parse', '--show-toplevel']);
+  const realDir = canonicalPath(dir);
+  const top = await git(realDir, ['rev-parse', '--show-toplevel', '--show-prefix']);
   if (!top.ok || !top.stdout.trim()) throw new Error('该文件夹不是 Git 仓库，无法创建独立 Worktree');
-  const repoRoot = realpathSync(top.stdout.trim());
+  const [topLine, prefixLine = ''] = toLf(top.stdout).split('\n');
+  const repoRoot = canonicalPath(topLine.trim());
   const head = await git(repoRoot, ['rev-parse', '--verify', 'HEAD']);
   if (!head.ok) throw new Error('该 Git 仓库还没有初始提交（HEAD），请先提交一次后再创建 Worktree');
 
@@ -213,17 +239,18 @@ export async function createSessionWorktree(
   const wtDir = join(baseDir, `${repoSlug}-${dirLabel}`);
   mkdirSync(dirname(wtDir), { recursive: true });
 
-  // 若分支已存在则直接检出该分支，否则基于 HEAD 新建分支
+  // 若分支已存在则直接检出该分支，否则基于 baseRef（默认 HEAD）新建分支
   const branchExists = (await git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok;
+  const startPoint = (baseRef ?? '').trim() || 'HEAD';
   const args = branchExists
     ? ['worktree', 'add', wtDir, branch]
-    : ['worktree', 'add', '-b', branch, wtDir, 'HEAD'];
+    : ['worktree', 'add', '-b', branch, wtDir, startPoint];
   const res = await git(repoRoot, args);
   if (!res.ok) throw new Error(`创建 Worktree 失败：${res.stderr.trim() || res.stdout.trim()}`);
 
-  const worktreeRoot = realpathSync(wtDir);
-  const rel = relative(repoRoot, realDir);
-  const worktreePath = rel && !rel.startsWith('..') ? join(worktreeRoot, rel) : worktreeRoot;
+  const worktreeRoot = canonicalPath(wtDir);
+  const relParts = prefixLine.trim().replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  const worktreePath = relParts.length ? join(worktreeRoot, ...relParts) : worktreeRoot;
   return { repoRoot, worktreeRoot, worktreePath, branch };
 }
 
@@ -243,8 +270,8 @@ export function inspectManagedWorktree(
   let realWs: string;
   let realBase: string;
   try {
-    realWs = realpathSync(workspacePath);
-    realBase = existsSync(managedRoot) ? realpathSync(managedRoot) : resolve(managedRoot);
+    realWs = canonicalPath(workspacePath);
+    realBase = existsSync(managedRoot) ? canonicalPath(managedRoot) : resolve(managedRoot);
   } catch {
     return null;
   }
@@ -270,7 +297,7 @@ export function inspectManagedWorktree(
         }
         if (!commonGitDir) return null;
         const repoRoot = dirname(commonGitDir);
-        const parentRepo = existsSync(repoRoot) ? realpathSync(repoRoot) : repoRoot;
+        const parentRepo = existsSync(repoRoot) ? canonicalPath(repoRoot) : repoRoot;
         const rel = relative(wtRoot, realWs);
         const parent = rel && !rel.startsWith('..') ? join(parentRepo, rel) : parentRepo;
         let branch: string | null = null;
@@ -291,8 +318,8 @@ export function inspectManagedWorktree(
 /** 删除会话绑定的独立 Worktree（仅在目录位于 Kaze 管理的 worktrees 目录下时调用） */
 export async function removeSessionWorktree(worktreePath: string, managedRoot: string): Promise<void> {
   if (!worktreePath || !existsSync(worktreePath)) return;
-  const realWs = realpathSync(worktreePath);
-  const realBase = existsSync(managedRoot) ? realpathSync(managedRoot) : resolve(managedRoot);
+  const realWs = canonicalPath(worktreePath);
+  const realBase = existsSync(managedRoot) ? canonicalPath(managedRoot) : resolve(managedRoot);
   if (!isInsideDir(realWs, realBase)) return;
 
   const info = inspectManagedWorktree(realWs, realBase);

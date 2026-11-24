@@ -18,7 +18,7 @@ import { CopyButton, RefChips, RenameInput, loadDraft, loadSent, rememberSent, s
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 import { BrowserApproval } from './rich.tsx';
 import { DshImportDialog } from './dsh.tsx';
-import { GitChip, GitDialog, ModeToggle, QuestionDialog, useFileMentions } from './coding.tsx';
+import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionDialog, useFileMentions } from './coding.tsx';
 import { FileDrawer, SessionMenu } from './files.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
@@ -244,15 +244,17 @@ export function App() {
     if (view === 'chat') void refreshSkillNames();
   }, [view, refreshSkillNames]);
 
-  const newChat = async (workspace?: string, server?: string, db?: string, draft?: string, worktree?: boolean) => {
+  const newChat = async (workspace?: string, server?: string, db?: string, draft?: string, worktree?: boolean | { branch?: string; baseRef?: string }) => {
     try {
-      const s = await api.createSession(agentRef.current, workspace, server, db, worktree ? { worktree: true } : undefined);
+      const wtOpts = worktree ? (typeof worktree === 'object' ? { worktree: true, ...worktree } : { worktree: true }) : undefined;
+      const s = await api.createSession(agentRef.current, workspace, server, db, wtOpts);
       if (draft) saveDraft(s.id, splitRefs(draft));
       await refreshSessions();
       void refreshAgents();
       setCurrent(s.id);
       setView('chat');
     } catch (e) {
+      if (typeof worktree === 'object') throw e;
       alert((e as Error).message);
     }
   };
@@ -272,6 +274,8 @@ export function App() {
   const [addServer, setAddServer] = useState(false);
   const [addDb, setAddDb] = useState(false);
   const [dshImport, setDshImport] = useState(false);
+  /** 正在为哪个项目文件夹新建独立 Git Worktree */
+  const [newWorktreeProject, setNewWorktreeProject] = useState<string | null>(null);
   /** 「管理…」去「服务器」页的哪一栏（页面自己记着上次看的那栏） */
   const manage = (tab: 'servers' | 'databases') => {
     try { localStorage.setItem('kaze.serversTab', tab); } catch { /* 记不住就算了 */ }
@@ -295,8 +299,13 @@ export function App() {
   }, new Map<string, Session[]>())];
   const plain = sessions.filter((s) => !s.workspace && !s.server && !s.db);
   const deleteSession = async (s: Session) => {
+    const sameWtCount = s.worktreeParent && s.workspace
+      ? sessions.filter((x) => x.workspace === s.workspace).length
+      : 0;
     const msg = s.worktreeBranch
-      ? `删除 Worktree 分支对话「${s.title}」？\n\n对话内容会彻底删掉，对应的隔离 Worktree 目录（分支 ${s.worktreeBranch}）及其中未提交的改动也会一并清理；主仓库与笔记不受影响。`
+      ? sameWtCount > 1
+        ? `删除对话「${s.title}」？\n\n仅删除此对话，Worktree 目录（分支 ${s.worktreeBranch}）仍由另外 ${sameWtCount - 1} 个对话使用，不会被清理。`
+        : `删除 Worktree 分支「${s.worktreeBranch}」下的最后一个对话「${s.title}」？\n\n对话内容会彻底删掉，对应的隔离 Worktree 目录及其中未提交的改动也会一并清理；主仓库与笔记不受影响。`
       : `删除对话「${s.title}」？\n\n对话内容会彻底删掉，以后也搜不到；Kaze 在这个对话里改过的笔记不受影响。`;
     if (!confirm(msg)) return;
     try {
@@ -307,6 +316,19 @@ export function App() {
     }
     saveDraft(s.id, { text: '', refs: [] });
     if (current === s.id) setCurrent(null);
+    await refreshSessions();
+  };
+
+  const deleteWorktreeGroup = async (wtPath: string, branch: string, list: Session[]) => {
+    if (!confirm(`删除独立 Worktree（分支 ${branch}）？\n\n将彻底删除该 Worktree 下的全部 ${list.length} 个对话，并清理对应的隔离目录及未提交改动；主仓库与笔记不受影响。`)) return;
+    try {
+      await api.deleteWorktree(wtPath);
+    } catch (e) {
+      alert((e as Error).message);
+      return;
+    }
+    for (const s of list) saveDraft(s.id, { text: '', refs: [] });
+    if (list.some((s) => s.id === current)) setCurrent(null);
     await refreshSessions();
   };
 
@@ -321,8 +343,7 @@ export function App() {
     await refreshSessions();
   };
 
-  const sessionButton = (s: Session, nested = false) => {
-    const wtShort = s.worktreeBranch ? s.worktreeBranch.replace(/^kaze\//, '') : null;
+  const sessionButton = (s: Session, nested = false, inWorktree = false) => {
     const tipParts = [
       s.worktreeBranch ? `独立 Worktree 分支：${s.worktreeBranch}` : '',
       s.worktreeParent && s.workspace ? `目录：${s.workspace}` : '',
@@ -330,20 +351,13 @@ export function App() {
       '双击改名',
     ].filter(Boolean);
     return (
-      <div key={s.id} className={`session ${nested ? 'nested' : ''} ${s.worktreeBranch ? 'is-wt' : ''} ${s.id === current && view === 'chat' ? 'active' : ''} ${renaming === s.id ? 'renaming' : ''}`}>
+      <div key={s.id} className={`session ${nested ? 'nested' : ''} ${inWorktree ? 'nested-wt' : ''} ${s.id === current && view === 'chat' ? 'active' : ''} ${renaming === s.id ? 'renaming' : ''}`}>
         {renaming === s.id ? (
           <RenameInput value={s.title} className="session-rename" onDone={(t) => void renameSession(s.id, t)} />
         ) : (
           <button className="session-title" title={tipParts.join(' · ')} onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>
-            {s.worktreeBranch && (
-              <svg className="session-wt-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <circle cx="4.5" cy="4" r="1.7" /><circle cx="4.5" cy="12" r="1.7" /><circle cx="11.5" cy="6" r="1.7" />
-                <path d="M4.5 5.7v4.6M11.5 7.7c0 2.1-2 2.4-7 2.4" />
-              </svg>
-            )}
             {s.memoryOff && <NoMemoryIcon className="session-nomem" />}
             <span className="session-title-text">{s.title}</span>
-            {wtShort && !s.title.includes(wtShort) && <span className="session-wt-badge">{wtShort}</span>}
           </button>
         )}
         <LiveDot id={s.id} />
@@ -493,6 +507,11 @@ export function App() {
           {serverGroups.length + dbGroups.length > 0 && projects.length > 0 && <div className="section-label inline">项目</div>}
           {projects.map(([path, list]) => {
             const shut = collapsed.has(path);
+            const mainSessions = list.filter((s) => !s.worktreeParent);
+            const wtGroups = [...list.reduce((m, s) => {
+              if (s.worktreeParent && s.workspace) m.set(s.workspace, [...(m.get(s.workspace) ?? []), s]);
+              return m;
+            }, new Map<string, Session[]>())];
             return (
               <div key={path} className="project">
                 <div className="project-head">
@@ -506,7 +525,7 @@ export function App() {
                     <span>{folderName(path)}</span>
                   </button>
                   {!group && (
-                    <button className="project-add" title="在独立 Git Worktree 分支里开新对话（与当前主目录隔离，互不干扰）" onClick={() => void newChat(path, undefined, undefined, undefined, true)}>
+                    <button className="project-add" title="新建独立 Git Worktree（可自定义分支，并在该 Worktree 下开多个对话）" onClick={() => setNewWorktreeProject(path)}>
                       <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><circle cx="4.5" cy="4" r="1.7" /><circle cx="4.5" cy="12" r="1.7" /><circle cx="11.5" cy="6" r="1.7" /><path d="M4.5 5.7v4.6M11.5 7.7c0 2.1-2 2.4-7 2.4" /></svg>
                     </button>
                   )}
@@ -514,7 +533,40 @@ export function App() {
                     <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden><path d="M7 2.5v9M2.5 7h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
                   </button>
                 </div>
-                {!shut && list.map((s) => sessionButton(s, true))}
+                {!shut && mainSessions.map((s) => sessionButton(s, true))}
+                {!shut && wtGroups.map(([wtPath, wtList]) => {
+                  const wtKey = `wt:${wtPath}`;
+                  const wtShut = collapsed.has(wtKey);
+                  const branch = wtList.find((x) => x.worktreeBranch)?.worktreeBranch ?? folderName(wtPath);
+                  return (
+                    <div key={wtPath} className="wt-group">
+                      <div className="wt-head">
+                        <button
+                          className="wt-name"
+                          title={`独立 Git Worktree 分支：${branch}\n目录：${wtPath}\n点右侧「+」可在这个 Worktree 里再开新对话`}
+                          onClick={() => setCollapsed((c) => { const n = new Set(c); if (wtShut) n.delete(wtKey); else n.add(wtKey); return n; })}
+                        >
+                          <svg className={`project-caret ${wtShut ? '' : 'open'}`} width="8" height="8" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                          <svg className="wt-branch-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                            <circle cx="4.5" cy="4" r="1.7" /><circle cx="4.5" cy="12" r="1.7" /><circle cx="11.5" cy="6" r="1.7" />
+                            <path d="M4.5 5.7v4.6M11.5 7.7c0 2.1-2 2.4-7 2.4" />
+                          </svg>
+                          <span className="wt-label">{branch}</span>
+                          <span className="wt-count">{wtList.length}</span>
+                        </button>
+                        <button className="project-add" title={`在 Worktree（${branch}）里开新对话`} onClick={() => void newChat(wtPath)}>
+                          <svg width="11" height="11" viewBox="0 0 14 14" aria-hidden><path d="M7 2.5v9M2.5 7h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+                        </button>
+                        <button className="project-add wt-del" title={`删除 Worktree（${branch}）及其下全部 ${wtList.length} 个对话`} onClick={() => void deleteWorktreeGroup(wtPath, branch, wtList)}>
+                          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                            <path d="M2.75 4.25h10.5M6 4.25V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.25M4.25 4.25l.6 8.5a1 1 0 0 0 1 .95h4.3a1 1 0 0 0 1-.95l.6-8.5" />
+                          </svg>
+                        </button>
+                      </div>
+                      {!wtShut && wtList.map((s) => sessionButton(s, true, true))}
+                    </div>
+                  );
+                })}
               </div>
             );
           })}
@@ -621,6 +673,17 @@ export function App() {
         )}
       </main>
       {addServer && <AddServerDialog onClose={() => setAddServer(false)} onAdded={(x) => { setAddServer(false); refreshServers(); void newChat(undefined, x.id); }} />}
+      {newWorktreeProject && (
+        <NewWorktreeDialog
+          projectPath={newWorktreeProject}
+          projectName={folderName(newWorktreeProject)}
+          onClose={() => setNewWorktreeProject(null)}
+          onCreate={async (opts) => {
+            await newChat(newWorktreeProject, undefined, undefined, undefined, opts);
+            setNewWorktreeProject(null);
+          }}
+        />
+      )}
       {addDb && <DatabaseDialog db={null} servers={servers} onClose={() => setAddDb(false)} onAddServer={() => { setAddDb(false); setAddServer(true); }}
         onSaved={(x) => { setAddDb(false); refreshDatabases(); void newChat(undefined, undefined, x.id); }} />}
       {dshImport && (

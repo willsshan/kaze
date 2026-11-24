@@ -453,4 +453,73 @@ describe('8. @ 文件模糊搜索路由与运行中插话纠偏接口（/files /
     expect(await rSteer.json()).toEqual({ ok: false, idle: true, mode: 'steer' });
     store.db.close();
   });
+
+  it('同一个 Worktree 下支持开多个对话、查分支并整组删除清理目录', async () => {
+    const repo = makeTempDir('kaze-wt-http-repo-');
+    const dataDir = makeTempDir('kaze-wt-http-data-');
+    execFileSync('git', ['init'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@kaze.local'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Kaze Test'], { cwd: repo });
+    writeFileSync(join(repo, 'README.md'), '# demo\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+    const store = new Store(join(dataDir, 'kaze.db'));
+    const app = createApp({
+      token: 'wt-tok',
+      store,
+      dataDir,
+      runtime: {
+        isBusy: () => false,
+        deleteSession: (id: string) => { store.deleteSession(id); return null; },
+      } as never,
+      groupChat: { groupOf: () => undefined } as never,
+      agents: { resolve: () => ({ id: 'kaze' }) } as never,
+    } as never);
+    const auth = { authorization: 'Bearer wt-tok', 'content-type': 'application/json' };
+
+    // 1. 查询本地分支列表
+    const rBranches = await app.request(`/git/branches?workspace=${encodeURIComponent(repo)}`, { headers: auth });
+    expect(rBranches.status).toBe(200);
+    const branchInfo = await rBranches.json() as { isRepo: boolean; current: string | null; branches: string[] };
+    expect(branchInfo.isRepo).toBe(true);
+    expect(branchInfo.branches.length).toBeGreaterThan(0);
+
+    // 2. 创建独立 Worktree（自定义分支名与基于分支）
+    const rCreate1 = await app.request('/sessions', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ workspace: repo, worktree: true, branch: 'feat/multi-chat', baseRef: branchInfo.current ?? undefined }),
+    });
+    expect(rCreate1.status).toBe(200);
+    const s1 = await rCreate1.json() as { id: string; workspace: string; worktreeParent: string | null; worktreeBranch: string | null };
+    expect(s1.worktreeBranch).toBe('feat/multi-chat');
+    expect(s1.worktreeParent).toBeTruthy();
+    expect(existsSync(s1.workspace)).toBe(true);
+
+    // 3. 在同一个已有 Worktree 目录下开第二个会话（不传 worktree: true）
+    const rCreate2 = await app.request('/sessions', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ workspace: s1.workspace }),
+    });
+    expect(rCreate2.status).toBe(200);
+    const s2 = await rCreate2.json() as { id: string; workspace: string; worktreeParent: string | null; worktreeBranch: string | null };
+    expect(s2.workspace).toBe(s1.workspace);
+    expect(s2.worktreeParent).toBe(s1.worktreeParent);
+    expect(s2.worktreeBranch).toBe('feat/multi-chat');
+    expect(store.countSessionsByWorkspace(s1.workspace)).toBe(2);
+
+    // 4. 整组删除 Worktree 及其下全部会话并清理目录
+    const rDel = await app.request('/worktrees', {
+      method: 'DELETE',
+      headers: auth,
+      body: JSON.stringify({ workspace: s1.workspace }),
+    });
+    expect(rDel.status).toBe(200);
+    expect(await rDel.json()).toEqual({ ok: true, deletedSessions: 2 });
+    expect(store.countSessionsByWorkspace(s1.workspace)).toBe(0);
+    expect(existsSync(s1.workspace)).toBe(false);
+    store.db.close();
+  });
 });
