@@ -761,7 +761,7 @@ export class GroupChat {
 
   /** 删群：所有话题一起删；群公告留在笔记文件夹里 */
   deleteGroup(id: string): string | null {
-    const topics = this.deps.store.listSessions(id, 10_000);
+    const topics = this.deps.store.listSessions(id);
     if (topics.some((t) => this.running.has(t.id))) return '群里还有人在说话，先停止再删除';
     for (const t of topics) this.deleteTopic(t.id);
     this.deps.groups.remove(id);
@@ -775,7 +775,7 @@ export class GroupChat {
     const g = this.deps.groups.update(id, { ...patch, ...(workspace !== undefined ? { workspace } : {}) });
     // 成员名单和群名写在成员的系统提示词里；接力上限、回答方式不在提示词里，改了不用重建（不打掉缓存）
     if (patch.members || patch.name) {
-      for (const t of this.deps.store.listSessions(id, 10_000)) for (const c of this.deps.store.childSessions(t.id)) this.deps.runtime.reload(c.id);
+      for (const t of this.deps.store.listSessions(id)) for (const c of this.deps.store.childSessions(t.id)) this.deps.runtime.reload(c.id);
     }
     return g;
   }

@@ -265,10 +265,15 @@ export class Store {
     return r && toSession(r);
   }
 
-  listSessions(agentId = 'kaze', limit = 50): Session[] {
-    return (this.db
-      .prepare('SELECT * FROM sessions WHERE agent_id = ? AND parent_id IS NULL ORDER BY updated_at DESC LIMIT ?')
-      .all(agentId, limit) as Record<string, never>[]).map(toSession);
+  listSessions(agentId = 'kaze', limit?: number): Session[] {
+    const rows = limit == null
+      ? this.db
+          .prepare('SELECT * FROM sessions WHERE agent_id = ? AND parent_id IS NULL ORDER BY updated_at DESC')
+          .all(agentId)
+      : this.db
+          .prepare('SELECT * FROM sessions WHERE agent_id = ? AND parent_id IS NULL ORDER BY updated_at DESC LIMIT ?')
+          .all(agentId, limit);
+    return (rows as Record<string, never>[]).map(toSession);
   }
 
   setSessionModel(id: string, model: string | null, thinking: string | null) {

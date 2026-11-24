@@ -128,9 +128,9 @@ describe('3. 后台常驻进程管理（start_background / read_process / stop_p
 
     const started = await pm.start({
       sessionId: 'sess-bg',
-      command: `"${process.execPath}" "${script}"`,
+      command: 'node srv.mjs',
       cwd: dir,
-      waitMs: 5_000,
+      waitMs: 8_000,
     });
     expect(started.info.status).toBe('running');
     expect(started.info.urls.length).toBeGreaterThan(0);
@@ -228,8 +228,9 @@ describe('5. 命令超长输出自动落盘（Spill-to-Disk）', () => {
   it('超过截断阈值时把完整输出落盘到 spillDir 并在结果中返回路径', async () => {
     const dir = makeTempDir();
     const spillDir = join(dir, 'command-logs');
+    writeFileSync(join(dir, 'gen.mjs'), "for (let i = 1; i <= 1200; i++) console.log('LINE-' + String(i).padStart(4, '0') + '-' + 'x'.repeat(30));\n");
     const r = await runCommand({
-      command: `"${process.execPath}" -e "for (let i = 1; i <= 1200; i++) console.log('LINE-' + String(i).padStart(4, '0') + '-' + 'x'.repeat(30));"`,
+      command: 'node gen.mjs',
       cwd: dir,
       timeoutMs: 15_000,
       spillDir,

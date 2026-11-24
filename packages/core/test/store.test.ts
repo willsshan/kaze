@@ -26,6 +26,13 @@ describe('Store', () => {
     expect(rows.chat.cacheRead).toBe(900);
     expect(s.sessionUsage(a.id).tokens).toBe(100 + 900 + 50 + 30 + 5);
   });
+
+  it('listSessions 默认返回全部会话，不再截断为 50 条，传入 limit 时仍按上限截取', () => {
+    const s = new Store(':memory:');
+    for (let i = 0; i < 65; i++) s.createSession('kaze', `对话 ${i}`);
+    expect(s.listSessions()).toHaveLength(65);
+    expect(s.listSessions('kaze', 10)).toHaveLength(10);
+  });
 });
 
 describe('删除对话和清理旧版本', () => {
