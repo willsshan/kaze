@@ -19,6 +19,7 @@ import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceAppro
 import { BrowserApproval } from './rich.tsx';
 import { DshImportDialog } from './dsh.tsx';
 import { GitChip, GitDialog, ModeToggle, QuestionDialog, useFileMentions } from './coding.tsx';
+import { FileDrawer, SessionMenu } from './files.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
@@ -812,6 +813,13 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
   const [git, setGit] = useState<GitStatusInfo | null>(null);
   const [prOv, setPrOv] = useState<import('./api.ts').PullRequestOverview | null>(null);
   const [showGit, setShowGit] = useState(false);
+  /** 右侧文件浏览/预览抽屉：showFiles 控制展开，previewPath 为具体预览文件路径 */
+  const [showFiles, setShowFiles] = useState(false);
+  const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const openFilePreview = useCallback((path: string) => {
+    setPreviewPath(path);
+    setShowFiles(true);
+  }, []);
   const [steerHint, setSteerHint] = useState<string | null>(null);
   // 群聊：成员、正在说话的人后面排着谁、群设置
   const members = group ? group.members.flatMap((id) => agents.find((a) => a.id === id) ?? []) : [];
@@ -1235,30 +1243,28 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
   };
 
   const tokens = detail?.usage.tokens ?? 0;
+  const activeChangedFiles = new Set(changes.filter((c) => !c.reverted).map((c) => c.path)).size;
+  const isLocalPreviewHref = (href?: string): boolean => {
+    if (!href) return false;
+    if (/^(https?:|mailto:|tel:|#)/i.test(href)) return false;
+    if (href.startsWith('file://')) return true;
+    return !!detail?.workspace && !detail.workspaceMissing;
+  };
   return (
     <div className="chat">
       <header className="chat-header drag">
-        {editingTitle ? (
-          <RenameInput
-            value={title ?? detail?.title ?? ''}
-            className="chat-title-input"
-            onDone={(t) => {
-              setEditingTitle(false);
-              if (t) void api.renameSession(sessionId, t).then(onTurnDone).catch((e: Error) => setError(e.message));
-            }}
-          />
-        ) : (
-          <button className="chat-title" title="点一下改名" onClick={() => setEditingTitle(true)}>{title ?? detail?.title ?? ''}</button>
-        )}
-        <div className="chips">
-          {group && (
-            <span className="group-members">
-              {members.map((a) => (
-                <button key={a.id} className="member-face" title={`${nameOf(a)} · 点一下私聊`} aria-label={`和${a.name}私聊`} onClick={() => onOpenMember?.(a.id)}>
-                  <AgentAvatar agent={a} size={24} className={speaking === a.id ? 'live' : ''} />
-                </button>
-              ))}
-            </span>
+        <div className="header-left">
+          {editingTitle ? (
+            <RenameInput
+              value={title ?? detail?.title ?? ''}
+              className="chat-title-input"
+              onDone={(t) => {
+                setEditingTitle(false);
+                if (t) void api.renameSession(sessionId, t).then(onTurnDone).catch((e: Error) => setError(e.message));
+              }}
+            />
+          ) : (
+            <button className="chat-title" title="点一下改名" onClick={() => setEditingTitle(true)}>{title ?? detail?.title ?? ''}</button>
           )}
           {detail?.server && (
             detail.server.missing
@@ -1274,56 +1280,64 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
                   <DbIcon />{detail.database.name}<EnvBadge env={detail.database.env} />
                 </span>
           )}
-          {detail?.workspace && (
-            <button
-              className={`chip-btn folder-chip ${detail.workspaceMissing ? 'missing' : ''}`}
-              title={detail.workspaceMissing ? `文件夹不见了：${detail.workspace}` : `${detail.workspace}\n点一下在${isMac ? '访达' : '资源管理器'}里打开`}
-              onClick={() => void window.kaze.openFolder(detail.workspace!)}
-            >
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
-              {folderName(detail.workspace)}{detail.workspaceMissing && '（不见了）'}
-            </button>
-          )}
-          {!group && git?.isRepo && <GitChip git={git} pr={prOv?.pr} onClick={() => setShowGit(true)} />}
-          {detail?.memoryOff && (
-            <span className="chip-btn nomem-chip" title="这个对话不带记忆：不看你的记忆和以前的对话，聊完也不会记下来。笔记照常能用">
-              <NoMemoryIcon />不带记忆
+        </div>
+        <div className="chips">
+          {group && (
+            <span className="group-members">
+              {members.map((a) => (
+                <button key={a.id} className="member-face" title={`${nameOf(a)} · 点一下私聊`} aria-label={`和${a.name}私聊`} onClick={() => onOpenMember?.(a.id)}>
+                  <AgentAvatar agent={a} size={24} className={speaking === a.id ? 'live' : ''} />
+                </button>
+              ))}
             </span>
           )}
-          {detail?.project && (
-            <button
-              className={`chip-btn ${detail.project.items ? '' : 'quiet'}`}
-              title={detail.project.items
-                ? `这个文件夹的项目记忆（${detail.project.path}）：在这里开的对话都会读到，所有 Agent 共用。点一下查看和修改`
-                : `这个文件夹还没有项目记忆。Kaze 会把这个项目的约定、方案、踩过的坑和进展记到 ${detail.project.path}`}
-              onClick={() => onOpenProjectMemory?.(detail.project!.root)}
-            >
-              <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M5 3.5h8.5A1.5 1.5 0 0 1 15 5v11.5H6.5A1.5 1.5 0 0 1 5 15Z" /><path d="M5 15a1.5 1.5 0 0 1 1.5-1.5H15M8 7h4" /></svg>
-              项目记忆{detail.project.items ? ` · ${detail.project.items} 条` : ''}
-            </button>
+          {!group && git?.isRepo && <GitChip git={git} pr={prOv?.pr} onClick={() => setShowGit(true)} />}
+          {detail?.workspace && (
+            detail.workspaceMissing ? (
+              <span className="chip-btn folder-chip missing" title={`文件夹不见了：${detail.workspace}`}>
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
+                {folderName(detail.workspace)}（不见了）
+              </span>
+            ) : (
+              <button
+                className={`chip-btn folder-chip ${showFiles ? 'on' : ''}`}
+                title={`${detail.workspace}\n点一下展开或收起右侧文件浏览与预览栏`}
+                onClick={() => {
+                  if (showFiles) {
+                    setShowFiles(false);
+                    setPreviewPath(null);
+                  } else {
+                    setPreviewPath(null);
+                    setShowFiles(true);
+                  }
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
+                <span className="folder-chip-name">{folderName(detail.workspace)}</span>
+                {activeChangedFiles > 0 && <span className="git-dirty-tag" title={`本会话改了 ${activeChangedFiles} 个文件`}>{activeChangedFiles}</span>}
+              </button>
+            )
           )}
-          {changes.length > 0 && (
-            <button className="chip-btn" title="这个对话改过的文件，可以查看和撤销" onClick={() => setShowChanges(true)}>
-              {changes.some((c) => !c.reverted) ? `改了 ${new Set(changes.filter((c) => !c.reverted).map((c) => c.path)).size} 个文件` : '改动已全部撤销'}
-            </button>
-          )}
-          {!group && <button
-            className="chip-btn"
-            disabled={busy || !turns.some((t) => t.role === 'user')}
-            title="把这次对话整理成一篇笔记，存进笔记库"
-            onClick={() => setNoting(true)}
-          >
-            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M5 2.75h7.5L16 6.25v11H5Z" /><path d="M12.5 2.75v3.5H16M7.75 10h5.5M7.75 13h3.5" /></svg>
-            整理成笔记
-          </button>}
-          <span className="chip">{group ? '本话题' : '本会话'} {formatTokens(tokens)} token · {formatCost(detail?.usage.costUsd ?? 0)}</span>
-          {group && (
-            <button className={`chip-btn icon-only ${showSettings ? 'on' : ''}`} title="群设置：成员和职位、群公告、没 @ 时谁回答、接力上限" aria-label="群设置" onClick={() => setShowSettings((v) => !v)}>
-              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden><circle cx="8" cy="8" r="2.2" /><path d="M8 1.8v1.6M8 12.6v1.6M14.2 8h-1.6M3.4 8H1.8M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1M12.4 12.4l-1.1-1.1M4.7 4.7 3.6 3.6" strokeLinecap="round" /></svg>
-            </button>
-          )}
+          <SessionMenu
+            isGroup={!!group}
+            tokens={tokens}
+            costUsd={detail?.usage.costUsd ?? 0}
+            memoryOff={detail?.memoryOff}
+            workspace={detail?.workspace}
+            workspaceMissing={detail?.workspaceMissing}
+            project={detail?.project}
+            changesCount={activeChangedFiles}
+            canNote={!busy && turns.some((t) => t.role === 'user')}
+            onOpenChanges={changes.length > 0 ? () => setShowChanges(true) : undefined}
+            onOpenProjectMemory={detail?.project && onOpenProjectMemory ? () => onOpenProjectMemory(detail.project!.root) : undefined}
+            onOpenNote={!group ? () => setNoting(true) : undefined}
+            onOpenFolder={detail?.workspace && !detail.workspaceMissing ? () => void window.kaze.openFolder(detail.workspace!) : undefined}
+            onOpenGroupSettings={group ? () => setShowSettings((v) => !v) : undefined}
+          />
         </div>
       </header>
+      <div className="chat-main">
+      <div className="chat-pane">
       {find && (
         <div className="findbar">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden><circle cx="7" cy="7" r="4.6" /><path d="m10.4 10.4 3.4 3.4" /></svg>
@@ -1370,6 +1384,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
               seenBy={t.seenBy}
               rowRef={(el) => { rowRefs.current[i] = el; }}
               className={flash?.row === i ? `flash f${flash.n % 2}` : ''}
+              onOpenRef={openFilePreview}
               onRewind={!group && !busy && t.seq != null ? () => void rewindTo(t.seq!) : undefined}
               onFork={!group && !busy && t.seq != null ? () => void forkFrom(t.seq!) : undefined}
             />
@@ -1390,12 +1405,24 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
               {t.looking && <div className="compacting">{models.find((m) => m.ref === detail?.model)?.name ?? '现在的模型'} 看不了图，正在请 {t.looking} 看图、把图里的字抄下来…</div>}
               {!!t.thinking && <ThinkingBlock text={t.thinking} live={!!t.streaming && !t.text} />}
               {!!t.tools?.length && <ToolTrail tools={t.tools} />}
-              {!!t.activity?.length && <ActivityList items={t.activity} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)}
+              {!!t.activity?.length && <ActivityList items={t.activity} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview}
                 onAllowWrite={detail?.server && !detail.server.missing && detail.server.perm === 'read' ? () => void changeServerPerm('ask')
                   : detail?.database && !detail.database.missing && detail.database.perm === 'read' ? () => void changeDbPerm('ask') : undefined} />}
               <div className="answer find-scope">
                 {t.text ? (
-                  <Markdown remarkPlugins={[remarkGfm]} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a> }}>
+                  <Markdown
+                    remarkPlugins={[remarkGfm]}
+                    components={{
+                      a: ({ href, children }) =>
+                        isLocalPreviewHref(href) ? (
+                          <button type="button" className="md-file-link" title={`在右侧直接预览 ${href}`} onClick={() => openFilePreview(href!)}>
+                            {children}
+                          </button>
+                        ) : (
+                          <a href={href} target="_blank" rel="noreferrer">{children}</a>
+                        ),
+                    }}
+                  >
                     {group ? withMentions(t.text, members) : t.text}
                   </Markdown>
                 ) : t.streaming ? <span className="typing"><i /><i /><i /></span> : ''}
@@ -1462,7 +1489,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
         >
           {dragging && <div className="drop-hint">{group ? '松手，把图片放进来' : '松手，把文件放进来'}</div>}
           <ImageStrip images={images} onRemove={(id) => setImages((l) => l.filter((x) => x.id !== id))} />
-          <RefChips refs={refs} onRemove={(p) => setRefs((r) => r.filter((x) => x !== p))} />
+          <RefChips refs={refs} onOpen={openFilePreview} onRemove={(p) => setRefs((r) => r.filter((x) => x !== p))} />
           <textarea
             ref={inputRef}
             value={input}
@@ -1564,6 +1591,23 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
           </div>
         </div>
       </div>
+      </div>
+      {showFiles && (
+        <FileDrawer
+          sessionId={sessionId}
+          workspace={detail?.workspaceMissing ? null : detail?.workspace}
+          changes={changes}
+          activePath={previewPath}
+          onSelectPath={setPreviewPath}
+          onAttachRef={!group ? (absPath) => {
+            setRefs((r) => (r.includes(absPath) ? r : [...r, absPath]));
+            inputRef.current?.focus();
+          } : undefined}
+          onViewDiff={setViewing}
+          onClose={() => { setShowFiles(false); setPreviewPath(null); }}
+        />
+      )}
+      </div>
       {approval && (approval.kind === 'server_command' || approval.kind === 'server_file'
         ? <ServerApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
         : approval.kind === 'db_sql'
@@ -1616,9 +1660,9 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
 }
 
 /** 用户说的一句话：引用的文件显示成标签，下面有复制、按轮次回退、分叉按钮（鼠标移上来出现） */
-function UserTurn({ text, images, seenBy, rowRef, className, onRewind, onFork }: {
+function UserTurn({ text, images, seenBy, rowRef, className, onOpenRef, onRewind, onFork }: {
   text: string; images?: string[]; seenBy?: string; rowRef: (el: HTMLDivElement | null) => void; className: string;
-  onRewind?: () => void; onFork?: () => void;
+  onOpenRef?: (path: string) => void; onRewind?: () => void; onFork?: () => void;
 }) {
   const { text: body, refs } = splitRefs(text);
   return (
@@ -1627,7 +1671,7 @@ function UserTurn({ text, images, seenBy, rowRef, className, onRewind, onFork }:
         {!!images?.length && <MessageImages urls={images} seenBy={seenBy} />}
         {(body || refs.length > 0) && <div className="bubble find-scope">
           {body}
-          {refs.length > 0 && <RefChips refs={refs} />}
+          {refs.length > 0 && <RefChips refs={refs} onOpen={onOpenRef} />}
         </div>}
         <div className="msg-actions user-actions">
           <CopyButton text={body || refs.join('\n')} />

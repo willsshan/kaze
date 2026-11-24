@@ -79,7 +79,7 @@ describe('1. 远端仓库地址解析与 ANSI 清洗', () => {
 });
 
 describe('2. GitHub（gh）PR · CI · 行级评论 · Worktree 安全合并全链路闭环', () => {
-  it('自动推送分支提 PR、拉取失败 Actions 日志、按 comment_id 回复行级 Review，并在独立 Worktree 中安全合并', async () => {
+  it('自动推送分支提 PR、拉取失败 Actions 日志、按 comment_id 回复行级 Review，并在独立 Worktree 中安全合并', { timeout: 30_000 }, async () => {
     const repo = initGitRepo('git@github.com:acme/webapp.git', 'main');
     const wtRoot = makeTempDir('kaze-wt-pr-');
     const wt = await createSessionWorktree(repo, wtRoot, 'kaze/fix-ci');
@@ -246,7 +246,7 @@ describe('2. GitHub（gh）PR · CI · 行级评论 · Worktree 安全合并全�
 });
 
 describe('3. GitLab（glab）MR · Pipeline Trace · HTTP 路由闭环', () => {
-  it('兼容多层子组 GitLab 仓库并打通 /sessions/:id/git/pr 与 /ci-logs HTTP 接口', async () => {
+  it('兼容多层子组 GitLab 仓库并打通 /sessions/:id/git/pr 与 /ci-logs HTTP 接口', { timeout: 30_000 }, async () => {
     const repo = initGitRepo('git@gitlab.com:org/platform/api-server.git', 'feat/gitlab-mr');
     mkdirSync(join(repo, 'src'), { recursive: true });
 

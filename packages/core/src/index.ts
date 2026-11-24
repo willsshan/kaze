@@ -9,6 +9,7 @@ export { sandboxInfo, type SandboxInfo, type SandboxKind } from './workspace/san
 export { ProcessManager, type ManagedProcessInfo, type ManagedProcessStatus } from './workspace/processes.ts';
 export { LspManager, type SemanticDiagnostic, type SemanticCheckResult } from './workspace/lsp.ts';
 export { type GitStatusInfo, type GitFileStatus } from './workspace/git.ts';
+export { type TreeEntry, type FilePreviewResult } from './workspace/preview.ts';
 export {
   type ForgeProvider,
   type ForgeInfo,

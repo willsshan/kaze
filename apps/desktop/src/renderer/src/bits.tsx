@@ -119,17 +119,26 @@ export function saveDraft(sessionId: string, d: Draft): void {
 
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
-/** 引用的文件：显示文件名，鼠标停上去看完整路径；给了 onRemove 就能删掉 */
-export function RefChips({ refs, onRemove }: { refs: string[]; onRemove?: (path: string) => void }) {
+/** 引用的文件：显示文件名，鼠标停上去看完整路径；给了 onOpen 可点击直接预览，给了 onRemove 就能删掉 */
+export function RefChips({ refs, onRemove, onOpen }: { refs: string[]; onRemove?: (path: string) => void; onOpen?: (path: string) => void }) {
   if (!refs.length) return null;
   return (
     <div className="ref-chips">
       {refs.map((p) => (
-        <span key={p} className="ref-chip" title={p}>
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
-          <span className="ref-name">{baseName(p)}</span>
+        <span key={p} className={`ref-chip ${onOpen ? 'clickable' : ''}`} title={onOpen ? `${p}\n点一下直接预览` : p}>
+          {onOpen ? (
+            <button type="button" className="ref-open" onClick={() => onOpen(p)}>
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
+              <span className="ref-name">{baseName(p)}</span>
+            </button>
+          ) : (
+            <>
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
+              <span className="ref-name">{baseName(p)}</span>
+            </>
+          )}
           {onRemove && (
-            <button className="ref-x" title="不引用这个文件" aria-label={`不引用 ${baseName(p)}`} onClick={() => onRemove(p)}>
+            <button className="ref-x" title="不引用这个文件" aria-label={`不引用 ${baseName(p)}`} onClick={(e) => { e.stopPropagation(); onRemove(p); }}>
               <svg width="9" height="9" viewBox="0 0 12 12" aria-hidden><path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
             </button>
           )}

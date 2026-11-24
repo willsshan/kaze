@@ -151,11 +151,12 @@ export function QuestionHistoryCard({ a }: { a: Extract<Activity, { kind: 'quest
 }
 
 /** 跨文件原子补丁活动行（apply_patch / move_file） */
-export function PatchCard({ a, changes, onView, onRevert }: {
+export function PatchCard({ a, changes, onView, onRevert, onPreview }: {
   a: Extract<Activity, { kind: 'patch' }>;
   changes: Map<number, ChangeSummary>;
   onView: (changeId: number) => void;
   onRevert: (changeId: number) => void;
+  onPreview?: (path: string) => void;
 }) {
   return (
     <div className="patch-group">
@@ -167,7 +168,13 @@ export function PatchCard({ a, changes, onView, onRevert }: {
           <div key={f.changeId} className={`file-row ${reverted ? 'reverted' : ''}`}>
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
             <span className="file-verb">{verb}</span>
-            <code className="file-path" title={f.path}>{f.path}</code>
+            {onPreview && f.action !== 'delete' ? (
+              <button className="file-path-btn" title={`${f.path}\n点一下直接预览全文`} onClick={() => onPreview(f.path)}>
+                <code className="file-path">{f.path}</code>
+              </button>
+            ) : (
+              <code className="file-path" title={f.path}>{f.path}</code>
+            )}
             <span className="file-stat"><span className="add">+{f.added}</span> <span className="del">−{f.removed}</span></span>
             <span className="spacer" />
             <button className="link" onClick={() => onView(f.changeId)}>查看</button>

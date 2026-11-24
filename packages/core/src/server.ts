@@ -1,6 +1,7 @@
 // 本地 HTTP 服务：只监听 127.0.0.1，所有请求都要带启动时生成的令牌。
 // 对话用 SSE 流式返回；以后的工具审批、通知推送再加 WebSocket。
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
@@ -26,9 +27,10 @@ import { parseSchedule } from './schedule/parse.ts';
 import { fetchModelIds, MAGPIE } from './llm/providers.ts';
 import type { CustomProvider } from './config.ts';
 import { APPROVAL_MODES, type ApprovalMode } from './agent/approvals.ts';
-import { Workspace, WorkspaceError } from './workspace/workspace.ts';
+import { Workspace, WorkspaceError, sensitivePaths } from './workspace/workspace.ts';
 import { sandboxInfo } from './workspace/sandbox.ts';
 import { fastFind } from './workspace/search.ts';
+import { listWorkspaceTree, previewWorkspaceFile } from './workspace/preview.ts';
 import { createSessionWorktree, gitCommit, gitDiff, gitStatus } from './workspace/git.ts';
 import { gitPushBranch, prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod } from './workspace/forge.ts';
 import type { Questions, QuestionAnswers } from './agent/questions.ts';
@@ -395,6 +397,30 @@ export function createApp(deps: AppDeps) {
     return c.json({
       files: scored.slice(0, limit).map((x) => `${x.path}${rangeSuffix}`),
     });
+  });
+
+  // 工作文件夹目录树浏览与文件直接预览（严格拦截敏感路径）
+  app.get('/sessions/:id/tree', (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    const deny = sensitivePaths(homedir(), dataDir ? [dataDir] : []);
+    try {
+      return c.json(listWorkspaceTree(s.workspace, c.req.query('dir') ?? '', deny));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.get('/sessions/:id/file', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s) return c.json({ error: 'not found' }, 404);
+    const filePath = (c.req.query('path') ?? '').trim();
+    if (!filePath) return c.json({ error: '缺少 path 参数' }, 400);
+    const deny = sensitivePaths(homedir(), dataDir ? [dataDir] : []);
+    try {
+      return c.json(await previewWorkspaceFile(s.workspace, filePath, deny));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
   });
 
   // 单聊 Git 状态、完整 Diff 与提交

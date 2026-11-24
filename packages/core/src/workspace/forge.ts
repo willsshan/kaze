@@ -104,7 +104,14 @@ const defaultRunner: ForgeRunner = (bin, args, cwd, timeoutMs = 25_000) =>
     execFile(
       bin,
       args,
-      { cwd, encoding: 'utf-8', timeout: timeoutMs, maxBuffer: 15 * 1024 * 1024, env: commandEnv(), windowsHide: true },
+      {
+        cwd,
+        encoding: 'utf-8',
+        timeout: timeoutMs,
+        maxBuffer: 15 * 1024 * 1024,
+        env: { ...commandEnv(), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+        windowsHide: true,
+      },
       (err, stdout, stderr) => {
         const code = err && typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
           ? ((err as unknown as { code: number }).code)
@@ -185,40 +192,53 @@ async function branchSyncInfo(repoRoot: string): Promise<{
   behind: number;
   hasUpstream: boolean;
 }> {
-  const brRes = await run('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], repoRoot);
-  const branch = brRes.ok ? brRes.stdout.trim() || null : null;
+  // 合并为 2 次轻量本地 git 调用，大幅降低 Windows 下进程拉起开销
+  const [stRes, refsRes] = await Promise.all([
+    run('git', ['status', '--porcelain=v2', '--branch', '--untracked-files=no'], repoRoot),
+    run('git', ['for-each-ref', '--format=%(refname:short)\t%(symref:short)', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master'], repoRoot),
+  ]);
 
-  let defaultBranch = 'main';
-  const defRes = await run('git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], repoRoot);
-  if (defRes.ok && defRes.stdout.trim()) {
-    defaultBranch = defRes.stdout.trim().replace(/^origin\//, '') || 'main';
-  } else {
-    const masterCheck = await run('git', ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/master'], repoRoot);
-    const mainCheck = await run('git', ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/main'], repoRoot);
-    if (!mainCheck.ok && masterCheck.ok) defaultBranch = 'master';
-  }
-
+  let branch: string | null = null;
   let hasUpstream = false;
   let ahead = 0;
   let behind = 0;
-  if (branch) {
-    const up = await run('git', ['rev-parse', '--abbrev-ref', `${branch}@{upstream}`], repoRoot);
-    if (up.ok && up.stdout.trim()) {
-      hasUpstream = true;
-      const counts = await run('git', ['rev-list', '--left-right', '--count', `${up.stdout.trim()}...HEAD`], repoRoot);
-      if (counts.ok) {
-        const [b, a] = counts.stdout.trim().split(/\s+/).map((n) => Number(n) || 0);
-        behind = b;
-        ahead = a;
+  if (stRes.ok) {
+    for (const line of toLf(stRes.stdout).split('\n')) {
+      if (line.startsWith('# branch.head ')) {
+        const h = line.slice('# branch.head '.length).trim();
+        branch = h && h !== '(detached)' ? h : null;
+      } else if (line.startsWith('# branch.upstream ')) {
+        hasUpstream = true;
+      } else if (line.startsWith('# branch.ab ')) {
+        const m = /\+(\d+)\s+-(\d+)/.exec(line);
+        if (m) {
+          ahead = Number(m[1]) || 0;
+          behind = Number(m[2]) || 0;
+        }
       }
     }
   }
+
+  let defaultBranch = 'main';
+  if (refsRes.ok && refsRes.stdout.trim()) {
+    const lines = toLf(refsRes.stdout).trim().split('\n');
+    let symTarget = '';
+    const names = new Set<string>();
+    for (const l of lines) {
+      const [ref, sym] = l.split('\t');
+      if (ref) names.add(ref.trim());
+      if (ref?.trim() === 'origin/HEAD' && sym?.trim()) symTarget = sym.trim();
+    }
+    if (symTarget) defaultBranch = symTarget.replace(/^origin\//, '') || 'main';
+    else if (!names.has('origin/main') && names.has('origin/master')) defaultBranch = 'master';
+  }
+
   return { branch, defaultBranch, ahead, behind, hasUpstream };
 }
 
 /** 识别当前仓库的托管平台（GitHub / GitLab）以及对应 CLI 安装与登录状态 */
-export async function detectForge(dir: string): Promise<ForgeInfo> {
-  const root = await resolveRepoRoot(dir);
+export async function detectForge(dir: string, knownRoot?: string): Promise<ForgeInfo> {
+  const root = knownRoot ?? (await resolveRepoRoot(dir));
   if (!root) {
     return { provider: 'unknown', host: null, repoSlug: null, remoteName: null, remoteUrl: null, cli: null, cliAvailable: false, authOk: false, hint: '当前目录不是 Git 仓库' };
   }
@@ -594,12 +614,12 @@ async function fetchGitlabMr(root: string, forge: ForgeInfo, mrNumber?: number):
 
 /** 获取当前分支（或指定编号）的远端 PR / MR 全景状态、CI 检查结果与 Review 评论 */
 export async function prStatus(dir: string, prNumber?: number): Promise<PullRequestOverview> {
-  const forge = await detectForge(dir);
   const root = await resolveRepoRoot(dir);
   if (!root) {
+    const forge = await detectForge(dir);
     return { forge, branch: null, defaultBranch: 'main', ahead: 0, behind: 0, hasUpstream: false, pr: null };
   }
-  const sync = await branchSyncInfo(root);
+  const [forge, sync] = await Promise.all([detectForge(root, root), branchSyncInfo(root)]);
   if (!forge.cliAvailable || !forge.authOk || forge.provider === 'unknown') {
     return { forge, ...sync, pr: null };
   }
@@ -624,11 +644,10 @@ export async function prCreate(dir: string, input: PrCreateInput): Promise<PrCre
   if (!title) throw new Error('PR 标题不能为空');
   const root = await resolveRepoRoot(dir);
   if (!root) throw new Error('当前目录不是 Git 仓库');
-  const forge = await detectForge(root);
+  const [forge, sync] = await Promise.all([detectForge(root, root), branchSyncInfo(root)]);
   if (forge.provider === 'unknown' || !forge.cliAvailable || !forge.authOk) {
     throw new Error(forge.hint ?? '当前仓库未配置可用的 GitHub（gh）或 GitLab（glab）CLI');
   }
-  const sync = await branchSyncInfo(root);
   if (!sync.branch) throw new Error('当前处于游离 HEAD 状态，请先创建并切换到功能分支');
   const base = (input.base ?? '').trim() || sync.defaultBranch;
   if (sync.branch === base) {

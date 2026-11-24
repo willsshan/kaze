@@ -147,18 +147,25 @@ function CommandBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'comma
   );
 }
 
-/** 一个改过的文件：路径、增删行数、查看改动、撤销 */
-function FileRow({ a, change, onView, onRevert }: {
+/** 一个改过的文件：路径、增删行数、查看改动、撤销；点路径可直接预览全文 */
+function FileRow({ a, change, onView, onRevert, onPreview }: {
   a: Extract<Activity, { kind: 'file' }>; change?: ChangeSummary;
-  onView: () => void; onRevert: () => void;
+  onView: () => void; onRevert: () => void; onPreview?: (path: string) => void;
 }) {
   const reverted = change?.reverted;
+  const canPreview = !!onPreview && !a.server && !a.isDeleted;
   return (
     <div className={`file-row ${reverted ? 'reverted' : ''}`}>
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
       <span className="file-verb">{a.isDeleted ? '删除' : a.isNew ? '新建' : '修改'}</span>
       {a.server && <span className="cmd-server" title={`服务器 ${a.server} 上的文件${a.backup ? `；改之前备份在 ${a.backup}` : ''}`}><ServerIcon size={12} />{a.server}</span>}
-      <code className="file-path" title={a.backup ? `${a.path}\n改之前备份在 ${a.backup}` : a.path}>{a.path}</code>
+      {canPreview ? (
+        <button className="file-path-btn" title={`${a.path}\n点一下直接预览全文`} onClick={() => onPreview(a.path)}>
+          <code className="file-path">{a.path}</code>
+        </button>
+      ) : (
+        <code className="file-path" title={a.backup ? `${a.path}\n改之前备份在 ${a.backup}` : a.path}>{a.path}</code>
+      )}
       <span className="file-stat"><span className="add">+{a.added}</span> <span className="del">−{a.removed}</span></span>
       <span className="spacer" />
       <button className="link" onClick={onView}>查看</button>
@@ -309,9 +316,10 @@ function SubagentCard({ a }: { a: Extract<Activity, { kind: 'subagent' }> }) {
 }
 
 /** 一轮回答里执行的命令、改过的文件和步骤清单 */
-export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }: {
+export function ActivityList({ items, changes, onView, onRevert, onPreviewFile, onAllowWrite }: {
   items: Activity[]; changes: Map<number, ChangeSummary>;
   onView: (changeId: number) => void; onRevert: (changeId: number) => void;
+  onPreviewFile?: (path: string) => void;
   /** 服务器、数据库「只看」拦下了命令或 SQL：把这个对话改成「每步问我」（已经不是只看就不给） */
   onAllowWrite?: () => void;
 }) {
@@ -334,12 +342,12 @@ export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }:
                     : a.kind === 'subagent'
                       ? <SubagentCard key={a.id} a={a} />
                       : a.kind === 'patch'
-                        ? <PatchCard key={a.id} a={a} changes={changes} onView={onView} onRevert={onRevert} />
+                        ? <PatchCard key={a.id} a={a} changes={changes} onView={onView} onRevert={onRevert} onPreview={onPreviewFile} />
                         : a.kind === 'question'
                           ? <QuestionHistoryCard key={a.id} a={a} />
                           : a.kind === 'pr'
                             ? <PrCard key={a.id} a={a} />
-                            : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
+                            : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} onPreview={onPreviewFile} />)}
     </div>
   );
 }
