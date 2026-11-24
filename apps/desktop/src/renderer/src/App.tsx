@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
@@ -37,6 +37,13 @@ function LiveDot({ id }: { id: string }) {
 
 type View = RailView;
 const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', todos: '待办', reminders: '提醒', servers: '服务器和数据库', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
+const SIDEBAR_DEFAULT = 248;
+const SIDEBAR_MIN = 200;
+const SIDEBAR_MAX = 560;
+const clampSidebarWidth = (w: number) => {
+  const maxAllowed = typeof window === 'undefined' ? SIDEBAR_MAX : Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN + 40, window.innerWidth - 420));
+  return Math.round(Math.min(maxAllowed, Math.max(SIDEBAR_MIN, w)));
+};
 
 /** 任意一家服务商有 Key 就算连上了 */
 const anyKey = () => api.providers().then((r) => r.providers.some((p) => p.hasKey)).catch(() => true);
@@ -58,6 +65,48 @@ export function App() {
   const [current, setCurrent] = useState<string | null>(null);
   /** 正在改名的对话 */
   const [renaming, setRenaming] = useState<string | null>(null);
+  // 侧边栏宽度：支持右边缘拖动拉伸与双击复原，持久化到本机
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('kaze.sidebarWidth'));
+      if (Number.isFinite(saved) && saved >= SIDEBAR_MIN) return clampSidebarWidth(saved);
+    } catch { /* ignore */ }
+    return SIDEBAR_DEFAULT;
+  });
+  const [sidebarResizing, setSidebarResizing] = useState(false);
+  useEffect(() => {
+    const onResize = () => setSidebarWidth((w) => clampSidebarWidth(w));
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  const startSidebarResize = (e: ReactMouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    let latest = startW;
+    setSidebarResizing(true);
+    document.body.classList.add('resizing-col');
+    const onMove = (ev: MouseEvent) => {
+      latest = clampSidebarWidth(startW + (ev.clientX - startX));
+      setSidebarWidth(latest);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      document.body.classList.remove('resizing-col');
+      setSidebarResizing(false);
+      try { localStorage.setItem('kaze.sidebarWidth', String(latest)); } catch { /* ignore */ }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
+  const resetSidebarWidth = () => {
+    const next = clampSidebarWidth(SIDEBAR_DEFAULT);
+    setSidebarWidth(next);
+    try { localStorage.setItem('kaze.sidebarWidth', String(next)); } catch { /* ignore */ }
+  };
   const [hasKey, setHasKey] = useState(true);
   const [notes, setNotes] = useState<NotesInfo | null>(null);
   const [, setCurrencyTick] = useState(0);
@@ -344,18 +393,19 @@ export function App() {
   };
 
   const sessionButton = (s: Session, nested = false, inWorktree = false) => {
-    const tipParts = [
+    const metaParts = [
       s.worktreeBranch ? `独立 Worktree 分支：${s.worktreeBranch}` : '',
       s.worktreeParent && s.workspace ? `目录：${s.workspace}` : '',
       s.memoryOff ? '不带记忆的对话' : '',
       '双击改名',
     ].filter(Boolean);
+    const fullTip = metaParts.length ? `${s.title}\n${metaParts.join(' · ')}` : s.title;
     return (
       <div key={s.id} className={`session ${nested ? 'nested' : ''} ${inWorktree ? 'nested-wt' : ''} ${s.id === current && view === 'chat' ? 'active' : ''} ${renaming === s.id ? 'renaming' : ''}`}>
         {renaming === s.id ? (
           <RenameInput value={s.title} className="session-rename" onDone={(t) => void renameSession(s.id, t)} />
         ) : (
-          <button className="session-title" title={tipParts.join(' · ')} onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>
+          <button className="session-title" title={fullTip} onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>
             {s.memoryOff && <NoMemoryIcon className="session-nomem" />}
             <span className="session-title-text">{s.title}</span>
           </button>
@@ -429,7 +479,7 @@ export function App() {
         onImport={() => void importCard()}
         onNewGroup={() => setGroupDialog(true)}
       />
-      <aside className="sidebar">
+      <aside className="sidebar" style={{ width: sidebarWidth }}>
         <div className="drag" />
         <div className="panel-head">
           <div className="panel-head-text">
@@ -576,6 +626,15 @@ export function App() {
         {showUpdateCard && <UpdateCard s={update!} onOpen={() => setUpdateOpen(true)} onDismiss={() => setDismissed(update!.info!.version)} />}
         {/* 正常时后台状态是设置图标上的小绿点；连不上时在这里明说 */}
         {coreError && <div className="status"><span className="dot bad" />后台未连接</div>}
+        <div
+          className={`sidebar-resizer ${sidebarResizing ? 'dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整侧边栏宽度（双击恢复默认）"
+          title="拖动调整侧边栏宽度，双击恢复默认"
+          onMouseDown={startSidebarResize}
+          onDoubleClick={resetSidebarWidth}
+        />
       </aside>
       <main className="main">
         {/* 切到其他页面时对话保持挂载，正在生成的回复和待确认的弹窗不会丢 */}

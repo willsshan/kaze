@@ -210,7 +210,11 @@ export function createApp(deps: AppDeps) {
       // 若传入的路径本身就是 Kaze 管理的已有 Worktree 目录，自动继承主项目归属与实时分支名，支持同一 Worktree 下开多个会话
       const existingWt = dataDir ? inspectManagedWorktree(root, join(dataDir, 'worktrees')) : null;
       if (existingWt) {
-        return created(store.createSession(agent, '新对话', root, null, null, null, { parent: existingWt.parent, branch: existingWt.branch ?? 'worktree' }));
+        const siblingParent = store.listSessionsByWorkspace(root).find((x) => x.worktreeParent)?.worktreeParent;
+        return created(store.createSession(agent, '新对话', root, null, null, null, {
+          parent: siblingParent ?? existingWt.parent,
+          branch: existingWt.branch ?? 'worktree',
+        }));
       }
       return created(store.createSession(agent, '新对话', root));
     } catch (e) {
