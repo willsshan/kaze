@@ -33,6 +33,8 @@ export type Session = {
   dbPerm: string | null;
   /** 不带记忆的对话：不读常驻记忆和以前的对话，也不写记忆、不复盘；Agent 翻以前的对话时也翻不到它 */
   memoryOff: boolean;
+  /** 单聊交互模式：chat=正常执行模式，plan=只读规划模式（先对齐方案再动手） */
+  interactionMode: 'chat' | 'plan';
 };
 
 /** 群聊话题里的一条：用户的话、成员的发言，以及「由谁回答」「没有补充」「接力到上限」「任务单」「独立验收」这类卡片 */
@@ -122,6 +124,8 @@ const MIGRATIONS = [
   GROUPS_V2_MIGRATION,
   // 每个 Agent 的专属附带技能清单
   AGENT_SKILLS_MIGRATION,
+  // 单聊交互模式（chat / plan）
+  `ALTER TABLE sessions ADD COLUMN interaction_mode TEXT;`,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
@@ -228,7 +232,7 @@ export class Store {
 
   createSession(agentId = 'kaze', title = '新对话', workspace: string | null = null, parentId: string | null = null, server: string | null = null, db: string | null = null): Session {
     const now = Date.now();
-    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId, server, serverPerm: null, db, dbPerm: null, memoryOff: false };
+    const s: Session = { id: randomUUID(), agentId, title, createdAt: now, updatedAt: now, model: null, thinking: null, workspace, approval: null, parentId, server, serverPerm: null, db, dbPerm: null, memoryOff: false, interactionMode: 'chat' };
     this.db
       .prepare('INSERT INTO sessions (id, agent_id, title, created_at, updated_at, workspace, parent_id, server, db) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(s.id, s.agentId, s.title, s.createdAt, s.updatedAt, workspace, parentId, server, db);
@@ -244,7 +248,7 @@ export class Store {
     const s: Session = {
       id, agentId, title: input.title, createdAt, updatedAt,
       model: null, thinking: null, workspace: input.workspace, approval: null,
-      parentId: null, server: null, serverPerm: null, db: null, dbPerm: null, memoryOff: false,
+      parentId: null, server: null, serverPerm: null, db: null, dbPerm: null, memoryOff: false, interactionMode: 'chat',
     };
     tx(this.db, () => {
       this.db
@@ -290,6 +294,92 @@ export class Store {
 
   setSessionApproval(id: string, approval: string | null) {
     this.db.prepare('UPDATE sessions SET approval = ? WHERE id = ?').run(approval, id);
+  }
+
+  setSessionMode(id: string, mode: 'chat' | 'plan') {
+    this.db.prepare('UPDATE sessions SET interaction_mode = ? WHERE id = ?').run(mode === 'plan' ? 'plan' : 'chat', id);
+  }
+
+  /**
+   * 回退会话到第 fromSeq 条消息之前（删除 fromSeq 及之后的全部消息与检索索引），
+   * 返回该条用户消息的原始时间戳（供回滚 workspace_changes）与原始文本（供填回输入框）。
+   */
+  rewindSession(sessionId: string, fromSeq: number): { turnCreatedAt: number | null; restoredText: string } {
+    const target = this.db
+      .prepare('SELECT json, created_at FROM messages WHERE session_id = ? AND seq = ?')
+      .get(sessionId, fromSeq) as { json: string; created_at: number } | undefined;
+    if (!target) throw new Error('找不到对应的消息节点');
+    const parsed = JSON.parse(target.json) as AgentMessage;
+    const restoredText = messageText(parsed);
+
+    tx(this.db, () => {
+      const idxRows = this.db
+        .prepare('SELECT id FROM message_index WHERE session_id = ? AND seq >= ?')
+        .all(sessionId, fromSeq) as { id: number }[];
+      const unindex = this.db.prepare('DELETE FROM message_fts WHERE rowid = ?');
+      for (const r of idxRows) unindex.run(r.id);
+      this.db.prepare('DELETE FROM message_index WHERE session_id = ? AND seq >= ?').run(sessionId, fromSeq);
+      this.db.prepare('DELETE FROM messages WHERE session_id = ? AND seq >= ?').run(sessionId, fromSeq);
+
+      const comp = this.getCompaction(sessionId);
+      if (comp && comp.upto >= fromSeq) {
+        this.db.prepare('UPDATE sessions SET compact_upto = NULL, compact_summary = NULL WHERE id = ?').run(sessionId);
+      }
+      this.db.prepare('UPDATE sessions SET reviewed_upto = min(reviewed_upto, ?), updated_at = ? WHERE id = ?').run(fromSeq, Date.now(), sessionId);
+    });
+    return { turnCreatedAt: target.created_at, restoredText };
+  }
+
+  /**
+   * 从指定消息序号之前分叉出一个新会话（保留之前的完整上下文与会话配置，不改动原会话）。
+   * 若传了 beforeSeq，还会把 beforeSeq 那条用户消息作为草稿文本返回，方便立即换种思路重试。
+   */
+  forkSession(sessionId: string, beforeSeq?: number): { session: Session; draftText: string } {
+    const src = this.getSession(sessionId);
+    if (!src) throw new Error('原会话不存在');
+    let draftText = '';
+    if (beforeSeq != null) {
+      const target = this.db
+        .prepare('SELECT json FROM messages WHERE session_id = ? AND seq = ?')
+        .get(sessionId, beforeSeq) as { json: string } | undefined;
+      if (target) draftText = messageText(JSON.parse(target.json) as AgentMessage);
+    }
+    const rows = (beforeSeq != null
+      ? this.db.prepare('SELECT seq, role, json, created_at FROM messages WHERE session_id = ? AND seq < ? ORDER BY seq').all(sessionId, beforeSeq)
+      : this.db.prepare('SELECT seq, role, json, created_at FROM messages WHERE session_id = ? ORDER BY seq').all(sessionId)
+    ) as { seq: number; role: string; json: string; created_at: number }[];
+
+    const now = Date.now();
+    const id = randomUUID();
+    const title = `${src.title.replace(/\s*·\s*分支$/, '')} · 分支`.slice(0, 60);
+    const forked: Session = {
+      ...src,
+      id,
+      title,
+      createdAt: now,
+      updatedAt: now,
+      parentId: null,
+    };
+
+    tx(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO sessions (id, agent_id, title, created_at, updated_at, model, thinking, workspace, approval, server, server_perm, db, db_perm, memory_off, interaction_mode, reviewed_upto)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          forked.id, forked.agentId, forked.title, now, now, forked.model, forked.thinking,
+          forked.workspace, forked.approval, forked.server, forked.serverPerm, forked.db, forked.dbPerm,
+          forked.memoryOff ? 1 : 0, forked.interactionMode, rows.length,
+        );
+      const ins = this.db.prepare('INSERT INTO messages (session_id, seq, role, json, created_at) VALUES (?, ?, ?, ?, ?)');
+      rows.forEach((r, idx) => {
+        ins.run(forked.id, idx, r.role, r.json, r.created_at);
+        if (!forked.memoryOff) this.indexMessage(forked.id, idx, JSON.parse(r.json) as AgentMessage, r.created_at);
+      });
+    });
+
+    return { session: forked, draftText };
   }
 
   /** 带不带记忆：只在还没聊过的时候能换（见 server.ts） */
@@ -443,7 +533,13 @@ export class Store {
 }
 
 function toSession(r: Record<string, never>): Session {
-  return { id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at, model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null, parentId: r.parent_id ?? null, server: r.server ?? null, serverPerm: r.server_perm ?? null, db: r.db ?? null, dbPerm: r.db_perm ?? null, memoryOff: !!r.memory_off };
+  return {
+    id: r.id, agentId: r.agent_id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at,
+    model: r.model ?? null, thinking: r.thinking ?? null, workspace: r.workspace ?? null, approval: r.approval ?? null,
+    parentId: r.parent_id ?? null, server: r.server ?? null, serverPerm: r.server_perm ?? null,
+    db: r.db ?? null, dbPerm: r.db_perm ?? null, memoryOff: !!r.memory_off,
+    interactionMode: (r.interaction_mode as string | null) === 'plan' ? 'plan' : 'chat',
+  };
 }
 
 /** 消息里给人看的文字：用户消息去掉时间标记，助手消息只取文字部分 */

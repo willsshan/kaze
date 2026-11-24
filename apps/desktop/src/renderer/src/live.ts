@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import type { ApprovalEvent, DisplayMessage } from './api.ts';
+import type { ApprovalEvent, DisplayMessage, QuestionEvent } from './api.ts';
 
 /** looking：当前模型看不了图，正由这个模型替它看图 */
 export type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean; looking?: string };
@@ -13,13 +13,14 @@ export type LiveState = {
   busy: boolean;
   error: string | null;
   approval: ApprovalEvent | null;
+  question: QuestionEvent | null;
   nextUp: string | null;
   abort: () => void;
   /** 正开着这个对话的页面数；没人看、也没在回答时就丢掉，下次打开从后台重新读 */
   mounted: number;
 };
 
-const EMPTY: LiveState = { turns: [], busy: false, error: null, approval: null, nextUp: null, abort: () => {}, mounted: 0 };
+const EMPTY: LiveState = { turns: [], busy: false, error: null, approval: null, question: null, nextUp: null, abort: () => {}, mounted: 0 };
 const states = new Map<string, LiveState>();
 const listeners = new Set<() => void>();
 
@@ -45,6 +46,7 @@ export const liveSetters = (id: string) => ({
   setBusy: field(id, 'busy'),
   setError: field(id, 'error'),
   setApproval: field(id, 'approval'),
+  setQuestion: field(id, 'question'),
   setNextUp: field(id, 'nextUp'),
 });
 
@@ -65,6 +67,6 @@ export function retainLive(id: string): () => void {
 export function useLiveStatus(id: string): 'approval' | 'busy' | null {
   return useSyncExternalStore(subscribe, () => {
     const s = states.get(id);
-    return s?.approval ? 'approval' : s?.busy ? 'busy' : null;
+    return s?.approval || s?.question ? 'approval' : s?.busy ? 'busy' : null;
   });
 }

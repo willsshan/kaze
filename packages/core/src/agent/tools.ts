@@ -8,6 +8,7 @@ import { sha256, unifiedDiff, type Journal } from '../vault/journal.ts';
 import { INBOX, KAZE_AREA, VaultError, type Vault } from '../vault/vault.ts';
 import { fetchPage, tavilySearch, urlPayload } from '../web/web.ts';
 import type { ApprovalRequest } from './approvals.ts';
+import type { QuestionAnswers, UserQuestion } from './questions.ts';
 import { LIMITS, PROJECTS_DIR, TARGET_NAMES, blockMarks, type MemoryService, type Op } from '../memory/memory.ts';
 import { parseSkill, renderSkill, SKILLS_DIR, type Skills } from '../skills/skills.ts';
 import { parseLocal, repeatText, whenText, type Repeat, type Scheduler } from '../schedule/schedule.ts';
@@ -44,6 +45,8 @@ export type ToolContext = {
   memoryOff?: boolean;
   /** 单会话只读子 Agent（explore / review）：用于把大范围代码调研或改动审查隔离在子上下文里，避免撑爆主对话 */
   runSubagent?: (opts: { mode: 'explore' | 'review'; task: string; focusPaths?: string[] }, signal?: AbortSignal) => Promise<{ text: string; toolsCount: number; durationMs: number }>;
+  /** 结构化选择题提问卡片（ask_user）：在规划或遇到影响方案的关键取舍时向用户确认 */
+  askUser?: (questions: UserQuestion[], signal?: AbortSignal) => Promise<QuestionAnswers | null>;
 };
 
 const READ_LIMIT = 12_000;
@@ -575,6 +578,53 @@ export function buildTools(ctx: ToolContext): AgentTool<any>[] {
       }),
     );
   }
+  if (ctx.askUser) {
+    const askUser = ctx.askUser;
+    tools.push(
+      tool({
+        name: 'ask_user',
+        label: '向用户确认选项',
+        description:
+          '当存在会实质影响架构设计、实现路径或范围边界的关键分歧时，向用户弹出 1–4 道结构化单选/多选卡片，等待用户拍板后再继续（界面会自动附带自由补充输入框，无需自己加「其他」选项）。' +
+          '简单明确的任务直接动手或给方案，不要滥用提问打断用户。',
+        parameters: Type.Object({
+          questions: Type.Array(
+            Type.Object({
+              question: Type.String({ description: '简明扼要的问题描述' }),
+              options: Type.Array(Type.String({ description: '候选项（建议把推荐项放第一个并标「（推荐）」）' }), { minItems: 2, maxItems: 6 }),
+              multi_select: Type.Optional(Type.Boolean({ description: '是否允许多选，默认单选' })),
+            }),
+            { minItems: 1, maxItems: 4 },
+          ),
+        }),
+        async execute({ questions }, signal, id) {
+          if (ctx.unattended?.()) return text('当前为无人值守定时任务，无法向用户提问，请按最稳妥的默认方案处理。');
+          const normalized: UserQuestion[] = questions.map((q) => ({
+            question: q.question.trim(),
+            options: q.options.map((o) => o.trim()).filter(Boolean),
+            multiSelect: !!q.multi_select,
+          })).filter((q) => q.question && q.options.length >= 2);
+          if (!normalized.length) throw new Error('至少需要一道包含 2 个以上选项的有效问题');
+
+          const ans = await askUser(normalized, signal);
+          if (!ans) {
+            return text('用户跳过了选项确认（或停止了本轮），请按最合理的推荐默认方案继续或简要说明。', {
+              activity: { kind: 'question', id, items: normalized.map((q) => ({ question: q.question, answer: '已跳过' })), skipped: true },
+            });
+          }
+          const items = normalized.map((q) => {
+            const picked = ans[q.question] ?? [];
+            return { question: q.question, answer: picked.length ? picked.join('、') : '未选择' };
+          });
+          return text(
+            `用户已确认以下选择：\n${items.map((it, idx) => `${idx + 1}. ${it.question} → ${it.answer}`).join('\n')}`,
+            { activity: { kind: 'question', id, items } },
+          );
+        },
+      }),
+    );
+  }
+
   if (ctx.runSubagent) {
     const runSubagent = ctx.runSubagent;
     tools.push(
@@ -719,6 +769,7 @@ export function describeTool(name: string, args: Record<string, unknown>): strin
       return `更新计划（做完 ${todos.filter((t) => t?.status === 'completed').length}/${todos.length}）`;
     }
     case 'render_html': return `展示视图「${a('title') || '交互卡片'}」`;
+    case 'ask_user': return '请用户确认方案选项';
     case 'spawn_subagent': return `${args?.mode === 'review' ? '子代理独立审查' : '子代理调研'}「${a('task').slice(0, 40)}」`;
     default: {
       const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args) ?? describeDbTool(name, args) ?? describeBrowserTool(name, args);

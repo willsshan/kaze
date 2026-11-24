@@ -444,14 +444,9 @@ export function size(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/** 项目说明：AGENTS.md（Codex 等工具通用的约定），没有就看 CLAUDE.md */
+import { loadRootProjectRules } from './rules.ts';
+
+/** 项目说明：AGENTS.md / CLAUDE.md 以及 .claude/rules、.cursor/rules */
 export function projectInstructions(ws: Workspace, limit = 8_000): { file: string; text: string } | null {
-  for (const file of ['AGENTS.md', 'CLAUDE.md']) {
-    const abs = join(ws.root, file);
-    if (!existsSync(abs) || !statSync(abs).isFile()) continue;
-    const text = toLf(readFileSync(abs, 'utf-8')).trim();
-    if (!text) continue;
-    return { file, text: text.length > limit ? `${text.slice(0, limit)}\n…（后面还有，需要时用 read_file 读 ${file}）` : text };
-  }
-  return null;
+  return loadRootProjectRules(ws, limit);
 }

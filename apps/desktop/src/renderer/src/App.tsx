@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
@@ -18,6 +18,7 @@ import { CopyButton, RefChips, RenameInput, loadDraft, loadSent, rememberSent, s
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 import { BrowserApproval } from './rich.tsx';
 import { DshImportDialog } from './dsh.tsx';
+import { GitChip, GitDialog, ModeToggle, QuestionDialog, useFileMentions } from './coding.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
@@ -242,13 +243,17 @@ export function App() {
     if (view === 'chat') void refreshSkillNames();
   }, [view, refreshSkillNames]);
 
-  const newChat = async (workspace?: string, server?: string, db?: string, draft?: string) => {
-    const s = await api.createSession(agentRef.current, workspace, server, db);
-    if (draft) saveDraft(s.id, { text: draft, refs: [] });
-    await refreshSessions();
-    void refreshAgents();
-    setCurrent(s.id);
-    setView('chat');
+  const newChat = async (workspace?: string, server?: string, db?: string, draft?: string, worktree?: boolean) => {
+    try {
+      const s = await api.createSession(agentRef.current, workspace, server, db, worktree ? { worktree: true } : undefined);
+      if (draft) saveDraft(s.id, splitRefs(draft));
+      await refreshSessions();
+      void refreshAgents();
+      setCurrent(s.id);
+      setView('chat');
+    } catch (e) {
+      alert((e as Error).message);
+    }
   };
   // 在文件夹里干活：选一个文件夹，新对话（或群聊话题）绑定它
   const newFolderChat = async () => {
@@ -478,6 +483,11 @@ export function App() {
                     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
                     <span>{folderName(path)}</span>
                   </button>
+                  {!group && (
+                    <button className="project-add" title="在独立 Git Worktree 分支里开新对话（与当前主目录隔离，互不干扰）" onClick={() => void newChat(path, undefined, undefined, undefined, true)}>
+                      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><circle cx="4.5" cy="4" r="1.7" /><circle cx="4.5" cy="12" r="1.7" /><circle cx="11.5" cy="6" r="1.7" /><path d="M4.5 5.7v4.6M11.5 7.7c0 2.1-2 2.4-7 2.4" /></svg>
+                    </button>
+                  )}
                   <button className="project-add" title="在这个文件夹里开一个新对话" onClick={() => void newChat(path)}>
                     <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden><path d="M7 2.5v9M2.5 7h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
                   </button>
@@ -521,6 +531,13 @@ export function App() {
                 focus={focus?.sessionId === current ? focus : null}
                 onFocusDone={() => setFocus(null)}
                 onOpenProjectMemory={(root) => { setMemoryProject(root); setView('memory'); }}
+                onOpenForkedSession={async (id, draftText) => {
+                  if (draftText) saveDraft(id, splitRefs(draftText));
+                  await refreshSessions();
+                  void refreshAgents();
+                  setCurrent(id);
+                  setView('chat');
+                }}
               />
             ) : group ? (
               <div className="empty">
@@ -739,18 +756,19 @@ function Welcome({ onPick, folder, db, agent, memory }: { onPick?: (text: string
   );
 }
 
-function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFolder, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory }: {
+function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFolder, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory, onOpenForkedSession }: {
   /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字）；group：这是群聊话题 */
   sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; skillNames?: Record<string, string>; onPickFolder?: () => void; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
   focus?: SearchTarget | null; onFocusDone?: () => void;
   onGroupChanged?: () => void; onOpenMember?: (id: string) => void; onGroupDeleted?: () => void;
   /** 标题栏的「项目记忆」：到记忆页打开这个文件夹的那篇 */
   onOpenProjectMemory?: (root: string) => void;
+  onOpenForkedSession?: (id: string, draftText: string) => Promise<void>;
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   // 消息、是否在回答、出错、待确认的操作放在对话页外面：切走时这一轮在后台接着跑
-  const { turns, busy, error, approval, nextUp } = useLive(sessionId);
-  const { setTurns, setBusy, setError, setApproval, setNextUp } = useMemo(() => liveSetters(sessionId), [sessionId]);
+  const { turns, busy, error, approval, question, nextUp } = useLive(sessionId);
+  const { setTurns, setBusy, setError, setApproval, setQuestion, setNextUp } = useMemo(() => liveSetters(sessionId), [sessionId]);
   useEffect(() => retainLive(sessionId), [sessionId]);
   // 草稿：从上次没发出去的接着写（Chat 按对话 key，换对话会重新挂载）
   const [input, setInput] = useState(() => loadDraft(sessionId).text);
@@ -791,13 +809,21 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
   const [viewing, setViewing] = useState<number | null>(null);
   const [showChanges, setShowChanges] = useState(false);
   const changeMap = new Map(changes.map((c) => [c.id, c]));
+  const [git, setGit] = useState<GitStatusInfo | null>(null);
+  const [showGit, setShowGit] = useState(false);
+  const [steerHint, setSteerHint] = useState<string | null>(null);
   // 群聊：成员、正在说话的人后面排着谁、群设置
   const members = group ? group.members.flatMap((id) => agents.find((a) => a.id === id) ?? []) : [];
   const who = (id?: string) => agents.find((a) => a.id === id);
   const [showSettings, setShowSettings] = useState(false);
   const mention = useMentions(members, input, setInput, inputRef);
+  const fileMention = useFileMentions(sessionId, !group ? detail?.workspace : null, input, setInput, setRefs, inputRef);
   const speaking = turns.findLast((t) => t.streaming)?.speaker;
   const loadChanges = useCallback(() => { void api.changes(sessionId).then(setChanges).catch(() => {}); }, [sessionId]);
+  const loadGit = useCallback((ws?: string | null) => {
+    if (group || !(ws ?? detail?.workspace)) { setGit(null); return; }
+    void api.gitStatus(sessionId).then(setGit).catch(() => {});
+  }, [sessionId, group, detail?.workspace]);
 
   const load = useCallback(async () => {
     const [d, m] = await Promise.all([api.session(sessionId), api.messages(sessionId)]);
@@ -806,7 +832,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
     if (!getLive(sessionId).busy) setTurns(m);
     setLoaded(true);
     loadChanges();
-  }, [sessionId, loadChanges, setTurns]);
+    loadGit(d.workspace);
+  }, [sessionId, loadChanges, loadGit, setTurns]);
 
   useEffect(() => {
     void load();
@@ -829,6 +856,40 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
     } catch (e) {
       setError(String(e));
       void load();
+    }
+  };
+  const changeMode = async (mode: 'chat' | 'plan') => {
+    setDetail((d) => (d ? { ...d, interactionMode: mode } : d));
+    try {
+      await api.setSessionMode(sessionId, mode);
+    } catch (e) {
+      setError((e as Error).message);
+      void load();
+    }
+  };
+  const rewindTo = async (seq: number) => {
+    if (!confirm('回退到这一步提问之前？\n\n这一步及之后的对话消息会移除，Kaze 在这期间修改/新建/删除的文件会自动逆序恢复，你的原话会填回输入框。')) return;
+    try {
+      const r = await api.rewindSession(sessionId, seq);
+      const restored = splitRefs(r.restoredText);
+      setInput(restored.text);
+      setRefs(restored.refs);
+      await load();
+      onTurnDone();
+      if (r.skippedFiles.length) {
+        setError(`已回退消息与 ${r.revertedFiles} 个文件；以下文件因之后被手动改过未覆盖：${r.skippedFiles.join('、')}`);
+      }
+      requestAnimationFrame(() => inputRef.current?.focus());
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  const forkFrom = async (beforeSeq: number) => {
+    try {
+      const r = await api.forkSession(sessionId, beforeSeq);
+      await onOpenForkedSession?.(r.session.id, r.draftText);
+    } catch (e) {
+      setError((e as Error).message);
     }
   };
   const changeServerPerm = async (perm: ServerPerm) => {
@@ -972,12 +1033,24 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
     else if (e.type === 'tool' && e.state === 'end' && e.activity) {
       const act = e.activity;
       patchLast((t) => ({ ...t, activity: upsert(t.activity, act) }));
-      if (act.kind === 'file') loadChanges();
+      if (act.kind === 'file' || act.kind === 'patch') {
+        loadChanges();
+        loadGit();
+      }
     }
     else if (e.type === 'output')
       patchLast((t) => ({ ...t, activity: t.activity?.map((a) => (a.id === e.id && a.kind === 'command' ? { ...a, output: (a.output + e.text).slice(-20_000) } : a)) }));
     else if (e.type === 'activity') patchLast((t) => ({ ...t, activity: upsert(t.activity, e.activity) }));
     else if (e.type === 'approval') setApproval(e);
+    else if (e.type === 'question') setQuestion(e);
+    else if (e.type === 'user_injected') {
+      setSteerHint(null);
+      setTurns((ts) => [
+        ...stopStreaming(ts),
+        { role: 'user', text: e.text },
+        { role: 'assistant', text: '', thinking: '', streaming: true, tools: [] },
+      ]);
+    }
     else if (e.type === 'compact') patchLast((t) => ({ ...t, compacting: e.state === 'start' }));
     else if (e.type === 'vision') {
       patchLast((t) => ({ ...t, looking: e.state === 'start' ? e.model : undefined }));
@@ -1010,9 +1083,13 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
     } finally {
       setBusy(false);
       setApproval(null);
+      setQuestion(null);
+      setSteerHint(null);
       setNextUp(null);
       setTurns((ts) => ts.map((t) => (t.streaming ? { ...t, streaming: false } : t)));
       void api.session(sessionId).then(setDetail);
+      loadChanges();
+      loadGit();
       if (group) {
         loadChanges();
         // 群聊被停止时，后台随后会记一行「已停止…」，这边已经断开收不到：稍等一下按后台记下的重新显示
@@ -1056,7 +1133,11 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
     const typed = (preset ?? input).trim();
     const text = preset ? typed : withRefs(typed, refs);
     const pics = preset ? [] : images;
-    if ((!text && !pics.length) || busy) return;
+    if (!text && !pics.length) return;
+    if (busy) {
+      if (!group) await sendSteer('steer', text, pics, !preset);
+      return;
+    }
     if (text) rememberSent(text);
     history.current = null;
     if (!preset) {
@@ -1064,12 +1145,51 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
       setRefs([]);
       setImages([]);
       mention.close();
+      fileMention.close();
     }
     stick.current = true;
     setAway(false);
     // 群聊：先只放用户的话，谁来回答由后台决定（turn 事件）
     setTurns((t) => [...t, { role: 'user', text, ...(pics.length ? { images: pics.map((p) => p.url) } : {}) }, ...(group ? [] : [{ role: 'assistant' as const, text: '', thinking: '', streaming: true, tools: [] }])]);
     await stream(() => api.chat(sessionId, text, onEvent, pics.map(({ data, mimeType }) => ({ data, mimeType }))));
+  };
+
+  /** 运行中插话纠偏（steer）或排队（queue） */
+  const sendSteer = async (mode: 'steer' | 'queue', textArg?: string, picsArg?: PendingImage[], clearComposer = true) => {
+    const typed = input.trim();
+    const text = textArg ?? withRefs(typed, refs);
+    const pics = picsArg ?? images;
+    if ((!text && !pics.length) || group) return;
+    try {
+      const r = await api.steer(sessionId, text, mode, pics.map(({ data, mimeType }) => ({ data, mimeType })));
+      if (r.idle) {
+        await send(text);
+        return;
+      }
+      if (text) rememberSent(text);
+      if (clearComposer) {
+        setInput('');
+        setRefs([]);
+        setImages([]);
+        fileMention.close();
+      }
+      setSteerHint(mode === 'queue' ? '已加入排队：本轮回答结束后自动继续处理' : '已插话纠偏：当前工具步跑完后立即插入上下文');
+      stick.current = true;
+      setAway(false);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const answerQuestion = async (answers: QuestionAnswers | null) => {
+    if (!question) return;
+    const req = question;
+    setQuestion(null);
+    try {
+      await api.answerQuestion(req.id, answers);
+    } catch (e) {
+      setError((e as Error).message);
+    }
   };
 
   /** 群聊接力到上限：继续或先到这里 */
@@ -1159,6 +1279,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
               {folderName(detail.workspace)}{detail.workspaceMissing && '（不见了）'}
             </button>
           )}
+          {!group && git?.isRepo && <GitChip git={git} onClick={() => setShowGit(true)} />}
           {detail?.memoryOff && (
             <span className="chip-btn nomem-chip" title="这个对话不带记忆：不看你的记忆和以前的对话，聊完也不会记下来。笔记照常能用">
               <NoMemoryIcon />不带记忆
@@ -1237,7 +1358,16 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
               <div key={i} className="notice-line"><span>{t.text}</span></div>
             )
           ) : t.role === 'user' ? (
-            <UserTurn key={i} text={t.text} images={t.images} seenBy={t.seenBy} rowRef={(el) => { rowRefs.current[i] = el; }} className={flash?.row === i ? `flash f${flash.n % 2}` : ''} />
+            <UserTurn
+              key={i}
+              text={t.text}
+              images={t.images}
+              seenBy={t.seenBy}
+              rowRef={(el) => { rowRefs.current[i] = el; }}
+              className={flash?.row === i ? `flash f${flash.n % 2}` : ''}
+              onRewind={!group && !busy && t.seq != null ? () => void rewindTo(t.seq!) : undefined}
+              onFork={!group && !busy && t.seq != null ? () => void forkFrom(t.seq!) : undefined}
+            />
           ) : (
             <div key={i} ref={(el) => { rowRefs.current[i] = el; }} className={`agent-row ${flash?.row === i ? `flash f${flash.n % 2}` : ''}`}>
             <AgentAvatar agent={group ? who(t.speaker) : agent} size={26} className={t.streaming ? 'live' : ''} />
@@ -1265,6 +1395,20 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
                   </Markdown>
                 ) : t.streaming ? <span className="typing"><i /><i /><i /></span> : ''}
               </div>
+              {!t.streaming && !busy && !group && i === turns.length - 1 && detail?.interactionMode === 'plan' && !!t.text.trim() && (
+                <div className="plan-act-bar">
+                  <span className="muted small">当前为只读规划模式，方案确认无误后可一键开始落地：</span>
+                  <button
+                    className="btn-primary small"
+                    onClick={async () => {
+                      await changeMode('chat');
+                      await send('请按上面的方案开始执行。');
+                    }}
+                  >
+                    按此方案开始执行 →
+                  </button>
+                </div>
+              )}
               {!t.streaming && !!t.text && !t.usage && <div className="msg-actions"><CopyButton text={t.text} /></div>}
               {t.usage && !t.streaming && (
                 <div className="meta msg-actions">
@@ -1290,7 +1434,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
           </button>
         )}
         {group && <div className="to-hint">{mentionHint(input, group, members)}</div>}
-        {mention.popup}
+        {!group && steerHint && <div className="to-hint steer-hint">{steerHint}</div>}
+        {group ? mention.popup : fileMention.popup}
         <div
           className={`composer ${dragging ? 'dropping' : ''}`}
           onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDragging(true); } }}
@@ -1316,11 +1461,29 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
           <textarea
             ref={inputRef}
             value={input}
-            placeholder={group ? '在群里说点什么，打 @ 点名' : detail?.workspace ? `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么…` : `和 ${agent?.name ?? 'Kaze'} 说点什么…`}
+            placeholder={
+              group
+                ? '在群里说点什么，打 @ 点名'
+                : busy
+                  ? '回答进行中：直接输入按 Enter 可插话纠偏（Alt+Enter 排队下一条）…'
+                  : detail?.interactionMode === 'plan'
+                    ? `【规划模式】先和 ${agent?.name ?? 'Kaze'} 对齐方案（打 @ 可快速引用项目文件）…`
+                    : detail?.workspace
+                      ? `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么（打 @ 引用文件）…`
+                      : `和 ${agent?.name ?? 'Kaze'} 说点什么…`
+            }
             rows={2}
-            onChange={(e) => { history.current = null; setInput(e.target.value); if (group) requestAnimationFrame(mention.sync); }}
-            onClick={() => { history.current = null; if (group) mention.sync(); }}
-            onBlur={() => mention.close()}
+            onChange={(e) => {
+              history.current = null;
+              setInput(e.target.value);
+              requestAnimationFrame(group ? mention.sync : fileMention.sync);
+            }}
+            onClick={() => {
+              history.current = null;
+              if (group) mention.sync();
+              else fileMention.sync();
+            }}
+            onBlur={() => { mention.close(); fileMention.close(); }}
             onPaste={(e) => {
               // 截图粘进来：当图片发。剪贴板里同时有文字（比如从表格复制）就照常粘文字
               const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
@@ -1329,14 +1492,20 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
               void addImages(files);
             }}
             onKeyDown={(e) => {
-              if (group && mention.onKeyDown(e)) return;
+              if (group ? mention.onKeyDown(e) : fileMention.onKeyDown(e)) return;
+              if (e.key === 'Tab' && e.shiftKey && !group && detail && !busy) {
+                e.preventDefault();
+                void changeMode(detail.interactionMode === 'plan' ? 'chat' : 'plan');
+                return;
+              }
               if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
                 if (recall(e.key === 'ArrowUp' ? 1 : -1)) e.preventDefault();
                 return;
               }
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                void send();
+                if (busy && !group && e.altKey) void sendSteer('queue');
+                else void send();
               }
             }}
           />
@@ -1370,9 +1539,20 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
               : detail?.database && !detail.database.missing
               ? <DbPermPicker db={detail.database} onChange={(p) => void changeDbPerm(p)} />
               : detail && <ApprovalPicker mode={detail.approval} onChange={(m) => void changeApproval(m)} />}
+            {!group && detail && !detail.server && !detail.database && (
+              <ModeToggle mode={detail.interactionMode ?? 'chat'} disabled={busy} onChange={(m) => void changeMode(m)} />
+            )}
             <span className="spacer" />
             {busy ? (
-              <button className="send stop" title="停止" onClick={() => void api.stop(sessionId).catch(() => getLive(sessionId).abort())}><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden><rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" /></svg></button>
+              <div className="composer-run-btns">
+                {!group && !!(input.trim() || refs.length || images.length) && (
+                  <>
+                    <button className="btn-outline small steer-btn" title="本轮结束后接着处理（Alt+Enter）" onClick={() => void sendSteer('queue')}>排队</button>
+                    <button className="btn-primary small steer-btn" title="当前工具步跑完后立即插入纠偏（Enter）" onClick={() => void sendSteer('steer')}>插话</button>
+                  </>
+                )}
+                <button className="send stop" title="停止" onClick={() => void api.stop(sessionId).catch(() => getLive(sessionId).abort())}><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden><rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" /></svg></button>
+              </div>
             ) : (
               <button className="send" title="发送（Enter）" disabled={!input.trim() && !refs.length && !images.length} onClick={() => void send()}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden><path d="M8 13V3.5M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
             )}
@@ -1408,6 +1588,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
           }}
         />
       )}
+      {question && <QuestionDialog key={question.id} req={question} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a) => void answerQuestion(a)} />}
+      {showGit && git?.isRepo && <GitDialog sessionId={sessionId} git={git} onCommitted={() => { loadGit(); loadChanges(); }} onClose={() => setShowGit(false)} />}
       {showChanges && <ChangesDialog changes={changes} onClose={() => setShowChanges(false)} onView={setViewing} onRevert={(id) => void revertChange(id)} />}
       {viewing !== null && <DiffDialog changeId={viewing} change={changeMap.get(viewing)} onClose={() => setViewing(null)} onRevert={() => { void revertChange(viewing); setViewing(null); }} />}
       {noting && <NoteDialog sessionId={sessionId} onClose={() => setNoting(false)} onSaved={onTurnDone} />}
@@ -1415,8 +1597,11 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
   );
 }
 
-/** 用户说的一句话：引用的文件显示成标签，下面一个复制按钮（鼠标移上来才出现） */
-function UserTurn({ text, images, seenBy, rowRef, className }: { text: string; images?: string[]; seenBy?: string; rowRef: (el: HTMLDivElement | null) => void; className: string }) {
+/** 用户说的一句话：引用的文件显示成标签，下面有复制、按轮次回退、分叉按钮（鼠标移上来出现） */
+function UserTurn({ text, images, seenBy, rowRef, className, onRewind, onFork }: {
+  text: string; images?: string[]; seenBy?: string; rowRef: (el: HTMLDivElement | null) => void; className: string;
+  onRewind?: () => void; onFork?: () => void;
+}) {
   const { text: body, refs } = splitRefs(text);
   return (
     <div ref={rowRef} className={`user-row ${className}`}>
@@ -1426,7 +1611,21 @@ function UserTurn({ text, images, seenBy, rowRef, className }: { text: string; i
           {body}
           {refs.length > 0 && <RefChips refs={refs} />}
         </div>}
-        <div className="msg-actions user-actions"><CopyButton text={body || refs.join('\n')} /></div>
+        <div className="msg-actions user-actions">
+          <CopyButton text={body || refs.join('\n')} />
+          {onRewind && (
+            <button className="copy-btn" title="回退到这一步之前（同时恢复之后改过的文件，原话填回输入框）" onClick={onRewind}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M3 6.5h6.5a3.5 3.5 0 1 1 0 7H6M5.5 4 3 6.5 5.5 9" /></svg>
+              <span>回退</span>
+            </button>
+          )}
+          {onFork && (
+            <button className="copy-btn" title="从这一步之前分叉出新对话尝试别的方案（保留当前对话不变）" onClick={onFork}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><circle cx="4.5" cy="3.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><circle cx="11.5" cy="6.5" r="1.5" /><path d="M4.5 5v6M11.5 8c0 2-2 2.2-7 2.2" /></svg>
+              <span>分叉</span>
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

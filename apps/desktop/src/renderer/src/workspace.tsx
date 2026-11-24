@@ -5,6 +5,7 @@ import { Diff } from './pages.tsx';
 import { Masked, ServerIcon } from './servers.tsx';
 import { SqlBlock } from './databases.tsx';
 import { BrowserCard, HtmlCard } from './rich.tsx';
+import { PatchCard, QuestionHistoryCard } from './coding.tsx';
 import { isMac } from './platform.ts';
 
 // 在文件夹里干活：审批方式选择、执行过的命令、改过的文件（能查看、撤销）、改文件和执行命令的确认弹窗。数据库上执行的 SQL 见 databases.tsx。
@@ -155,7 +156,7 @@ function FileRow({ a, change, onView, onRevert }: {
   return (
     <div className={`file-row ${reverted ? 'reverted' : ''}`}>
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
-      <span className="file-verb">{a.isNew ? '新建' : '修改'}</span>
+      <span className="file-verb">{a.isDeleted ? '删除' : a.isNew ? '新建' : '修改'}</span>
       {a.server && <span className="cmd-server" title={`服务器 ${a.server} 上的文件${a.backup ? `；改之前备份在 ${a.backup}` : ''}`}><ServerIcon size={12} />{a.server}</span>}
       <code className="file-path" title={a.backup ? `${a.path}\n改之前备份在 ${a.backup}` : a.path}>{a.path}</code>
       <span className="file-stat"><span className="add">+{a.added}</span> <span className="del">−{a.removed}</span></span>
@@ -332,14 +333,18 @@ export function ActivityList({ items, changes, onView, onRevert, onAllowWrite }:
                     ? <ProcessCard key={a.id} a={a} />
                     : a.kind === 'subagent'
                       ? <SubagentCard key={a.id} a={a} />
-                      : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
+                      : a.kind === 'patch'
+                        ? <PatchCard key={a.id} a={a} changes={changes} onView={onView} onRevert={onRevert} />
+                        : a.kind === 'question'
+                          ? <QuestionHistoryCard key={a.id} a={a} />
+                          : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} />)}
     </div>
   );
 }
 
 /** 查看一个文件改了什么，可以直接撤销 */
 export function DiffDialog({ changeId, change, onClose, onRevert }: { changeId: number; change?: ChangeSummary; onClose: () => void; onRevert: () => void }) {
-  const [d, setD] = useState<{ path: string; diff: string; isNew: boolean } | null>(null);
+  const [d, setD] = useState<{ path: string; diff: string; isNew: boolean; isDeleted?: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { void api.changeDiff(changeId).then(setD).catch((e: Error) => setError(e.message)); }, [changeId]);
   return (
@@ -350,13 +355,13 @@ export function DiffDialog({ changeId, change, onClose, onRevert }: { changeId: 
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
           </div>
           <div>
-            <div className="dialog-title">{d?.isNew ? 'Kaze 新建了这个文件' : 'Kaze 改了这个文件'}</div>
+            <div className="dialog-title">{d?.isDeleted ? 'Kaze 删除了这个文件' : d?.isNew ? 'Kaze 新建了这个文件' : 'Kaze 改了这个文件'}</div>
             <div className="muted"><code>{d?.path ?? ''}</code></div>
           </div>
         </div>
         {error ? <div className="error">{error}</div> : d ? <Diff text={d.diff} /> : <div className="muted">加载中…</div>}
         <div className="dialog-foot">
-          <span className="muted small">{change?.reverted ? '这次改动已经撤销了' : change && !change.canRevert ? '这个文件之后又被改过，不能直接撤销' : d?.isNew ? '撤销会删掉这个文件' : '撤销会把文件恢复成改之前的样子'}</span>
+          <span className="muted small">{change?.reverted ? '这次改动已经撤销了' : change && !change.canRevert ? '这个文件之后又被改过，不能直接撤销' : d?.isDeleted ? '撤销会恢复这个被删掉的文件' : d?.isNew ? '撤销会删掉这个文件' : '撤销会把文件恢复成改之前的样子'}</span>
           <div className="dialog-actions">
             <button className="btn-outline" onClick={onClose}>关闭</button>
             {change && !change.reverted && <button className="btn-primary" disabled={!change.canRevert} onClick={onRevert}>撤销这次改动</button>}
@@ -387,7 +392,7 @@ export function ChangesDialog({ changes, onClose, onView, onRevert }: {
         <div className="changes-list">
           {changes.map((c) => (
             <div key={c.id} className={`file-row ${c.reverted ? 'reverted' : ''}`}>
-              <span className="file-verb">{c.isNew ? '新建' : '修改'}</span>
+              <span className="file-verb">{c.isDeleted ? '删除' : c.isNew ? '新建' : '修改'}</span>
               {c.server && <span className="cmd-server" title="服务器上的文件"><ServerIcon size={12} />服务器</span>}
               <code className="file-path" title={c.path}>{c.path}</code>
               <span className="file-stat"><span className="add">+{c.added}</span> <span className="del">−{c.removed}</span></span>

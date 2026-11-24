@@ -1,0 +1,243 @@
+// 单聊一等公民 Git 工作流：查询分支与未提交状态、生成完整 Diff、提交改动、以及创建/销毁独立分支 Worktree。
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { unifiedDiff } from '../vault/journal.ts';
+import { MAX_FILE_BYTES, toLf } from './workspace.ts';
+
+function git(cwd: string, args: string[], timeoutMs = 15_000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    execFile('git', args, { cwd, encoding: 'utf-8', timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      resolvePromise({ ok: !err, stdout: stdout ?? '', stderr: stderr ?? (err?.message ?? '') });
+    });
+  });
+}
+
+export type GitFileStatus = {
+  path: string;
+  status: 'M' | 'A' | 'D' | 'R' | '?';
+  staged: boolean;
+};
+
+export type GitStatusInfo = {
+  isRepo: boolean;
+  branch: string | null;
+  clean: boolean;
+  staged: number;
+  modified: number;
+  untracked: number;
+  ahead: number;
+  behind: number;
+  isWorktree: boolean;
+  repoRoot?: string;
+  files: GitFileStatus[];
+};
+
+/** 读取目录的 Git 分支、同步状态与变更文件清单 */
+export async function gitStatus(dir: string): Promise<GitStatusInfo> {
+  if (!dir || !existsSync(dir)) {
+    return { isRepo: false, branch: null, clean: true, staged: 0, modified: 0, untracked: 0, ahead: 0, behind: 0, isWorktree: false, files: [] };
+  }
+  const rev = await git(dir, ['rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir']);
+  if (!rev.ok) {
+    return { isRepo: false, branch: null, clean: true, staged: 0, modified: 0, untracked: 0, ahead: 0, behind: 0, isWorktree: false, files: [] };
+  }
+  const [topRaw, gitDirRaw, commonDirRaw] = toLf(rev.stdout).trim().split('\n');
+  const safeReal = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  const normCmp = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const repoRoot = topRaw ? safeReal(topRaw) : dir;
+  const absGitDir = safeReal(resolve(dir, gitDirRaw ?? '.git'));
+  const absCommonDir = safeReal(resolve(dir, commonDirRaw ?? '.git'));
+  const isWorktree = normCmp(absGitDir) !== normCmp(absCommonDir);
+
+  const st = await git(repoRoot, ['status', '--porcelain=v1', '-b', '-uall', '-z']);
+  if (!st.ok) {
+    return { isRepo: true, branch: null, clean: true, staged: 0, modified: 0, untracked: 0, ahead: 0, behind: 0, isWorktree, repoRoot, files: [] };
+  }
+
+  const tokens = st.stdout.split('\0');
+  let branch: string | null = null;
+  let ahead = 0;
+  let behind = 0;
+  const files: GitFileStatus[] = [];
+  let staged = 0;
+  let modified = 0;
+  let untracked = 0;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!t) continue;
+    if (i === 0 && t.startsWith('## ')) {
+      const headLine = t.slice(3).trim();
+      const aheadMatch = /ahead (\d+)/.exec(headLine);
+      const behindMatch = /behind (\d+)/.exec(headLine);
+      if (aheadMatch) ahead = Number(aheadMatch[1]);
+      if (behindMatch) behind = Number(behindMatch[1]);
+      const br = headLine.replace(/\s*\[.*\]$/, '').split('...')[0].trim();
+      branch = br.startsWith('No commits yet on ')
+        ? br.slice('No commits yet on '.length)
+        : br === 'HEAD (no branch)' ? 'HEAD' : br;
+      continue;
+    }
+    if (t.length < 4) continue;
+    const x = t[0];
+    const y = t[1];
+    const path = t.slice(3).replace(/\\/g, '/');
+    if (x === 'R' || x === 'C') i++; // 跳过重命名的原路径项
+    if (x === '?' && y === '?') {
+      untracked++;
+      files.push({ path, status: '?', staged: false });
+      continue;
+    }
+    const isStaged = x !== ' ' && x !== '?';
+    if (isStaged) staged++;
+    if (y !== ' ' && y !== '?') modified++;
+    const code: GitFileStatus['status'] =
+      x === 'D' || y === 'D' ? 'D' :
+      x === 'A' ? 'A' :
+      x === 'R' ? 'R' : 'M';
+    files.push({ path, status: code, staged: isStaged });
+  }
+
+  return {
+    isRepo: true,
+    branch,
+    clean: files.length === 0,
+    staged,
+    modified,
+    untracked,
+    ahead,
+    behind,
+    isWorktree,
+    repoRoot,
+    files: files.slice(0, 300),
+  };
+}
+
+const MAX_DIFF_CHARS = 180_000;
+
+/** 生成工作区（或指定文件）相对于 HEAD 的完整统一 Diff（含未追踪的新文本文件预览） */
+export async function gitDiff(dir: string, filePath?: string): Promise<string> {
+  const st = await gitStatus(dir);
+  if (!st.isRepo || !st.repoRoot) throw new Error('当前目录不是 Git 仓库');
+  const root = st.repoRoot;
+  const hasHead = (await git(root, ['rev-parse', '--verify', 'HEAD'])).ok;
+
+  const parts: string[] = [];
+  if (filePath) {
+    const target = st.files.find((f) => f.path === filePath);
+    if (target?.status === '?') {
+      const abs = join(root, filePath);
+      if (existsSync(abs) && statSync(abs).isFile() && statSync(abs).size <= MAX_FILE_BYTES) {
+        const body = toLf(readFileSync(abs, 'utf-8'));
+        parts.push(unifiedDiff(filePath, null, body));
+      }
+    } else {
+      const d = await git(root, hasHead ? ['diff', 'HEAD', '--', filePath] : ['diff', '--cached', '--', filePath]);
+      if (d.stdout.trim()) parts.push(toLf(d.stdout));
+      else {
+        const d2 = await git(root, ['diff', '--', filePath]);
+        if (d2.stdout.trim()) parts.push(toLf(d2.stdout));
+      }
+    }
+  } else {
+    const d = await git(root, hasHead ? ['diff', 'HEAD'] : ['diff', '--cached']);
+    if (d.stdout.trim()) parts.push(toLf(d.stdout));
+    if (!hasHead) {
+      const unstaged = await git(root, ['diff']);
+      if (unstaged.stdout.trim()) parts.push(toLf(unstaged.stdout));
+    }
+    for (const f of st.files.filter((x) => x.status === '?').slice(0, 20)) {
+      const abs = join(root, f.path);
+      try {
+        const s = statSync(abs);
+        if (s.isFile() && s.size <= 128 * 1024) {
+          const raw = readFileSync(abs);
+          if (!raw.subarray(0, 4000).includes(0)) {
+            parts.push(unifiedDiff(f.path, null, toLf(raw.toString('utf-8'))));
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  const joined = parts.join('\n');
+  return joined.length > MAX_DIFF_CHARS ? `${joined.slice(0, MAX_DIFF_CHARS)}\n…（Diff 过长已截断）` : joined;
+}
+
+/** 暂存并提交当前工作区改动到本地分支 */
+export async function gitCommit(dir: string, message: string, paths?: string[]): Promise<{ sha: string; branch: string | null; summary: string }> {
+  const msg = message.trim();
+  if (!msg) throw new Error('提交说明不能为空');
+  const st = await gitStatus(dir);
+  if (!st.isRepo || !st.repoRoot) throw new Error('当前目录不是 Git 仓库');
+  if (st.clean) throw new Error('当前没有未提交的改动');
+
+  const addArgs = paths?.length ? ['add', '--', ...paths] : ['add', '-A'];
+  const added = await git(st.repoRoot, addArgs);
+  if (!added.ok) throw new Error(`git add 失败：${added.stderr.trim() || added.stdout.trim()}`);
+
+  const committed = await git(st.repoRoot, ['commit', '-m', msg]);
+  if (!committed.ok) throw new Error(`git commit 失败：${committed.stderr.trim() || committed.stdout.trim()}`);
+
+  const shaRes = await git(st.repoRoot, ['rev-parse', '--short', 'HEAD']);
+  return {
+    sha: shaRes.stdout.trim() || '',
+    branch: st.branch,
+    summary: toLf(committed.stdout).trim().split('\n')[0] ?? msg,
+  };
+}
+
+/** 为新单聊会话创建独立分支的 Git Worktree（主仓库必须已有至少一次提交） */
+export async function createSessionWorktree(
+  dir: string,
+  baseDir: string,
+  requestedBranch?: string,
+): Promise<{ repoRoot: string; worktreePath: string; branch: string }> {
+  const top = await git(dir, ['rev-parse', '--show-toplevel']);
+  if (!top.ok || !top.stdout.trim()) throw new Error('该文件夹不是 Git 仓库，无法创建独立 Worktree');
+  const repoRoot = realpathSync(top.stdout.trim());
+  const head = await git(repoRoot, ['rev-parse', '--verify', 'HEAD']);
+  if (!head.ok) throw new Error('该 Git 仓库还没有初始提交（HEAD），请先提交一次后再创建 Worktree');
+
+  const shortId = randomUUID().slice(0, 6);
+  const cleanSlug = (requestedBranch ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9/_-]+/g, '-')
+    .replace(/^\/+|\/+$/g, '')
+    .slice(0, 40);
+  const branch = cleanSlug || `kaze/work-${shortId}`;
+  const wtDir = join(baseDir, `${branch.replace(/\//g, '-')}-${shortId}`);
+  mkdirSync(dirname(wtDir), { recursive: true });
+
+  // 若分支已存在则直接检出该分支，否则基于 HEAD 新建分支
+  const branchExists = (await git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok;
+  const args = branchExists
+    ? ['worktree', 'add', wtDir, branch]
+    : ['worktree', 'add', '-b', branch, wtDir, 'HEAD'];
+  const res = await git(repoRoot, args);
+  if (!res.ok) throw new Error(`创建 Worktree 失败：${res.stderr.trim() || res.stdout.trim()}`);
+
+  return { repoRoot, worktreePath: realpathSync(wtDir), branch };
+}
+
+/** 删除会话绑定的独立 Worktree（仅在目录位于 Kaze 管理的 worktrees 目录下时调用） */
+export async function removeSessionWorktree(worktreePath: string, managedRoot: string): Promise<void> {
+  if (!worktreePath || !existsSync(worktreePath)) return;
+  const realWt = realpathSync(worktreePath);
+  const realBase = existsSync(managedRoot) ? realpathSync(managedRoot) : resolve(managedRoot);
+  const normCmp = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  if (!normCmp(realWt).startsWith(normCmp(realBase))) return;
+
+  const common = await git(realWt, ['rev-parse', '--git-common-dir']);
+  const mainGitDir = common.ok && common.stdout.trim() ? resolve(realWt, common.stdout.trim()) : null;
+  const mainRepo = mainGitDir ? dirname(mainGitDir) : null;
+  if (mainRepo && existsSync(mainRepo)) {
+    const rm = await git(mainRepo, ['worktree', 'remove', '--force', realWt]);
+    if (rm.ok) return;
+    try { rmSync(realWt, { recursive: true, force: true }); } catch { /* ignore */ }
+    await git(mainRepo, ['worktree', 'prune']);
+  } else {
+    try { rmSync(realWt, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}

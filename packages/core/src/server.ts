@@ -28,6 +28,9 @@ import type { CustomProvider } from './config.ts';
 import { APPROVAL_MODES, type ApprovalMode } from './agent/approvals.ts';
 import { Workspace, WorkspaceError } from './workspace/workspace.ts';
 import { sandboxInfo } from './workspace/sandbox.ts';
+import { fastFind } from './workspace/search.ts';
+import { createSessionWorktree, gitCommit, gitDiff, gitStatus } from './workspace/git.ts';
+import type { Questions, QuestionAnswers } from './agent/questions.ts';
 import type { Changes } from './workspace/changes.ts';
 import { AGENT_TEMPLATES, AgentError, DEFAULT_AGENT, GROUP_TEMPLATES, ROLE_TEMPLATES, type Agents, type AgentInfo } from './agent/agents.ts';
 import { GroupError, isGroupId, noticePath, type GroupInfo, type GroupMode, type Groups } from './group/groups.ts';
@@ -55,11 +58,15 @@ export type AppDeps = {
   databases: Databases; dbClients: DbClients;
   browser?: BrowserManager;
   preview?: PreviewStore;
+  questions?: Questions;
+  dataDir?: string;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients, browser } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients, browser, questions, dataDir } = deps;
   const preview = deps.preview ?? new PreviewStore();
+  /** 工作区文件列表 5 秒短缓存，保证输入框敲 @ 模糊补全在毫秒级返回 */
+  const fileIndexCache = new Map<string, { at: number; files: string[] }>();
   /** 请求里带的 agent（查询参数或请求体）对应的记忆；没带或找不到就是 Kaze */
   const memoryFor = (id: string | null | undefined) => runtime.memoryOf(agents.resolve(id));
   const app = new Hono();
@@ -146,9 +153,9 @@ export function createApp(deps: AppDeps) {
       since: days > 0 ? Date.now() - days * 86_400_000 : undefined,
     }));
   });
-  // 新对话；带 workspace 就绑定这个文件夹（在文件夹里干活），带 server 就连着这台服务器，带 db 就连着这个数据库；memoryOff 是不带记忆的对话（群聊话题不支持）
+  // 新对话；带 workspace 就绑定这个文件夹（可选 worktree=true 在独立 Git Worktree 分支里隔离开发）
   app.post('/sessions', async (c) => {
-    type Body = { workspace?: string; agent?: string; server?: string; db?: string; memoryOff?: boolean };
+    type Body = { workspace?: string; agent?: string; server?: string; db?: string; memoryOff?: boolean; worktree?: boolean; branch?: string };
     const body = await c.req.json<Body>().catch(() => ({}) as Body);
     // 群聊的新话题：传了 workspace 就用传入的，否则默认绑定群的工作文件夹（文件夹不在了就不绑）
     const group = isGroupId(body.agent) ? groups.get(body.agent) : undefined;
@@ -183,7 +190,12 @@ export function createApp(deps: AppDeps) {
     }
     if (!body.workspace) return created(store.createSession(agent));
     try {
-      return created(store.createSession(agent, '新对话', new Workspace(body.workspace).root));
+      const root = new Workspace(body.workspace).root;
+      if (body.worktree && dataDir) {
+        const wt = await createSessionWorktree(root, join(dataDir, 'worktrees'), body.branch);
+        return created(store.createSession(agent, `分支 ${wt.branch}`.slice(0, 40), wt.worktreePath));
+      }
+      return created(store.createSession(agent, '新对话', root));
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);
     }
@@ -293,6 +305,123 @@ export function createApp(deps: AppDeps) {
     return c.json({ ok: true });
   });
 
+  // 单聊交互模式切换：chat（正常执行） / plan（只读规划）
+  app.put('/sessions/:id/mode', async (c) => {
+    const id = c.req.param('id');
+    const s = store.getSession(id);
+    if (!s) return c.json({ error: 'not found' }, 404);
+    if (s.parentId || groupChat.groupOf(id)) return c.json({ error: '群聊话题不支持单独切换规划模式' }, 400);
+    const { mode } = await c.req.json<{ mode: 'chat' | 'plan' }>();
+    if (mode !== 'chat' && mode !== 'plan') return c.json({ error: 'bad mode' }, 400);
+    store.setSessionMode(id, mode);
+    runtime.reload(id);
+    return c.json({ ok: true, interactionMode: mode });
+  });
+
+  // 按轮次一键回滚（同时回滚消息上下文与该轮之后的工作区文件改动）
+  app.post('/sessions/:id/rewind', async (c) => {
+    const id = c.req.param('id');
+    const s = store.getSession(id);
+    if (!s) return c.json({ error: 'not found' }, 404);
+    if (groupChat.groupOf(id)) return c.json({ error: '群聊话题暂不支持按轮次回退' }, 400);
+    const { seq } = await c.req.json<{ seq: number }>();
+    if (typeof seq !== 'number' || seq < 0) return c.json({ error: 'bad seq' }, 400);
+    try {
+      return c.json({ ok: true, ...runtime.rewind(id, seq) });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
+  // 从任意轮次之前分叉出新会话
+  app.post('/sessions/:id/fork', async (c) => {
+    const id = c.req.param('id');
+    const s = store.getSession(id);
+    if (!s) return c.json({ error: 'not found' }, 404);
+    if (groupChat.groupOf(id)) return c.json({ error: '群聊话题暂不支持分叉' }, 400);
+    const body = await c.req.json<{ beforeSeq?: number }>().catch(() => ({} as { beforeSeq?: number }));
+    try {
+      return c.json(store.forkSession(id, body.beforeSeq));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
+  // 工作文件夹文件模糊补全（供输入框敲 @ 毫秒级选文件）
+  app.get('/sessions/:id/files', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ files: [] });
+    let ws: Workspace;
+    try {
+      ws = new Workspace(s.workspace);
+    } catch {
+      return c.json({ files: [] });
+    }
+    const rawQ = (c.req.query('q') ?? '').trim().replace(/^@+/, '');
+    const [pathQuery, rangeSuffix] = rawQ.includes(':') ? [rawQ.slice(0, rawQ.indexOf(':')), rawQ.slice(rawQ.indexOf(':'))] : [rawQ, ''];
+    const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 20), 1), 50);
+
+    let cached = fileIndexCache.get(ws.root);
+    if (!cached || Date.now() - cached.at > 5_000) {
+      const found = await fastFind(ws, '*', '', 2_500);
+      cached = { at: Date.now(), files: found.files };
+      fileIndexCache.set(ws.root, cached);
+    }
+
+    const q = pathQuery.toLowerCase();
+    const scored: { path: string; score: number }[] = [];
+    for (const f of cached.files) {
+      if (!q) {
+        scored.push({ path: f, score: 100 - f.split('/').length });
+        continue;
+      }
+      const lower = f.toLowerCase();
+      const base = lower.split('/').pop() ?? lower;
+      if (base === q) scored.push({ path: f, score: 1000 });
+      else if (base.startsWith(q)) scored.push({ path: f, score: 800 - base.length });
+      else if (base.includes(q)) scored.push({ path: f, score: 600 - base.length });
+      else if (lower.includes(q)) scored.push({ path: f, score: 400 - lower.length });
+      else {
+        // 轻量字符子序列模糊匹配（如 @ wksptl -> workspace/tools.ts）
+        let qi = 0;
+        for (let i = 0; i < lower.length && qi < q.length; i++) {
+          if (lower[i] === q[qi]) qi++;
+        }
+        if (qi === q.length) scored.push({ path: f, score: 200 - lower.length });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+    return c.json({
+      files: scored.slice(0, limit).map((x) => `${x.path}${rangeSuffix}`),
+    });
+  });
+
+  // 单聊 Git 状态、完整 Diff 与提交
+  app.get('/sessions/:id/git', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ isRepo: false, branch: null, clean: true, staged: 0, modified: 0, untracked: 0, ahead: 0, behind: 0, isWorktree: false, files: [] });
+    return c.json(await gitStatus(s.workspace));
+  });
+  app.get('/sessions/:id/git/diff', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    try {
+      return c.json({ diff: await gitDiff(s.workspace, c.req.query('path') || undefined) });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/sessions/:id/git/commit', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    const body = await c.req.json<{ message: string; paths?: string[] }>();
+    try {
+      return c.json(await gitCommit(s.workspace, body.message ?? '', body.paths));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
   // ---------- 工作文件夹里改过的文件 ----------
   // 群聊话题：合并每个成员改过的文件，标上是谁改的
   app.get('/sessions/:id/changes', (c) => {
@@ -355,6 +484,22 @@ export function createApp(deps: AppDeps) {
       }
       await queue;
     });
+  });
+
+  // 运行中插话纠偏（steer）与消息排队（queue）
+  app.post('/sessions/:id/steer', async (c) => {
+    const id = c.req.param('id');
+    if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);
+    if (groupChat.groupOf(id)) return c.json({ error: '群聊话题不支持运行中插话' }, 400);
+    const body = await c.req.json<{ text: string; mode?: 'steer' | 'queue'; images?: { data: string; mimeType: string }[] }>();
+    const text = body.text ?? '';
+    const images = (Array.isArray(body.images) ? body.images : []).slice(0, 10)
+      .filter((i) => typeof i?.data === 'string' && /^image\/(jpeg|png|webp|gif)$/.test(i.mimeType) && i.data.length < 14_000_000)
+      .map((i) => ({ type: 'image' as const, data: i.data, mimeType: i.mimeType }));
+    if (!text.trim() && !images.length) return c.json({ error: 'empty' }, 400);
+    const mode = body.mode === 'queue' ? 'queue' : 'steer';
+    const accepted = runtime.steer(id, text, mode, images);
+    return c.json({ ok: accepted, idle: !accepted, mode });
   });
 
   // 停止正在回答的这一轮。回答的事件流不断开，停下来的命令、最后的用量照常发回去
@@ -696,7 +841,15 @@ export function createApp(deps: AppDeps) {
     return c.json(memoryFor(c.req.query('agent')).day(day));
   });
 
-  // ---------- 工具审批 ----------
+  // ---------- 工具审批与结构化提问确认 ----------
+  app.post('/questions/:id', async (c) => {
+    const body = await c.req.json<{ answers?: QuestionAnswers | null }>().catch(() => ({ answers: null }));
+    if (!questions?.answer(c.req.param('id'), body.answers ?? null)) {
+      return c.json({ error: '这个提问已经失效' }, 404);
+    }
+    return c.json({ ok: true });
+  });
+
   app.post('/approvals/:id', async (c) => {
     const { approve, remember, confirm } = await c.req.json<{ approve: boolean; remember?: boolean; confirm?: string }>();
     const r = approvals.answer(c.req.param('id'), approve, remember, confirm);

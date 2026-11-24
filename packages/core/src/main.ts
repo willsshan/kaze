@@ -31,6 +31,8 @@ import { DbClients } from './databases/client.ts';
 import { BrowserManager } from './browser/browser.ts';
 import { PreviewStore } from './rich/preview.ts';
 import { ProcessManager } from './workspace/processes.ts';
+import { LspManager } from './workspace/lsp.ts';
+import { Questions } from './agent/questions.ts';
 
 export type CoreInfo = { port: number; token: string; dataDir: string; pid: number };
 /** 要弹的系统通知。Core 自己弹不了，交给桌面端（Electron 主进程）去弹 */
@@ -99,16 +101,18 @@ export function startCore(opts: CoreOptions = {}): Promise<CoreInfo> {
   const browser = new BrowserManager(dir, () => config.get().browser);
   const preview = new PreviewStore();
   const processes = new ProcessManager({ spillDir: join(dir, 'command-logs') });
-  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, memory, agents, groups, skills, mcp, schedules: scheduler, changes, servers, ssh, databases, dbClients, browser, processes, todos, vision: new Vision(store.db, gateway), dataDir: dir, onTurnEnd: (id) => background.touch(id) });
+  const lsp = new LspManager();
+  const questions = new Questions();
+  runtime = new Runtime({ gateway, store, config, notes, journal, approvals, questions, memory, agents, groups, skills, mcp, schedules: scheduler, changes, servers, ssh, databases, dbClients, browser, processes, lsp, todos, vision: new Vision(store.db, gateway), dataDir: dir, onTurnEnd: (id) => background.touch(id) });
   mcp.start();
   scheduler.start();
   todoReminders.start();
-  for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => { processes.stopAll(); dbClients.closeAll(); void Promise.allSettled([browser.close(), mcp.close()]).finally(() => process.exit(0)); });
+  for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => { processes.stopAll(); lsp.stopAll(); dbClients.closeAll(); void Promise.allSettled([browser.close(), mcp.close()]).finally(() => process.exit(0)); });
   const token = process.env.KAZE_CORE_TOKEN ?? randomBytes(24).toString('hex');
   const groupChat = new GroupChat({ store, runtime, groups, agents, gateway, notes, journal, skills, onRoundEnd: (id) => background.touch(id) });
   // 首次启动预置开箱即用的「代码团队」（小架/小前/小后/小测/小审）及各自专属技能
   groupChat.ensurePresetCodingTeam();
-  const app = createApp({ token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients, browser, preview });
+  const app = createApp({ token, store, runtime, config, notes, journal, approvals, questions, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients, browser, preview, dataDir: dir });
   return new Promise((resolve) => {
     serve({ fetch: app.fetch, hostname: '127.0.0.1', port: Number(process.env.KAZE_CORE_PORT ?? 0) }, (addr) => {
       const info = { port: addr.port, token, dataDir: dir, pid: process.pid };

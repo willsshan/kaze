@@ -1,6 +1,6 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
-export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, SandboxConfig, SandboxInfo, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
+import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, GitFileStatus, GitStatusInfo, QuestionAnswers, QuestionEvent, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, UserQuestion, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, GitFileStatus, GitStatusInfo, QuestionAnswers, QuestionEvent, UserQuestion, SandboxConfig, SandboxInfo, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
 /** 服务器：busy 表示有对话正在改它 */
@@ -111,7 +111,8 @@ const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path
 
 export const api = {
   sessions: (agent: string) => json<Session[]>(`/sessions?agent=${encodeURIComponent(agent)}`),
-  createSession: (agent: string, workspace?: string, server?: string, db?: string) => json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}), ...(server ? { server } : {}), ...(db ? { db } : {}) }) }),
+  createSession: (agent: string, workspace?: string, server?: string, db?: string, opts?: { worktree?: boolean; branch?: string }) =>
+    json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}), ...(server ? { server } : {}), ...(db ? { db } : {}), ...(opts?.worktree ? { worktree: true } : {}), ...(opts?.branch ? { branch: opts.branch } : {}) }) }),
   // 服务器
   servers: () => json<Server[]>('/servers'),
   sshHosts: () => json<SshTarget[]>('/servers/ssh-hosts'),
@@ -157,8 +158,15 @@ export const api = {
   setSessionMemory: (id: string, off: boolean) => json<{ ok: boolean; memoryOff: boolean }>(`/sessions/${id}/memory`, { method: 'PUT', body: JSON.stringify({ off }) }),
   renameSession: (id: string, title: string) => json<{ ok: boolean; title: string }>(`/sessions/${id}/title`, { method: 'PUT', body: JSON.stringify({ title }) }),
   setApproval: (id: string, mode: ApprovalMode) => json<{ ok: boolean }>(`/sessions/${id}/approval`, { method: 'PUT', body: JSON.stringify({ mode }) }),
+  setSessionMode: (id: string, mode: 'chat' | 'plan') => json<{ ok: boolean; interactionMode: 'chat' | 'plan' }>(`/sessions/${id}/mode`, { method: 'PUT', body: JSON.stringify({ mode }) }),
+  rewindSession: (id: string, seq: number) => json<{ ok: boolean; restoredText: string; revertedFiles: number; skippedFiles: string[] }>(`/sessions/${id}/rewind`, { method: 'POST', body: JSON.stringify({ seq }) }),
+  forkSession: (id: string, beforeSeq?: number) => json<{ session: Session; draftText: string }>(`/sessions/${id}/fork`, { method: 'POST', body: JSON.stringify({ ...(beforeSeq != null ? { beforeSeq } : {}) }) }),
+  workspaceFiles: (id: string, q = '', limit = 20) => json<{ files: string[] }>(`/sessions/${id}/files?${new URLSearchParams({ q, limit: String(limit) })}`),
+  gitStatus: (id: string) => json<GitStatusInfo>(`/sessions/${id}/git`),
+  gitDiff: (id: string, path?: string) => json<{ diff: string }>(`/sessions/${id}/git/diff${path ? `?${new URLSearchParams({ path })}` : ''}`),
+  gitCommit: (id: string, message: string, paths?: string[]) => json<{ sha: string; branch: string | null; summary: string }>(`/sessions/${id}/git/commit`, { method: 'POST', body: JSON.stringify({ message, ...(paths ? { paths } : {}) }) }),
   changes: (id: string) => json<ChangeSummary[]>(`/sessions/${id}/changes`),
-  changeDiff: (id: number) => json<{ path: string; diff: string; isNew: boolean }>(`/changes/${id}`),
+  changeDiff: (id: number) => json<{ path: string; diff: string; isNew: boolean; isDeleted?: boolean }>(`/changes/${id}`),
   revertChange: (id: number) => json<ChangeSummary>(`/changes/${id}/revert`, { method: 'POST' }),
   session: (id: string) => json<SessionDetail>(`/sessions/${id}`),
   messages: (id: string) => json<DisplayMessage[]>(`/sessions/${id}/messages`),
@@ -228,11 +236,16 @@ export const api = {
   /** confirm：红线操作时用户输入的服务器名 */
   answerApproval: (id: string, approve: boolean, remember: boolean, confirm?: string) =>
     json<{ ok: boolean }>(`/approvals/${id}`, { method: 'POST', body: JSON.stringify({ approve, remember, ...(confirm !== undefined ? { confirm } : {}) }) }),
+  answerQuestion: (id: string, answers: QuestionAnswers | null) =>
+    json<{ ok: boolean }>(`/questions/${id}`, { method: 'POST', body: JSON.stringify({ answers }) }),
 
   /** 流式对话：逐条回调事件，直到 done。返回的 abort 用来中途停止。 */
   chat(id: string, text: string, onEvent: (e: ChatEvent) => void, images: { data: string; mimeType: string }[] = []): { done: Promise<void>; abort: () => void } {
     return sse(`/sessions/${id}/chat`, { text, ...(images.length ? { images } : {}) }, onEvent);
   },
+  /** 运行中插话纠偏（steer）或消息排队（queue） */
+  steer: (id: string, text: string, mode: 'steer' | 'queue' = 'steer', images: { data: string; mimeType: string }[] = []) =>
+    json<{ ok: boolean; idle?: boolean; mode: 'steer' | 'queue' }>(`/sessions/${id}/steer`, { method: 'POST', body: JSON.stringify({ text, mode, ...(images.length ? { images } : {}) }) }),
   /** 停止这个对话正在回答的一轮 */
   stop: (id: string) => json<{ ok: boolean }>(`/sessions/${id}/stop`, { method: 'POST' }),
   /** 群聊接力到上限后继续 */

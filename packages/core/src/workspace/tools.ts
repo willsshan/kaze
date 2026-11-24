@@ -1,11 +1,11 @@
-// 看文件、改文件、执行命令与管理后台进程的工具：对话绑定了工作文件夹时限定在文件夹里，没绑定时用整台电脑。
-// 浏览、找文件、搜内容、读（Word、PDF、Excel 转成文字读）、改（支持多处原子替换与快速语法诊断）、执行命令（支持超长落盘与 OS 沙箱）、管理后台常驻进程。
-// 改文件和执行命令先过审批（由审批方式决定问不问），改过的文件记进 workspace_changes，可以撤销。
+// 看文件、改文件、跨文件补丁、删移文件、语义类型诊断、执行命令与管理后台进程的工具：
+// 对话绑定了工作文件夹时限定在文件夹里，没绑定时用整台电脑。
+// 改文件和执行命令先过审批（由审批方式决定问不问），改过/删除/移动的文件全部记进 workspace_changes，可以一键撤销或按轮次回退。
 import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import { sha256, unifiedDiff } from '../vault/journal.ts';
 import type { ApprovalRequest } from '../agent/approvals.ts';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { WorkspaceError, type Workspace } from './workspace.ts';
 import { DOCUMENT_EXT, readDocument } from './documents.ts';
 import { countDiff, type Changes } from './changes.ts';
@@ -14,55 +14,43 @@ import { fastFind, fastGrep } from './search.ts';
 import { quickDiagnose } from './diagnostics.ts';
 import { sandboxInfo, type SandboxOptions } from './sandbox.ts';
 import type { ProcessManager } from './processes.ts';
+import type { LspManager } from './lsp.ts';
+import { parseCodexPatch, planPatchOperations, type PatchOperation } from './patch.ts';
+import { discoverSubdirRules } from './rules.ts';
+import { runPostEditHooks } from './hooks.ts';
 
-/** 界面上显示的一步：执行的命令（带输出）、后台进程、改过的文件、只读子 Agent 等 */
+/** 界面上显示的一步：执行的命令、后台进程、改过的文件、多文件补丁、只读子 Agent、结构化问答等 */
 export type Activity =
   | { kind: 'command'; id: string; command: string; output: string; exitCode: number | null;
-      /** blocked：Kaze 按规则拦下，没有执行（服务器「只看」、碰私钥之类） */
       status: 'running' | 'done' | 'failed' | 'timeout' | 'stopped' | 'denied' | 'blocked'; cwd?: string; durationMs?: number;
-      /** 「替我审批」没问用户就放行了：理由 */
       auto?: string;
-      /** 在哪台服务器上执行的（服务器名）；电脑上的命令没有 */
       server?: string;
-      /** 只看的命令，没问用户直接执行 */
       readOnly?: boolean;
-      /** 拦下的原因，或者其他要显示的一句话（比如输出里打了几处码） */
       note?: string;
-      /** 为什么拦下：服务器是「只看」/ 碰了私钥、密码文件 / 别的对话正在改这台服务器 */
       blocked?: 'readonly' | 'secret' | 'busy';
-      /** 本次命令是否在 OS 级沙箱内运行 */
       sandboxed?: boolean;
-      /** 超长输出自动落盘的完整日志路径 */
       spillPath?: string }
-  | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean;
-      /** 改的是哪台服务器上的文件（服务器名）；backup：改之前备份到了哪里 */
+  | { kind: 'file'; id: string; path: string; changeId: number; added: number; removed: number; isNew: boolean; isDeleted?: boolean;
       server?: string; backup?: string }
-  /**
-   * 在电脑和服务器之间传文件：upload 把电脑上的文件传上去，download 把服务器上的文件下载到电脑。
-   */
+  | { kind: 'patch'; id: string; files: { path: string; changeId: number; action: 'add' | 'update' | 'delete'; added: number; removed: number }[] }
   | { kind: 'transfer'; direction: 'upload' | 'download'; id: string; server: string; local: string; localShow: string; remote: string; size: number | null; sent: number;
       status: 'running' | 'done' | 'failed' | 'stopped' | 'denied' | 'blocked'; durationMs?: number; backup?: string; note?: string; blocked?: 'readonly' | 'busy' }
-  /** 模型列的步骤清单（todo_write）：一轮里只显示最新的那份 */
   | { kind: 'todo'; id: string; items: TodoItem[] }
-  /** 在数据库上执行的一条 SQL */
   | { kind: 'sql'; id: string; database: string; env: 'prod' | 'test'; sql: string;
       status: 'done' | 'failed' | 'timeout' | 'stopped' | 'denied' | 'blocked' | 'skipped';
       readOnly?: boolean; auto?: string; note?: string; error?: string; blocked?: 'readonly';
       columns?: string[]; rows?: (string | null)[][]; total?: number; truncated?: boolean;
       affected?: number | null; durationMs?: number }
-  /** 富交互 HTML / 图表预览卡片（render_html） */
   | { kind: 'html'; id: string; title: string; html: string; height?: number }
-  /** 浏览器操作与截图记录（Browser Use） */
   | { kind: 'browser'; id: string; action: string; url: string; title?: string;
       status: 'done' | 'failed' | 'denied'; steps?: string[]; note?: string;
       screenshot?: string; durationMs?: number }
-  /** 后台常驻进程（start_background / stop_process） */
   | { kind: 'process'; id: string; procId: string; command: string; cwd?: string;
       status: 'running' | 'exited' | 'stopped' | 'denied'; exitCode?: number | null;
       urls?: string[]; output?: string; sandboxed?: boolean; logPath?: string }
-  /** 单会话只读子 Agent（spawn_subagent：只读调研 / 独立审查） */
   | { kind: 'subagent'; id: string; mode: 'explore' | 'review'; task: string;
-      status: 'done' | 'failed'; toolsCount: number; durationMs: number; summary: string };
+      status: 'done' | 'failed'; toolsCount: number; durationMs: number; summary: string }
+  | { kind: 'question'; id: string; items: { question: string; answer: string }[]; skipped?: boolean };
 
 export type TodoItem = { content: string; status: 'pending' | 'in_progress' | 'completed' };
 
@@ -81,8 +69,14 @@ export type WorkspaceToolContext = {
   sandbox?: SandboxOptions;
   /** 后台常驻进程管理器 */
   processes?: ProcessManager;
+  /** 跨文件语义类型诊断管理器 */
+  lsp?: LspManager;
   /** 本会话已读文件的内容哈希（用于 edit_file 防止覆盖外部修改） */
   readHashes?: Map<string, string>;
+  /** 本会话已注入过子目录规范（AGENTS.md / CLAUDE.md）的目录集合 */
+  seenRuleDirs?: Set<string>;
+  /** 本轮有文件被修改/新建/删除时触发（供 preStop Hook 判断是否需要跑门禁） */
+  onFilesMutated?: () => void;
 };
 
 const READ_LINES = 2_000;
@@ -90,7 +84,6 @@ const READ_CHARS = 60_000;
 const LONG_LINE = 2_000;
 const DEFAULT_TIMEOUT = 120;
 const MAX_TIMEOUT = 600;
-/** 界面上的命令输出只留最后这么多 */
 const UI_OUTPUT = 20_000;
 const READ_ONLY_DOC = 'Word、PDF、Excel 只能读、不能直接改（改了格式会坏）。可以把整理好的内容写成新的 .md 或 .csv 文件，或者告诉用户怎么改';
 
@@ -102,6 +95,24 @@ function tool<P extends TSchema>(def: {
   execute: (params: Static<P>, signal: AbortSignal | undefined, id: string, onUpdate?: AgentToolUpdateCallback<unknown>) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
   return { ...def, executionMode: def.executionMode ?? 'sequential', execute: (id, params, signal, onUpdate) => def.execute(params, signal, id, onUpdate) };
+}
+
+/** 解析路径末尾附带的行号区间，例如 src/app.ts:20-50、src/app.ts:20 或 src/app.ts#L20-L50（避开 Windows 盘符 C:\） */
+export function parsePathWithRange(raw: string): { path: string; offset?: number; limit?: number } {
+  const trimmed = (raw ?? '').trim();
+  const hash = /^(.*?)#L(\d+)(?:-L?(\d+))?$/i.exec(trimmed);
+  if (hash && hash[1]) {
+    const start = Math.max(1, Number(hash[2]));
+    const end = hash[3] ? Math.max(start, Number(hash[3])) : start + 80;
+    return { path: hash[1], offset: start, limit: end - start + 1 };
+  }
+  const colon = /^(.*?):(\d+)(?:-(\d+))?$/.exec(trimmed);
+  if (colon && colon[1] && !/^[A-Za-z]$/.test(colon[1])) {
+    const start = Math.max(1, Number(colon[2]));
+    const end = colon[3] ? Math.max(start, Number(colon[3])) : start + 80;
+    return { path: colon[1], offset: start, limit: end - start + 1 };
+  }
+  return { path: trimmed };
 }
 
 /** 读到的文件交给模型：每行前面带行号，从 offset 行开始最多 limit 行，太长的行和太多的字截掉 */
@@ -124,10 +135,7 @@ export function numberLines(f: { rel: string; text: string }, offset?: number, l
   return (out.join('\n') || '（空文件）') + rest;
 }
 
-/** 换行跟原文件一致：原来是 CRLF 就写回 CRLF */
 const withEol = (t: string, crlf: boolean) => (crlf ? t.replace(/\r?\n/g, '\r\n') : t);
-
-/** 去除行尾空格/制表符，用于保守容错匹配（仅在精确匹配找不到时启用，且依然要求匹配唯一） */
 const rtrimLine = (s: string) => s.replace(/[ \t]+$/, '');
 
 /** 在文本中应用单次替换：优先精确匹配，失败时仅做行尾空白容错匹配 */
@@ -148,7 +156,6 @@ export function applyHunk(source: string, oldRaw: string, newRaw: string, replac
     throw new WorkspaceError(`old_text 在 ${rel} 里出现了 ${exact} 次，多带几行上下文让它唯一，或者设 replace_all`);
   }
 
-  // 保守容错：仅忽略每行末尾的空格/制表符重新按行匹配（不改变缩进，不放宽字符）
   const srcLines = source.split('\n');
   const oldLines = oldText.split('\n');
   const oldNorm = oldLines.map(rtrimLine);
@@ -187,9 +194,53 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
   const PATH = pc ? '文件路径：~/…、绝对路径，或相对主目录的路径' : '相对工作文件夹的路径';
   const DIR = pc ? '目录：~/…、绝对路径，或相对主目录的路径；不填是主目录（范围很大，尽量指定）' : '相对工作文件夹的子目录，不填是根目录';
   const readHashes = ctx.readHashes ?? new Map<string, string>();
+  const seenRuleDirs = ctx.seenRuleDirs ?? new Set<string>();
   const sbAvailable = !!(ctx.sandbox && sandboxInfo().available);
 
-  /** 改文件的公共部分：审批 → 写入 → 记改动 → 更新哈希 → 快速语法诊断 */
+  /** 对刚写入的文件运行 postEdit Hooks + 语法检查 + 语义类型诊断 */
+  const postWriteChecks = async (written: { rel: string; abs: string }[], signal?: AbortSignal): Promise<string> => {
+    if (!written.length) return '';
+    const notes: string[] = [];
+    const hookRes = await runPostEditHooks(ws, written.map((w) => w.rel), {
+      confirm: ctx.confirm,
+      sandbox: ctx.sandbox,
+      spillDir: ctx.spillDir,
+      signal,
+    });
+    if (hookRes.notes.length) notes.push(...hookRes.notes);
+
+    const latestFiles: { rel: string; abs: string; content: string }[] = [];
+    for (const w of written) {
+      if (!existsSync(w.abs)) continue;
+      try {
+        const disk = readFileSync(w.abs, 'utf-8');
+        readHashes.set(w.abs, sha256(disk));
+        latestFiles.push({ rel: w.rel, abs: w.abs, content: disk });
+      } catch { /* ignore */ }
+    }
+
+    for (const f of latestFiles) {
+      const diag = await quickDiagnose(f.abs, f.content);
+      if (!diag.ok && diag.error) {
+        notes.push(`⚠️ ${f.rel} 快速语法检查（${diag.tool}）发现问题：\n${diag.error}`);
+      }
+    }
+
+    if (ctx.lsp && !pc) {
+      const sem = await ctx.lsp.checkFiles(
+        ws.root,
+        latestFiles.map((f) => ({ absPath: f.abs, content: f.content })),
+        { sandbox: ctx.sandbox },
+      );
+      if (sem.diagnostics.length) {
+        const lines = sem.diagnostics.slice(0, 10).map((d) => `  - ${d.file}:${d.line}:${d.col} TS${d.code}: ${d.message}`);
+        notes.push(`⚠️ TypeScript 类型检查发现 ${sem.diagnostics.length} 处错误：\n${lines.join('\n')}`);
+      }
+    }
+    return notes.length ? `\n${notes.join('\n')}\n请立即检查并修复。` : '';
+  };
+
+  /** 改/写单文件的公共部分：审批 → 写入 → 记改动 → Hooks & 诊断 */
   const save = async (
     id: string, rel: string, abs: string, before: string | null, after: string, summary: string, signal?: AbortSignal, extraNote?: string,
   ): Promise<AgentToolResult<unknown>> => {
@@ -201,14 +252,12 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     if (!ok) return text(`用户没有同意修改 ${rel}，这次没有改。停下来告诉用户你本来打算怎么改，不要换别的办法绕过去。`, { approved: false });
     ws.writeRaw(abs, after);
     readHashes.set(abs, sha256(after));
+    ctx.onFilesMutated?.();
     const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: rel, before, after });
     const { added, removed } = countDiff(diff);
     const activity: Activity = { kind: 'file', id, path: rel, changeId, added, removed, isNew: before === null };
-    const diag = await quickDiagnose(abs, after);
-    const diagWarn = !diag.ok && diag.error
-      ? `\n⚠️ 快速语法检查（${diag.tool}）发现问题：\n${diag.error}\n请立即检查并修复。`
-      : '';
-    return text(`已${before === null ? '新建' : '修改'} ${rel}（+${added} −${removed}）。${extraNote ? `${extraNote}` : ''}用户可以在界面上撤销这次改动。${diagWarn}`, { activity });
+    const warn = await postWriteChecks([{ rel, abs }], signal);
+    return text(`已${before === null ? '新建' : '修改'} ${rel}（+${added} −${removed}）。${extraNote ?? ''}用户可以在界面上撤销这次改动。${warn}`, { activity });
   };
 
   const tools: AgentTool<any>[] = [
@@ -223,7 +272,10 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         dir: Type.Optional(Type.String({ description: DIR })),
         depth: Type.Optional(Type.Number({ description: '往下看几层，默认 2，最多 6' })),
       }),
-      execute: async ({ dir, depth }) => text(ws.list(dir ?? '', depth ?? 2)),
+      execute: async ({ dir, depth }) => {
+        const sub = dir ? discoverSubdirRules(ws, dir, seenRuleDirs, true) : '';
+        return text(ws.list(dir ?? '', depth ?? 2) + sub);
+      },
     }),
     tool({
       name: 'find_files',
@@ -273,28 +325,33 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       label: '读文件',
       executionMode: 'parallel',
       description:
-        `读${PLACE}的文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读，一次最多 ${READ_LINES} 行。` +
-        'Word（.docx）、PDF、Excel（.xlsx / .xls / .ods）也能读，会转成文字：Word 保留标题、列表和表格，PDF 按页分开，Excel 每个工作表一节、每行逗号分隔。这些格式只能读、不能改。',
+        `读${PLACE}的文件，每行前面带行号（行号不是文件内容）。支持在路径末尾带 :起始-结束（如 src/a.ts:20-60），也支持用 offset / limit 分段读，一次最多 ${READ_LINES} 行。` +
+        'Word（.docx）、PDF、Excel（.xlsx / .xls / .ods）也能读，会转成文字，只能读、不能改。',
       parameters: Type.Object({
-        path: Type.String({ description: PATH }),
+        path: Type.String({ description: `${PATH}（可选带 :20-60 行段）` }),
         offset: Type.Optional(Type.Number({ description: '从第几行开始（从 1 数），默认 1' })),
         limit: Type.Optional(Type.Number({ description: `读多少行，默认 ${READ_LINES}` })),
       }),
       execute: async ({ path, offset, limit }) => {
+        const parsed = existsSync(path) ? { path } : parsePathWithRange(path);
+        const cleanPath = parsed.path;
+        const effOffset = offset ?? parsed.offset;
+        const effLimit = limit ?? parsed.limit;
         let target: { abs: string; rel: string };
         try {
-          target = ws.resolve(path);
+          target = ws.resolve(cleanPath);
         } catch (e) {
-          const outside = ctx.readOutside?.(path);
+          const outside = ctx.readOutside?.(cleanPath);
           if (!outside) throw e;
           target = outside;
         }
         let f: { rel: string; text: string; abs?: string; raw?: string } | null;
-        if (DOCUMENT_EXT.test(path)) f = existsSync(target.abs) ? { rel: target.rel, text: await readDocument(target.abs) } : null;
-        else f = ws.read(path, target);
-        if (!f) throw new WorkspaceError(`没有这个文件：${path}`);
+        if (DOCUMENT_EXT.test(cleanPath)) f = existsSync(target.abs) ? { rel: target.rel, text: await readDocument(target.abs) } : null;
+        else f = ws.read(cleanPath, target);
+        if (!f) throw new WorkspaceError(`没有这个文件：${cleanPath}`);
         if (f.abs && f.raw !== undefined) readHashes.set(f.abs, sha256(f.raw));
-        return text(numberLines(f, offset, limit));
+        const subRules = discoverSubdirRules(ws, f.rel, seenRuleDirs, false);
+        return text(numberLines(f, effOffset, effLimit) + subRules);
       },
     }),
     tool({
@@ -303,7 +360,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       description:
         `修改${PLACE}的文件：支持单处替换（old_text + new_text），也支持用 edits 数组在同一个文件里一次原子替换多处（全部命中才写入）。` +
         'old_text 要从文件里原样复制（不带行号），而且在文件里只出现一次——不唯一就多带几行上下文，要全部替换就设 replace_all。改之前先用 read_file 读过（若文件在读后被外部改过会拒绝写入以防覆盖）。' +
-        '改完后会对 .json/.ts/.js/.py 自动做快速语法检查。' +
+        '改完后会自动运行语法与 TypeScript 类型诊断。跨多个文件同时增删改移时可用 apply_patch。' +
         `${pc ? '每次都会先请用户确认。' : ''}`,
       parameters: Type.Object({
         path: Type.String({ description: PATH }),
@@ -355,7 +412,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     tool({
       name: 'write_file',
       label: '写文件',
-      description: `新建文件，或者用新内容整篇覆盖已有文件（需要的上层目录会自动建好），写完后会对 .json/.ts/.js/.py 自动做快速语法检查。只改一部分时用 edit_file。${pc ? '每次都会先请用户确认。' : ''}`,
+      description: `新建文件，或者用新内容整篇覆盖已有文件（需要的上层目录会自动建好），写完后会自动做语法与类型诊断。只改一部分时用 edit_file。${pc ? '每次都会先请用户确认。' : ''}`,
       parameters: Type.Object({
         path: Type.String({ description: PATH }),
         content: Type.String({ description: '文件的完整内容' }),
@@ -366,6 +423,141 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         const f = ws.read(path);
         const after = withEol(content.replace(/\r\n?/g, '\n'), f?.crlf ?? false);
         return save(id, rel, abs, f?.raw ?? null, after, `${f ? '重写' : '新建'} ${rel}`, signal);
+      },
+    }),
+    tool({
+      name: 'delete_file',
+      label: '删除文件',
+      description: `删除${PLACE}的一个文本文件（记入改动记录，用户可在界面上一键撤销恢复，无需调 rm 命令）。`,
+      parameters: Type.Object({
+        path: Type.String({ description: PATH }),
+      }),
+      execute: async ({ path }, signal, id) => {
+        if (DOCUMENT_EXT.test(path)) throw new WorkspaceError(READ_ONLY_DOC);
+        const f = ws.read(path);
+        if (!f) throw new WorkspaceError(`没有这个文件：${path}`);
+        const blocked = ctx.protect?.(f.abs);
+        if (blocked) return text(blocked);
+        const diff = unifiedDiff(f.rel, f.raw, null);
+        const ok = await ctx.confirm({ kind: 'file_write', path: f.rel, summary: `删除 ${f.rel}`, diff, isNew: false, outside: pc }, signal);
+        if (!ok) return text(`用户没有同意删除 ${f.rel}。停下来说明原因，不要用命令绕过。`, { approved: false });
+        unlinkSync(f.abs);
+        readHashes.delete(f.abs);
+        ctx.onFilesMutated?.();
+        const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: f.rel, before: f.raw, after: null });
+        const { removed } = countDiff(diff);
+        const activity: Activity = { kind: 'file', id, path: f.rel, changeId, added: 0, removed, isNew: false, isDeleted: true };
+        return text(`已删除 ${f.rel}（−${removed} 行）。用户可以在界面上撤销恢复该文件。`, { activity });
+      },
+    }),
+    tool({
+      name: 'move_file',
+      label: '移动/重命名文件',
+      description: `在${PLACE}移动或重命名文本文件（自动创建目标目录并记入改动记录，可撤销，无需调 mv 命令）。`,
+      parameters: Type.Object({
+        from_path: Type.String({ description: `原路径（${PATH}）` }),
+        to_path: Type.String({ description: `新路径（${PATH}）` }),
+      }),
+      execute: async ({ from_path, to_path }, signal, id) => {
+        const planned = planPatchOperations(ws, [{ action: 'move', path: from_path, to_path }], ctx.protect);
+        const combinedDiff = planned.map((p) => `# ${p.rel}\n${unifiedDiff(p.rel, p.before, p.after)}`).join('\n\n');
+        const ok = await ctx.confirm({
+          kind: 'file_write',
+          path: `${from_path} → ${to_path}`,
+          summary: `重命名/移动 ${from_path} → ${to_path}`,
+          diff: combinedDiff,
+          isNew: false,
+          outside: pc,
+        }, signal);
+        if (!ok) return text(`用户没有同意移动 ${from_path}。`, { approved: false });
+
+        const patchFiles: Extract<Activity, { kind: 'patch' }>['files'] = [];
+        const written: { rel: string; abs: string }[] = [];
+        for (const p of planned) {
+          if (p.after === null) {
+            if (existsSync(p.abs)) unlinkSync(p.abs);
+            readHashes.delete(p.abs);
+          } else {
+            ws.writeRaw(p.abs, p.after);
+            readHashes.set(p.abs, sha256(p.after));
+            written.push({ rel: p.rel, abs: p.abs });
+          }
+          const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: p.rel, before: p.before, after: p.after });
+          const { added, removed } = countDiff(unifiedDiff(p.rel, p.before, p.after));
+          patchFiles.push({ path: p.rel, changeId, action: p.action, added, removed });
+        }
+        ctx.onFilesMutated?.();
+        const warn = await postWriteChecks(written, signal);
+        return text(`已将 ${from_path} 移动到 ${to_path}（可在界面上撤销）。${warn}`, {
+          activity: { kind: 'patch', id, files: patchFiles },
+        });
+      },
+    }),
+    tool({
+      name: 'apply_patch',
+      label: '批量应用补丁',
+      description:
+        `在${PLACE}一次原子执行跨多个文件的新增、修改、删除或重命名（任一文件校验失败则整批不落盘）。` +
+        '既支持传结构化 operations 数组，也支持传 Codex 风格的 "*** Begin Patch ... *** End Patch" 补丁文本。所有改动均进入改动记录可撤销，并自动运行语法与类型诊断。',
+      parameters: Type.Object({
+        patch: Type.Optional(Type.String({ description: 'Codex 风格的 *** Begin Patch ... *** End Patch 补丁文本' })),
+        operations: Type.Optional(Type.Array(
+          Type.Object({
+            action: Type.Union([Type.Literal('add'), Type.Literal('update'), Type.Literal('delete'), Type.Literal('move')]),
+            path: Type.String({ description: PATH }),
+            to_path: Type.Optional(Type.String({ description: 'move 时的目标路径' })),
+            content: Type.Optional(Type.String({ description: 'add 或整篇覆盖时的完整内容' })),
+            edits: Type.Optional(Type.Array(Type.Object({
+              old_text: Type.String(),
+              new_text: Type.String(),
+              replace_all: Type.Optional(Type.Boolean()),
+            }))),
+          }),
+          { minItems: 1, description: '结构化跨文件操作列表（与 patch 二选一）' },
+        )),
+      }),
+      execute: async ({ patch, operations }, signal, id) => {
+        const ops: PatchOperation[] = operations?.length
+          ? (operations as PatchOperation[])
+          : patch?.trim()
+            ? parseCodexPatch(patch)
+            : [];
+        if (!ops.length) throw new WorkspaceError('apply_patch 需要提供 operations 数组或 patch 文本');
+
+        const planned = planPatchOperations(ws, ops, ctx.protect);
+        const combinedDiff = planned.map((p) => `--- ${p.rel} (${p.action})\n${unifiedDiff(p.rel, p.before, p.after)}`).join('\n\n');
+        const labelPaths = planned.length <= 2 ? planned.map((p) => p.rel).join('、') : `${planned[0].rel} 等 ${planned.length} 个文件`;
+        const ok = await ctx.confirm({
+          kind: 'file_write',
+          path: labelPaths,
+          summary: `批量修改 ${labelPaths}`,
+          diff: combinedDiff,
+          isNew: planned.every((p) => p.action === 'add'),
+          outside: pc,
+        }, signal);
+        if (!ok) return text('用户没有同意应用这批补丁，未写入任何文件。', { approved: false });
+
+        const patchFiles: Extract<Activity, { kind: 'patch' }>['files'] = [];
+        const written: { rel: string; abs: string }[] = [];
+        for (const p of planned) {
+          if (p.after === null) {
+            if (existsSync(p.abs)) unlinkSync(p.abs);
+            readHashes.delete(p.abs);
+          } else {
+            ws.writeRaw(p.abs, p.after);
+            readHashes.set(p.abs, sha256(p.after));
+            written.push({ rel: p.rel, abs: p.abs });
+          }
+          const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: p.rel, before: p.before, after: p.after });
+          const { added, removed } = countDiff(unifiedDiff(p.rel, p.before, p.after));
+          patchFiles.push({ path: p.rel, changeId, action: p.action, added, removed });
+        }
+        ctx.onFilesMutated?.();
+        const warn = await postWriteChecks(written, signal);
+        const summary = patchFiles.map((f) => `${f.action === 'add' ? '新建' : f.action === 'delete' ? '删除' : '修改'} ${f.path} (+${f.added} −${f.removed})`).join('；');
+        return text(`已原子应用补丁（共 ${patchFiles.length} 个文件：${summary}）。${warn}`, {
+          activity: { kind: 'patch', id, files: patchFiles },
+        });
       },
     }),
     tool({
@@ -426,6 +618,31 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       },
     }),
   ];
+
+  if (ctx.lsp && !pc) {
+    const lsp = ctx.lsp;
+    tools.push(
+      tool({
+        name: 'lsp_diagnostics',
+        label: '语义类型检查',
+        executionMode: 'parallel',
+        description: '对指定的 TypeScript (.ts / .tsx) 文件快速执行跨文件语义与类型检查（复用常驻语言服务，无需全量冷启动 tsc），返回精确行列与错误码。',
+        parameters: Type.Object({
+          paths: Type.Array(Type.String({ description: '相对工作文件夹的 .ts / .tsx 文件路径' }), { minItems: 1, maxItems: 20 }),
+        }),
+        execute: async ({ paths }) => {
+          const targets = paths.map((p) => {
+            const { abs } = ws.resolve(p);
+            return { absPath: abs };
+          });
+          const res = await lsp.checkFiles(ws.root, targets, { timeoutMs: 5_000, sandbox: ctx.sandbox });
+          if (!res.available) return text('当前工作文件夹未检测到可用的 TypeScript 项目配置（tsconfig.json + typescript）。');
+          if (!res.diagnostics.length) return text('类型检查通过，未发现错误。');
+          return text(`发现 ${res.diagnostics.length} 处类型错误：\n` + res.diagnostics.map((d) => `- ${d.file}:${d.line}:${d.col} TS${d.code}: ${d.message}`).join('\n'));
+        },
+      }),
+    );
+  }
 
   if (ctx.processes) {
     const pm = ctx.processes;
@@ -548,6 +765,10 @@ export function describeWorkspaceTool(name: string, args: Record<string, unknown
     case 'read_file': return `读了 ${a('path')}`;
     case 'edit_file': return `修改 ${a('path')}`;
     case 'write_file': return `写入 ${a('path')}`;
+    case 'delete_file': return `删除 ${a('path')}`;
+    case 'move_file': return `移动 ${a('from_path')} → ${a('to_path')}`;
+    case 'apply_patch': return '批量应用跨文件补丁';
+    case 'lsp_diagnostics': return '运行 TypeScript 类型检查';
     case 'run_command': return `执行 ${a('command').split('\n')[0].slice(0, 80)}`;
     case 'start_background': return `后台启动 ${a('command').split('\n')[0].slice(0, 70)}`;
     case 'read_process': return `查看后台进程 ${a('id')}`;

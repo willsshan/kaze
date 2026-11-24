@@ -10,6 +10,7 @@ import type { ConfigStore, ThinkingLevel } from '../config.ts';
 import type { Journal } from '../vault/journal.ts';
 import type { Notes } from '../vault/notes.ts';
 import { needsApproval, taskGrant, type Approvals, type ApprovalMode, type ApprovalRequest, type TaskGrant } from './approvals.ts';
+import type { Questions, UserQuestion } from './questions.ts';
 import { TASK_PREFIX, buildSystemPrompt, splitRefs, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
 import { dayKey, type MemoryService } from '../memory/memory.ts';
 import { buildTools, describeTool, residentNote } from './tools.ts';
@@ -20,10 +21,13 @@ import type { McpManager } from '../mcp/mcp.ts';
 import type { Schedule, Scheduler } from '../schedule/schedule.ts';
 import type { Todos } from '../todos/todos.ts';
 import { Workspace, projectInstructions, sensitivePaths } from '../workspace/workspace.ts';
-import { workspaceTools, type Activity } from '../workspace/tools.ts';
+import { parsePathWithRange, workspaceTools, type Activity } from '../workspace/tools.ts';
 import { dangerousCommand, shellFor } from '../workspace/command.ts';
-import { isRoutineDevCommand, sandboxInfo } from '../workspace/sandbox.ts';
+import { isRoutineDevCommand, sandboxInfo, type SandboxOptions } from '../workspace/sandbox.ts';
 import type { ProcessManager } from '../workspace/processes.ts';
+import type { LspManager } from '../workspace/lsp.ts';
+import { runPreStopHooks } from '../workspace/hooks.ts';
+import { removeSessionWorktree } from '../workspace/git.ts';
 import type { AgentInfo, Agents } from './agents.ts';
 import { reviewCommand } from './reviewer.ts';
 import type { Changes } from '../workspace/changes.ts';
@@ -43,8 +47,16 @@ import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision
 /** 只读模式保留的查询/阅读工具（群聊组长规划、独立验收与单会话只读子 Agent 用，物理隔绝写文件和改状态操作） */
 export const READ_ONLY_TOOLS = new Set([
   'search', 'read_note', 'list_notes', 'web_search', 'fetch_url', 'use_skill',
-  'list_files', 'find_files', 'grep', 'read_file', 'local_read_file', 'read_process', 'list_processes',
+  'list_files', 'find_files', 'grep', 'read_file', 'local_read_file', 'read_process', 'list_processes', 'lsp_diagnostics',
   'server_read_file', 'db_schema', 'render_html', 'browser_open', 'browser_inspect',
+]);
+
+/** 单聊「规划模式（Plan Mode）」保留的工具：只读工具 + 结构化提问（ask_user）+ 步骤清单 + 只读子 Agent */
+export const PLAN_MODE_TOOLS = new Set([
+  ...READ_ONLY_TOOLS,
+  'ask_user',
+  'todo_write',
+  'spawn_subagent',
 ]);
 
 export type ChatEvent =
@@ -57,6 +69,10 @@ export type ChatEvent =
   /** 进行中的一步有了新进展（往服务器传文件的进度），整个换掉 */
   | { type: 'activity'; activity: Activity }
   | ({ type: 'approval'; id: string } & ApprovalRequest)
+  /** 结构化选择题提问卡片（ask_user 工具） */
+  | { type: 'question'; id: string; questions: UserQuestion[] }
+  /** 运行中插话纠偏（steer）或排队消息（queue）被正式注入当前回合 */
+  | { type: 'user_injected'; text: string; mode: 'steer' | 'queue' }
   | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
   /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
   | { type: 'compact'; state: 'start' | 'end'; ok?: boolean }
@@ -113,7 +129,7 @@ export type DisplayMessage = {
 
 /** persisted：Agent 消息里已落库的条数；dbSeq：库里下一条消息的序号。 */
 type Live = {
-  agent: Agent; persisted: number; dbSeq: number; day: string; readOnly: boolean; emit: (e: ChatEvent) => void;
+  agent: Agent; persisted: number; dbSeq: number; day: string; readOnly: boolean; planMode: boolean; emit: (e: ChatEvent) => void;
   /** 定时任务在跑、用户不在场：需要确认的操作一律不做 */
   unattended: boolean;
   /** 定时任务这一次运行：授权单上允许的照做，别的拦下记在 blocked 里 */
@@ -129,6 +145,19 @@ type Live = {
   autoAllowed: Set<string>;
   /** 本会话 read_file 读过的文件哈希（edit_file 防外部修改覆盖用） */
   readHashes: Map<string, string>;
+  /** 本会话已注入过子目录 AGENTS.md / CLAUDE.md 的目录集合 */
+  seenRuleDirs: Set<string>;
+  /** 当前轮次是否修改过工作区文件（供 preStop Hook 决定是否触发门禁） */
+  filesMutatedThisTurn: boolean;
+  /** 等待注入的运行中插话/排队模式标记 */
+  injectedModes: ('steer' | 'queue')[];
+  /** 工作区与审批/沙箱回调（供 preStop Hook 使用） */
+  workspaceRef?: {
+    workspace: Workspace;
+    confirm: (req: ApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
+    sandbox?: SandboxOptions;
+    spillDir?: string;
+  };
   /** 这一轮的停止信号：还没交给模型（比如正在压缩上下文）时点停止，也要能停下 */
   turn?: AbortController;
 };
@@ -169,6 +198,10 @@ export type RuntimeDeps = {
   browser?: BrowserManager;
   /** 后台常驻进程管理器 */
   processes?: ProcessManager;
+  /** 跨文件语义类型诊断管理器 */
+  lsp?: LspManager;
+  /** 结构化选择题提问挂起器（ask_user） */
+  questions?: Questions;
   /** 看图：当前模型看不了图时，找一个能看图的模型替它看 */
   vision?: Vision;
   /** Kaze 自己的数据目录：Kaze 看电脑上的文件时不能碰（里面有对话库和加密的密钥） */
@@ -193,9 +226,10 @@ export class Runtime {
   }
 
   private get(sessionId: string, readOnly = false): Live {
-    const existing = this.live.get(sessionId);
-    if (existing && existing.readOnly === readOnly) return existing;
     const session = this.store.getSession(sessionId);
+    const planMode = !readOnly && !session?.parentId && session?.interactionMode === 'plan';
+    const existing = this.live.get(sessionId);
+    if (existing && existing.readOnly === readOnly && existing.planMode === planMode) return existing;
     const stored = this.store.loadMessages(sessionId);
     // 库里第一条系统消息是旧版本的提示词和工具清单，每次加载都换成当前的，
     // 这样能力变化后老对话也能用上；同一版本下内容不变，不影响缓存命中。
@@ -209,11 +243,15 @@ export class Runtime {
     // 这个对话属于哪个 Agent：用它的人格、记忆和近况；「关于我」大家共享
     const agentInfo = this.agentOf(session?.agentId);
     const memory = this.memoryOf(agentInfo);
-    const live: Live = { agent: undefined as never, persisted: 0, dbSeq: stored.length, day, readOnly, emit: () => {}, unattended: false, referenced: new Set(), said: [], autoAllowed: new Set(), readHashes: new Map() };
+    const live: Live = {
+      agent: undefined as never, persisted: 0, dbSeq: stored.length, day, readOnly, planMode, emit: () => {},
+      unattended: false, referenced: new Set(), said: [], autoAllowed: new Set(), readHashes: new Map(),
+      seenRuleDirs: new Set(), filesMutatedThisTurn: false, injectedModes: [],
+    };
     for (const m of stored) {
       if (m.role !== 'user') continue;
       const t = stripTime(textOf(m.content));
-      for (const p of splitRefs(t).refs) live.referenced.add(resolve(p));
+      for (const p of splitRefs(t).refs) live.referenced.add(resolve(parsePathWithRange(p).path));
       if (!session?.parentId && stripTaskPrefix(t) === t) live.said.push(t);
     }
     /** 用户点过名的电脑上的位置：「+」选过、拖进来的，或者在自己的话里写出了路径 */
@@ -309,7 +347,10 @@ export class Runtime {
       spillDir,
       sandbox: sandboxOpts,
       processes: this.deps.processes,
+      lsp: this.deps.lsp,
       readHashes: live.readHashes,
+      seenRuleDirs: live.seenRuleDirs,
+      onFilesMutated: () => { live.filesMutatedThisTurn = true; },
       // 用户点名引用的文件或命令超长落盘日志：在文件夹以外也让读（存密钥的地方照样不行）
       readOutside: (p) => {
         const spill = allowSpillRead(p);
@@ -318,6 +359,9 @@ export class Runtime {
         return named(abs) ? new Workspace(homedir(), { computer: true, deny }).resolve(abs) : null;
       },
     }) : [];
+    if (workspace && !workspace.computer) {
+      live.workspaceRef = { workspace, confirm, sandbox: sandboxOpts, spillDir };
+    }
     let subagentTools: AgentTool<any>[] = [];
     const baseTools = buildTools({
       sessionId,
@@ -337,6 +381,9 @@ export class Runtime {
       todos: this.deps.todos,
       unattended: () => live.unattended,
       project,
+      askUser: this.deps.questions && !session?.parentId && !readOnly
+        ? (qs, sig) => this.deps.questions!.ask(sessionId, qs, (e) => live.emit(e), sig)
+        : undefined,
       runSubagent: !readOnly
         ? (opts, signal) => this.runSubagent(sessionId, { workspace, model, thinkingLevel, readOnlyTools: subagentTools }, opts, signal)
         : undefined,
@@ -363,7 +410,11 @@ export class Runtime {
       }) : [])
       .concat(browserOn && this.deps.browser ? browserTools({ browser: this.deps.browser, confirm }) : [])
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
-    const activeTools = readOnly ? tools.filter((t) => READ_ONLY_TOOLS.has(t.name)) : tools;
+    const activeTools = readOnly
+      ? tools.filter((t) => READ_ONLY_TOOLS.has(t.name))
+      : planMode
+        ? tools.filter((t) => PLAN_MODE_TOOLS.has(t.name))
+        : tools;
     const agent = new Agent({
       initialState: {
         messages: history,
@@ -373,7 +424,7 @@ export class Runtime {
           browser: browserOn,
           subagent: !readOnly,
           skills: orderedSkills,
-          mcp: readOnly ? undefined : this.deps.mcp?.connectedNames(),
+          mcp: readOnly || planMode ? undefined : this.deps.mcp?.connectedNames(),
           workspace: session?.workspace
             ? workspace
               ? { root: workspace.root, name: workspace.name, shell: shellFor('').name, instructions: projectInstructions(workspace), sandboxed: sandboxActive }
@@ -388,6 +439,7 @@ export class Runtime {
           group: session?.parentId ? this.groupPrompt(session.parentId, agentInfo, session.title) ?? undefined : undefined,
           memoryOff,
           readOnly,
+          planMode,
         }, memoryOff ? personaOnly(memory) : this.snapshot(sessionId, day, memory, project)),
         tools: activeTools,
         model,
@@ -494,9 +546,12 @@ export class Runtime {
     live.emit = emit;
     live.unattended = !!opts.unattended;
     live.task = opts.unattended ? opts.task : undefined;
-    for (const p of splitRefs(text).refs) live.referenced.add(resolve(p));
+    live.filesMutatedThisTurn = false;
+    live.injectedModes = [];
+    for (const p of splitRefs(text).refs) live.referenced.add(resolve(parsePathWithRange(p).path));
     if (!opts.unattended && !opts.hidden && stripTaskPrefix(text) === text) live.said.push(text);
     const purpose = opts.purpose ?? 'chat';
+    let seenInitialUser = false;
 
     const unsubscribe = agent.subscribe((e: AgentEvent) => {
       if (e.type === 'message_update' && e.assistantMessageEvent.type === 'text_delta') {
@@ -516,6 +571,12 @@ export class Runtime {
       } else if (e.type === 'tool_execution_end') {
         const activity = (e.result as { details?: { activity?: Activity } } | undefined)?.details?.activity;
         emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: '', state: 'end', isError: e.isError, ...(activity ? { activity } : {}) });
+      } else if (e.type === 'message_end' && e.message.role === 'user') {
+        if (!seenInitialUser) seenInitialUser = true;
+        else {
+          const mode = live.injectedModes.shift() ?? 'steer';
+          emit({ type: 'user_injected', text: stripTime(textOf(e.message.content)), mode });
+        }
       } else if (e.type === 'message_end' && e.message.role === 'assistant') {
         const m = e.message as AssistantMessage;
         this.gateway.record(m, purpose, 'kaze-main', sessionId);
@@ -527,6 +588,33 @@ export class Runtime {
       // 压缩上下文时点了停止：这句话不发给模型了
       if (!turn.signal.aborted) {
         await agent.prompt(withTime(text), opts.images?.length ? opts.images : undefined);
+        // 若本轮修改过项目文件且配置了 .kaze/hooks.json 的 preStop 门禁，自动运行检查，失败时最多打回修复 2 次
+        let preStopRetries = 0;
+        while (
+          !turn.signal.aborted &&
+          !agent.state.errorMessage &&
+          live.filesMutatedThisTurn &&
+          live.workspaceRef &&
+          !live.readOnly &&
+          !live.planMode &&
+          preStopRetries < 2
+        ) {
+          live.filesMutatedThisTurn = false;
+          preStopRetries++;
+          const gate = await runPreStopHooks(live.workspaceRef.workspace, {
+            confirm: live.workspaceRef.confirm,
+            sandbox: live.workspaceRef.sandbox,
+            spillDir: live.workspaceRef.spillDir,
+            signal: turn.signal,
+          });
+          if (gate.ok || turn.signal.aborted) break;
+          emit({ type: 'notice', text: `交付前门禁（preStop Hook）未通过，正在自动修复（第 ${preStopRetries}/2 次）…` });
+          seenInitialUser = false; // 避免把内部门禁反馈当成用户插话气泡渲染
+          const feedback = `【Kaze 系统门禁检查未通过（.kaze/hooks.json preStop）】\n` +
+            gate.failures.map((f) => `命令 \`${f.command}\` 失败：\n${f.output}`).join('\n\n') +
+            `\n\n请修复上述报错并重新验证通过后再结束回复。`;
+          await agent.prompt(feedback);
+        }
         // 点了停止不算出错
         if (agent.state.errorMessage && !turn.signal.aborted) emit({ type: 'error', message: agent.state.errorMessage });
       }
@@ -740,13 +828,52 @@ export class Runtime {
     return !!this.live.get(sessionId)?.agent.state.isStreaming;
   }
 
+  /**
+   * 运行中插话纠偏（steer：当前工具步跑完立即插入上下文）或消息排队（queue：本轮打算停下前再接着处理）。
+   * 若会话此刻已不在流式运行，返回 false 由调用方改走普通 chat。
+   */
+  steer(sessionId: string, text: string, mode: 'steer' | 'queue' = 'steer', images: ImageContent[] = []): boolean {
+    const live = this.live.get(sessionId);
+    if (!live || !live.agent.state.isStreaming) return false;
+    for (const p of splitRefs(text).refs) live.referenced.add(resolve(parsePathWithRange(p).path));
+    if (stripTaskPrefix(text) === text) live.said.push(text);
+    live.injectedModes.push(mode);
+    const stamped = withTime(text);
+    const msg: AgentMessage = {
+      role: 'user',
+      content: images.length ? [{ type: 'text', text: stamped }, ...images] : stamped,
+      timestamp: Date.now(),
+    };
+    if (mode === 'queue') live.agent.followUp(msg);
+    else live.agent.steer(msg);
+    return true;
+  }
+
+  /**
+   * 按轮次回退：把会话消息和工作区文件改动同时回退到第 fromSeq 条用户消息之前，
+   * 并返回那条消息的原文供前端填回输入框修改重发。
+   */
+  rewind(sessionId: string, fromSeq: number): { restoredText: string; revertedFiles: number; skippedFiles: string[] } {
+    if (this.isBusy(sessionId)) throw new Error('正在回答中，请先停止再回退');
+    const { turnCreatedAt, restoredText } = this.store.rewindSession(sessionId, fromSeq);
+    const rev = turnCreatedAt != null && this.deps.changes
+      ? this.deps.changes.revertSince(sessionId, turnCreatedAt)
+      : { revertedFiles: 0, skippedFiles: [] };
+    this.live.delete(sessionId);
+    return { restoredText, ...rev };
+  }
+
   /** 删除对话；正在回答（包括定时任务正在跑）时不让删，返回原因 */
   deleteSession(sessionId: string): string | null {
     const l = this.live.get(sessionId);
     if (l?.agent.state.isStreaming) return '正在这个对话里回答，先停止再删除';
+    const session = this.store.getSession(sessionId);
     this.deps.processes?.stopSession(sessionId);
     this.live.delete(sessionId);
     this.store.deleteSession(sessionId);
+    if (session?.workspace && this.deps.dataDir) {
+      void removeSessionWorktree(session.workspace, join(this.deps.dataDir, 'worktrees'));
+    }
     return null;
   }
 
