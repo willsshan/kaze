@@ -360,6 +360,7 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
 
   const [prOv, setPrOv] = useState<PullRequestOverview | null>(initialPr ?? null);
   const [loadingPr, setLoadingPr] = useState(false);
+  const [checkedAt, setCheckedAt] = useState<string | null>(null);
   const [prTitle, setPrTitle] = useState(() => {
     const b = git.branch ?? '';
     return b && b !== 'main' && b !== 'master' ? b.replace(/^kaze\//, '').replace(/[-_/]+/g, ' ').trim() : '';
@@ -384,12 +385,18 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
   const [err, setErr] = useState<string | null>(null);
   const [okNotice, setOkNotice] = useState<string | null>(null);
 
-  const refreshPr = async () => {
+  const refreshPr = async (forceRefresh = false) => {
     setLoadingPr(true);
+    setErr(null);
     try {
-      const ov = await api.gitPr(sessionId);
+      const ov = await api.gitPr(sessionId, undefined, forceRefresh);
       setPrOv(ov);
+      setCheckedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
       if (ov.defaultBranch) setPrBase((prev) => prev || ov.defaultBranch);
+      if (forceRefresh && ov.forge.authOk) {
+        setOkNotice(`已连接 ${ov.forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'}（${ov.forge.host}）`);
+        onCommitted();
+      }
     } catch (e) {
       setErr((e as Error).message);
     } finally {
@@ -617,9 +624,12 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
             ) : !forge || forge.provider === 'unknown' || !forge.cliAvailable || !forge.authOk ? (
               <div className="git-forge-hint">
                 <div style={{ fontWeight: 600, marginBottom: 4 }}>尚未就绪远端 {prNoun} / CI 工具连接</div>
-                <div className="muted small">{forge?.hint ?? '请配置 Git 远端仓库并安装登录 GitHub CLI（gh）或 GitLab CLI（glab）。'}</div>
-                <div style={{ marginTop: 10 }}>
-                  <button className="btn-outline small" onClick={() => void refreshPr()}>重新检测</button>
+                <div className="muted small" style={{ lineHeight: 1.6 }}>{forge?.hint ?? '请配置 Git 远端仓库并安装登录 GitHub CLI（gh）或 GitLab CLI（glab）。'}</div>
+                <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <button className="btn-outline small" disabled={loadingPr} onClick={() => void refreshPr(true)}>
+                    {loadingPr ? '正在重新检测…' : '重新检测'}
+                  </button>
+                  {checkedAt && !loadingPr && <span className="muted small">上次检测：{checkedAt}</span>}
                 </div>
               </div>
             ) : !pr ? (

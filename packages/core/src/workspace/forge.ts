@@ -7,10 +7,12 @@
 // 5. 回复 PR/MR 总评或行级代码审查线程（inline review thread）
 // 6. Worktree 安全的远端合并（直接调平台 REST Merge 接口，避免在 git worktree 内切换本地主干报错）
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { commandEnv } from './command.ts';
+import { shellPath } from '../shell-env.ts';
 import { toLf } from './workspace.ts';
 
 export type ForgeProvider = 'github' | 'gitlab' | 'unknown';
@@ -24,6 +26,7 @@ export type ForgeInfo = {
   remoteUrl: string | null;
   cli: 'gh' | 'glab' | null;
   cliAvailable: boolean;
+  cliPath?: string;
   authOk: boolean;
   hint?: string;
 };
@@ -97,19 +100,148 @@ export type PrCreateResult = {
 export type PrMergeMethod = 'squash' | 'merge' | 'rebase';
 
 export type CliExecResult = { ok: boolean; stdout: string; stderr: string; code: number | null };
-export type ForgeRunner = (bin: string, args: string[], cwd: string, timeoutMs?: number) => Promise<CliExecResult>;
+export type ForgeRunner = (
+  bin: string,
+  args: string[],
+  cwd: string,
+  timeoutMs?: number,
+  extraEnv?: Record<string, string>,
+) => Promise<CliExecResult>;
 
-const defaultRunner: ForgeRunner = (bin, args, cwd, timeoutMs = 25_000) =>
+/** 在常见安装目录与刷新后的 PATH 中定位 gh / glab 可执行文件（避免中途安装后需重启 Kaze） */
+function resolveCliBin(bin: 'gh' | 'glab', refreshPath = false): string | null {
+  const win = process.platform === 'win32';
+  const exe = win ? `${bin}.exe` : bin;
+  const home = homedir();
+  const candidates: string[] = [];
+
+  const pathStr = win ? (process.env.PATH ?? '') : shellPath(refreshPath);
+  for (const dir of pathStr.split(delimiter)) {
+    if (dir) candidates.push(join(dir, exe));
+  }
+
+  if (win) {
+    const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const progFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+    if (bin === 'glab') {
+      candidates.push(
+        join(progFiles, 'glab', 'bin', 'glab.exe'),
+        join(progFiles, 'glab', 'glab.exe'),
+        join(progFilesX86, 'glab', 'bin', 'glab.exe'),
+        join(progFilesX86, 'glab', 'glab.exe'),
+        join(localAppData, 'Programs', 'glab', 'bin', 'glab.exe'),
+        join(localAppData, 'Programs', 'glab', 'glab.exe'),
+        join(localAppData, 'Microsoft', 'WinGet', 'Links', 'glab.exe'),
+        join(home, 'scoop', 'shims', 'glab.exe'),
+        'C:\\ProgramData\\chocolatey\\bin\\glab.exe',
+        join(home, 'go', 'bin', 'glab.exe'),
+      );
+    } else {
+      candidates.push(
+        join(progFiles, 'GitHub CLI', 'gh.exe'),
+        join(progFilesX86, 'GitHub CLI', 'gh.exe'),
+        join(localAppData, 'Programs', 'GitHub CLI', 'gh.exe'),
+        join(localAppData, 'Microsoft', 'WinGet', 'Links', 'gh.exe'),
+        join(home, 'scoop', 'shims', 'gh.exe'),
+        'C:\\ProgramData\\chocolatey\\bin\\gh.exe',
+      );
+    }
+  } else {
+    candidates.push(
+      `/opt/homebrew/bin/${bin}`,
+      `/usr/local/bin/${bin}`,
+      join(home, '.local', 'bin', bin),
+      join(home, 'go', 'bin', bin),
+      join(home, '.cargo', 'bin', bin),
+      join(home, '.asdf', 'shims', bin),
+      join(home, '.local', 'share', 'mise', 'shims', bin),
+    );
+  }
+
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+/** 读取 glab-cli/config.yml 检查是否已配置指定自建域名（仅匹配 host 键名，不读取任何令牌） */
+function hasGlabConfiguredHost(host: string): boolean {
+  const home = homedir();
+  const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming');
+  const xdg = process.env.XDG_CONFIG_HOME || join(home, '.config');
+  const cfgDir = process.env.GLAB_CONFIG_DIR;
+  const files = [
+    ...(cfgDir ? [join(cfgDir, 'config.yml'), join(cfgDir, 'config.yaml')] : []),
+    join(xdg, 'glab-cli', 'config.yml'),
+    join(xdg, 'glab-cli', 'config.yaml'),
+    join(home, '.config', 'glab-cli', 'config.yml'),
+    join(home, 'Library', 'Application Support', 'glab-cli', 'config.yml'),
+    join(appData, 'glab-cli', 'config.yml'),
+    join(appData, 'glab-cli', 'config.yaml'),
+  ];
+  const lowerHost = host.toLowerCase();
+  const hostEsc = lowerHost.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hostLineRe = new RegExp(`^\\s+(?:['"])?(?:https?:\\/\\/)?${hostEsc}(?::\\d+)?(?:['"])?\\s*:`, 'im');
+  const defaultHostRe = new RegExp(`^\\s*host\\s*:\\s*(?:['"])?(?:https?:\\/\\/)?${hostEsc}(?::\\d+)?(?:['"])?\\s*$`, 'im');
+  for (const f of files) {
+    try {
+      if (!existsSync(f)) continue;
+      const text = readFileSync(f, 'utf-8');
+      if (hostLineRe.test(text) || defaultHostRe.test(text)) return true;
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
+/** 读取 gh/hosts.yml 检查是否已配置指定自建 GitHub Enterprise 域名 */
+function hasGhConfiguredHost(host: string): boolean {
+  const home = homedir();
+  const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming');
+  const xdg = process.env.XDG_CONFIG_HOME || join(home, '.config');
+  const cfgDir = process.env.GH_CONFIG_DIR;
+  const files = [
+    ...(cfgDir ? [join(cfgDir, 'hosts.yml')] : []),
+    join(xdg, 'gh', 'hosts.yml'),
+    join(home, '.config', 'gh', 'hosts.yml'),
+    join(appData, 'GitHub CLI', 'hosts.yml'),
+  ];
+  const hostEsc = host.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hostLineRe = new RegExp(`^(?:['"])?${hostEsc}(?:['"])?\\s*:`, 'im');
+  for (const f of files) {
+    try {
+      if (!existsSync(f)) continue;
+      const text = readFileSync(f, 'utf-8');
+      if (hostLineRe.test(text)) return true;
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
+/** 判断 auth status 的输出是否明确表明目标 host 已登录（兼容 glab 因其它未登录 host 返回退出码 1 的情况） */
+function isHostLoggedIn(output: string, host: string): boolean {
+  const text = stripAnsi(output).toLowerCase();
+  const h = host.toLowerCase();
+  if (!text.includes(h)) return false;
+  if (text.includes(`logged in to ${h}`)) return true;
+  if (text.includes('token found:') && !text.includes('token found: none') && !text.includes('no token provided') && !text.includes('invalid token')) {
+    return true;
+  }
+  return false;
+}
+
+const defaultRunner: ForgeRunner = (bin, args, cwd, timeoutMs = 25_000, extraEnv) =>
   new Promise((resolvePromise) => {
+    const resolvedBin = (bin === 'gh' || bin === 'glab') ? (resolveCliBin(bin) ?? bin) : bin;
     execFile(
-      bin,
+      resolvedBin,
       args,
       {
         cwd,
         encoding: 'utf-8',
         timeout: timeoutMs,
         maxBuffer: 15 * 1024 * 1024,
-        env: { ...commandEnv(), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+        env: { ...commandEnv(), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...extraEnv },
         windowsHide: true,
       },
       (err, stdout, stderr) => {
@@ -133,7 +265,11 @@ export function setForgeRunnerForTest(runner: ForgeRunner | null) {
   activeRunner = runner ?? defaultRunner;
 }
 
-const run = (bin: string, args: string[], cwd: string, timeoutMs?: number) => activeRunner(bin, args, cwd, timeoutMs);
+const run = (bin: string, args: string[], cwd: string, timeoutMs?: number, extraEnv?: Record<string, string>) =>
+  activeRunner(bin, args, cwd, timeoutMs, extraEnv);
+
+const glabEnv = (forge: ForgeInfo): Record<string, string> | undefined =>
+  forge.host ? { GITLAB_HOST: forge.host } : undefined;
 
 /** 去除 CI 日志中的 ANSI 颜色/光标控制序列 */
 export function stripAnsi(input: string): string {
@@ -237,7 +373,8 @@ async function branchSyncInfo(repoRoot: string): Promise<{
 }
 
 /** 识别当前仓库的托管平台（GitHub / GitLab）以及对应 CLI 安装与登录状态 */
-export async function detectForge(dir: string, knownRoot?: string): Promise<ForgeInfo> {
+export async function detectForge(dir: string, knownRoot?: string, refresh = false): Promise<ForgeInfo> {
+  if (refresh && activeRunner === defaultRunner) shellPath(true);
   const root = knownRoot ?? (await resolveRepoRoot(dir));
   if (!root) {
     return { provider: 'unknown', host: null, repoSlug: null, remoteName: null, remoteUrl: null, cli: null, cliAvailable: false, authOk: false, hint: '当前目录不是 Git 仓库' };
@@ -267,60 +404,105 @@ export async function detectForge(dir: string, knownRoot?: string): Promise<Forg
   }
 
   let provider = parsed.provider;
-  // 自建域名未包含 github/gitlab 关键字时，自动探测 gh 或 glab 是否认识该仓库
-  if (provider === 'unknown') {
-    const ghVer = await run('gh', ['--version'], root, 5_000);
-    if (ghVer.ok) {
-      const ghAuth = await run('gh', ['auth', 'status', '--hostname', parsed.host], root, 8_000);
-      if (ghAuth.ok) provider = 'github';
+  const usingDefaultRunner = activeRunner === defaultRunner;
+  const ghPath = usingDefaultRunner ? resolveCliBin('gh', refresh) : undefined;
+  const glabPath = usingDefaultRunner ? resolveCliBin('glab', refresh) : undefined;
+
+  const checkGlabAuth = async (): Promise<{ installed: boolean; authOk: boolean; detail: string }> => {
+    const ver = await run('glab', ['--version'], root, 5_000, { GITLAB_HOST: parsed.host });
+    if (!ver.ok) return { installed: false, authOk: false, detail: '' };
+    const authArgs = parsed.host !== 'gitlab.com' ? ['auth', 'status', '--hostname', parsed.host] : ['auth', 'status'];
+    const auth = await run('glab', authArgs, root, 8_000, { GITLAB_HOST: parsed.host });
+    const combined = `${auth.stdout}\n${auth.stderr}`.trim();
+    if (auth.ok || isHostLoggedIn(combined, parsed.host)) {
+      return { installed: true, authOk: true, detail: '' };
     }
-    if (provider === 'unknown') {
-      const glabVer = await run('glab', ['--version'], root, 5_000);
-      if (glabVer.ok) {
-        const glabAuth = await run('glab', ['auth', 'status', '--hostname', parsed.host], root, 8_000);
-        if (glabAuth.ok) provider = 'gitlab';
+    // 部分旧版 glab 不支持 --hostname 参数，回退用 GITLAB_HOST + glab auth status
+    if (parsed.host !== 'gitlab.com' && /unknown flag|flag provided but not defined/i.test(combined)) {
+      const fb = await run('glab', ['auth', 'status'], root, 8_000, { GITLAB_HOST: parsed.host });
+      const fbOut = `${fb.stdout}\n${fb.stderr}`.trim();
+      if (fb.ok || isHostLoggedIn(fbOut, parsed.host)) {
+        return { installed: true, authOk: true, detail: '' };
+      }
+      return { installed: true, authOk: false, detail: stripAnsi(fbOut).split('\n').filter(Boolean).slice(0, 3).join('；') };
+    }
+    return { installed: true, authOk: false, detail: stripAnsi(combined).split('\n').filter(Boolean).slice(0, 3).join('；') };
+  };
+
+  const checkGhAuth = async (): Promise<{ installed: boolean; authOk: boolean; detail: string }> => {
+    const ver = await run('gh', ['--version'], root, 5_000);
+    if (!ver.ok) return { installed: false, authOk: false, detail: '' };
+    const authArgs = parsed.host !== 'github.com' ? ['auth', 'status', '--hostname', parsed.host] : ['auth', 'status'];
+    const auth = await run('gh', authArgs, root, 8_000);
+    const combined = `${auth.stdout}\n${auth.stderr}`.trim();
+    if (auth.ok || isHostLoggedIn(combined, parsed.host)) {
+      return { installed: true, authOk: true, detail: '' };
+    }
+    return { installed: true, authOk: false, detail: stripAnsi(combined).split('\n').filter(Boolean).slice(0, 3).join('；') };
+  };
+
+  // 自建域名未包含 github/gitlab 关键字时（例如 git.example.com），依次通过本地 CLI 配置、仓库特征文件、CLI 登录态识别
+  let cachedGlabCheck: { installed: boolean; authOk: boolean; detail: string } | null = null;
+  let cachedGhCheck: { installed: boolean; authOk: boolean; detail: string } | null = null;
+  if (provider === 'unknown') {
+    if (hasGlabConfiguredHost(parsed.host)) provider = 'gitlab';
+    else if (hasGhConfiguredHost(parsed.host)) provider = 'github';
+    else if (existsSync(join(root, '.gitlab-ci.yml')) || existsSync(join(root, '.gitlab'))) provider = 'gitlab';
+    else {
+      cachedGlabCheck = await checkGlabAuth();
+      if (cachedGlabCheck.authOk) {
+        provider = 'gitlab';
+      } else {
+        cachedGhCheck = await checkGhAuth();
+        if (cachedGhCheck.authOk) provider = 'github';
       }
     }
   }
 
   if (provider === 'github') {
-    const ver = await run('gh', ['--version'], root, 5_000);
-    if (!ver.ok) {
+    const st = cachedGhCheck ?? (await checkGhAuth());
+    if (!st.installed) {
       const installCmd = process.platform === 'darwin' ? 'brew install gh' : process.platform === 'win32' ? 'winget install GitHub.cli' : 'sudo apt install gh';
       return {
         provider, host: parsed.host, repoSlug: parsed.repoSlug, remoteName, remoteUrl,
         cli: 'gh', cliAvailable: false, authOk: false,
-        hint: `未检测到 GitHub CLI（gh），请先在终端执行 \`${installCmd}\` 并运行 \`gh auth login\``,
+        hint: `未在系统 PATH 中找到 GitHub CLI（gh），请安装（\`${installCmd}\`）并运行 \`gh auth login${parsed.host !== 'github.com' ? ` --hostname ${parsed.host}` : ''}\``,
       };
     }
-    const authArgs = parsed.host !== 'github.com' ? ['auth', 'status', '--hostname', parsed.host] : ['auth', 'status'];
-    const auth = await run('gh', authArgs, root, 8_000);
     return {
       provider, host: parsed.host, repoSlug: parsed.repoSlug, remoteName, remoteUrl,
-      cli: 'gh', cliAvailable: true, authOk: auth.ok,
-      ...(auth.ok ? {} : { hint: `GitHub CLI 尚未登录，请在终端运行 \`gh auth login${parsed.host !== 'github.com' ? ` --hostname ${parsed.host}` : ''}\`` }),
+      cli: 'gh', cliAvailable: true, ...(ghPath ? { cliPath: ghPath } : {}), authOk: st.authOk,
+      ...(st.authOk ? {} : {
+        hint: `已找到 gh${ghPath ? `（${ghPath}）` : ''}，但尚未登录 ${parsed.host}。请在终端运行 \`gh auth login${parsed.host !== 'github.com' ? ` --hostname ${parsed.host}` : ''}\`${st.detail ? `（返回：${st.detail}）` : ''}`,
+      }),
     };
   }
 
   if (provider === 'gitlab') {
-    const ver = await run('glab', ['--version'], root, 5_000);
-    if (!ver.ok) {
+    const st = cachedGlabCheck ?? (await checkGlabAuth());
+    if (!st.installed) {
       const installCmd = process.platform === 'darwin' ? 'brew install glab' : process.platform === 'win32' ? 'winget install GLab.GLab' : 'brew install glab';
       return {
         provider, host: parsed.host, repoSlug: parsed.repoSlug, remoteName, remoteUrl,
         cli: 'glab', cliAvailable: false, authOk: false,
-        hint: `未检测到 GitLab CLI（glab），请先安装（\`${installCmd}\`）并运行 \`glab auth login\``,
+        hint: `已识别为自建 GitLab（${parsed.host}），但未找到 glab CLI。请安装（\`${installCmd}\`）或确认 glab 已加入系统 PATH，再运行 \`glab auth login --hostname ${parsed.host}\``,
       };
     }
-    const authArgs = parsed.host !== 'gitlab.com' ? ['auth', 'status', '--hostname', parsed.host] : ['auth', 'status'];
-    const auth = await run('glab', authArgs, root, 8_000);
     return {
       provider, host: parsed.host, repoSlug: parsed.repoSlug, remoteName, remoteUrl,
-      cli: 'glab', cliAvailable: true, authOk: auth.ok,
-      ...(auth.ok ? {} : { hint: `GitLab CLI 尚未登录，请在终端运行 \`glab auth login${parsed.host !== 'gitlab.com' ? ` --hostname ${parsed.host}` : ''}\`` }),
+      cli: 'glab', cliAvailable: true, ...(glabPath ? { cliPath: glabPath } : {}), authOk: st.authOk,
+      ...(st.authOk ? {} : {
+        hint: `已识别为 GitLab（${parsed.host}）且找到 glab${glabPath ? `（${glabPath}）` : ''}，但登录校验未通过。请运行 \`glab auth login --hostname ${parsed.host}\`${st.detail ? `（glab 返回：${st.detail}）` : ''}`,
+      }),
     };
   }
 
+  const glabInstalled = cachedGlabCheck?.installed ?? !!glabPath;
+  const ghInstalled = cachedGhCheck?.installed ?? !!ghPath;
+  const diagParts = [
+    glabInstalled ? `已检测到 glab${glabPath ? `（${glabPath}）` : ''}${cachedGlabCheck?.detail ? `，但未登录 ${parsed.host}：${cachedGlabCheck.detail}` : `，尚未登录 ${parsed.host}`}` : '未检测到 glab',
+    ghInstalled ? `已检测到 gh` : '未检测到 gh',
+  ];
   return {
     provider: 'unknown',
     host: parsed.host,
@@ -328,9 +510,9 @@ export async function detectForge(dir: string, knownRoot?: string): Promise<Forg
     remoteName,
     remoteUrl,
     cli: null,
-    cliAvailable: false,
+    cliAvailable: glabInstalled || ghInstalled,
     authOk: false,
-    hint: `暂未识别托管平台（${parsed.host}），目前支持 GitHub（gh）与 GitLab（glab）`,
+    hint: `未能自动确认自建域名「${parsed.host}」的平台类型（${diagParts.join('；')}）。若是自建 GitLab，请确认已执行 \`glab auth login --hostname ${parsed.host}\` 后再点重新检测。`,
   };
 }
 
@@ -518,7 +700,8 @@ async function fetchGithubPr(root: string, forge: ForgeInfo, prNumber?: number):
 
 async function fetchGitlabMr(root: string, forge: ForgeInfo, mrNumber?: number): Promise<PullRequestInfo | null> {
   const target = mrNumber ? [String(mrNumber)] : [];
-  const view = await run('glab', ['mr', 'view', ...target, '-F', 'json'], root);
+  const env = glabEnv(forge);
+  const view = await run('glab', ['mr', 'view', ...target, '-F', 'json'], root, undefined, env);
   if (!view.ok) {
     const errLower = (view.stderr || view.stdout).toLowerCase();
     if (errLower.includes('no open merge request') || errLower.includes('no merge request available') || errLower.includes('404')) return null;
@@ -533,7 +716,7 @@ async function fetchGitlabMr(root: string, forge: ForgeInfo, mrNumber?: number):
   const checks: PrCheckItem[] = [];
   const headPipeline = data.head_pipeline as { id?: number; status?: string; web_url?: string } | undefined;
   if (encProject && headPipeline?.id) {
-    const jobsRes = await run('glab', ['api', ...hostArgs, `projects/${encProject}/pipelines/${headPipeline.id}/jobs?per_page=50`], root);
+    const jobsRes = await run('glab', ['api', ...hostArgs, `projects/${encProject}/pipelines/${headPipeline.id}/jobs?per_page=50`], root, undefined, env);
     if (jobsRes.ok && jobsRes.stdout.trim()) {
       try {
         const jobs = JSON.parse(jobsRes.stdout) as Record<string, unknown>[];
@@ -559,7 +742,7 @@ async function fetchGitlabMr(root: string, forge: ForgeInfo, mrNumber?: number):
 
   const comments: PrReviewComment[] = [];
   if (encProject && iid) {
-    const notesRes = await run('glab', ['api', ...hostArgs, `projects/${encProject}/merge_requests/${iid}/notes?per_page=50`], root);
+    const notesRes = await run('glab', ['api', ...hostArgs, `projects/${encProject}/merge_requests/${iid}/notes?per_page=50`], root, undefined, env);
     if (notesRes.ok && notesRes.stdout.trim()) {
       try {
         const notes = JSON.parse(notesRes.stdout) as Record<string, unknown>[];
@@ -613,13 +796,13 @@ async function fetchGitlabMr(root: string, forge: ForgeInfo, mrNumber?: number):
 }
 
 /** 获取当前分支（或指定编号）的远端 PR / MR 全景状态、CI 检查结果与 Review 评论 */
-export async function prStatus(dir: string, prNumber?: number): Promise<PullRequestOverview> {
+export async function prStatus(dir: string, prNumber?: number, refresh = false): Promise<PullRequestOverview> {
   const root = await resolveRepoRoot(dir);
   if (!root) {
-    const forge = await detectForge(dir);
+    const forge = await detectForge(dir, undefined, refresh);
     return { forge, branch: null, defaultBranch: 'main', ahead: 0, behind: 0, hasUpstream: false, pr: null };
   }
-  const [forge, sync] = await Promise.all([detectForge(root, root), branchSyncInfo(root)]);
+  const [forge, sync] = await Promise.all([detectForge(root, root, refresh), branchSyncInfo(root)]);
   if (!forge.cliAvailable || !forge.authOk || forge.provider === 'unknown') {
     return { forge, ...sync, pr: null };
   }
@@ -704,7 +887,7 @@ export async function prCreate(dir: string, input: PrCreateInput): Promise<PrCre
     ...(input.draft ? ['--draft'] : []),
     '--yes',
   ];
-  const res = await run('glab', args, root, 30_000);
+  const res = await run('glab', args, root, 30_000, glabEnv(forge));
   if (!res.ok) throw new Error(`创建 GitLab MR 失败：${(res.stderr || res.stdout).trim()}`);
   const created = await fetchGitlabMr(root, forge);
   const urlMatch = /https?:\/\/\S+/.exec(`${res.stdout}\n${res.stderr}`);
@@ -784,7 +967,7 @@ export async function prCiLogs(
     const encProject = encodeURIComponent(forge.repoSlug ?? '');
     const hostArgs = forge.host && forge.host !== 'gitlab.com' ? ['--hostname', forge.host] : [];
     if (!jobId) throw new Error('未找到失败的 GitLab CI Job');
-    const res = await run('glab', ['api', ...hostArgs, `projects/${encProject}/jobs/${jobId}/trace`], root, 35_000);
+    const res = await run('glab', ['api', ...hostArgs, `projects/${encProject}/jobs/${jobId}/trace`], root, 35_000, glabEnv(forge));
     if (!res.ok) throw new Error(`拉取 GitLab Job 日志失败：${(res.stderr || res.stdout).trim()}`);
     rawLog = res.stdout;
   }
@@ -852,7 +1035,7 @@ export async function prReply(
     return { provider: 'github', number: num, url: res.stdout.trim() || pr?.url || '', repliedInline: false };
   }
 
-  const res = await run('glab', ['mr', 'note', String(num), '-m', body], root);
+  const res = await run('glab', ['mr', 'note', String(num), '-m', body], root, undefined, glabEnv(forge));
   if (!res.ok) throw new Error(`发表 MR 评论失败：${(res.stderr || res.stdout).trim()}`);
   return { provider: 'gitlab', number: num, url: pr?.url ?? '', repliedInline: false };
 }
@@ -903,7 +1086,7 @@ export async function prMerge(
     ...(method === 'squash' ? ['-F', 'squash=true'] : []),
     ...(input.deleteRemoteBranch ? ['-F', 'should_remove_source_branch=true'] : []),
   ];
-  const res = await run('glab', glabArgs, root, 30_000);
+  const res = await run('glab', glabArgs, root, 30_000, glabEnv(forge));
   if (!res.ok) throw new Error(`合并 GitLab MR !${num} 失败：${(res.stderr || res.stdout).trim()}`);
   return { provider: 'gitlab', number: num, url: pr?.url ?? '', method };
 }

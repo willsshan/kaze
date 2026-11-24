@@ -368,4 +368,43 @@ describe('3. GitLab（glab）MR · Pipeline Trace · HTTP 路由闭环', () => {
 
     store.db.close();
   });
+
+  it('自建非 gitlab 域名（如 git.example.com）：即使 glab auth status 因其他 host 返回退出码 1，只要目标 host 已登录仍能准确识别并透传 GITLAB_HOST', async () => {
+    const repo = initGitRepo('git@git.example.com:team/backend.git', 'feat/self-hosted');
+    const seenEnvHosts: string[] = [];
+
+    setForgeRunnerForTest(async (bin, args, cwd, _timeout, extraEnv): Promise<CliExecResult> => {
+      if (bin === 'git') {
+        try {
+          return { ok: true, stdout: execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }), stderr: '', code: 0 };
+        } catch (e) {
+          return { ok: false, stdout: '', stderr: (e as Error).message, code: 1 };
+        }
+      }
+      if (bin === 'glab') {
+        if (extraEnv?.GITLAB_HOST) seenEnvHosts.push(extraEnv.GITLAB_HOST);
+        if (args[0] === '--version') return { ok: true, stdout: 'glab 1.53.0', stderr: '', code: 0 };
+        if (args[0] === 'auth') {
+          // 模拟 glab auth status 输出到 stderr 且因 gitlab.com 未登录而返回非 0 退出码
+          return {
+            ok: false,
+            code: 1,
+            stdout: '',
+            stderr: 'git.example.com\n  ✓ Logged in to git.example.com as alice\n  ✓ Git operations for git.example.com configured to use ssh protocol.\ngitlab.com\n  x No token provided',
+          };
+        }
+        if (args[0] === 'mr' && args[1] === 'view') {
+          return { ok: false, code: 1, stdout: '', stderr: 'no open merge request available for branch' };
+        }
+      }
+      return { ok: false, stdout: '', stderr: 'not found', code: 1 };
+    });
+
+    const ov = await prStatus(repo);
+    expect(ov.forge.provider).toBe('gitlab');
+    expect(ov.forge.host).toBe('git.example.com');
+    expect(ov.forge.cliAvailable).toBe(true);
+    expect(ov.forge.authOk).toBe(true);
+    expect(seenEnvHosts).toContain('git.example.com');
+  });
 });

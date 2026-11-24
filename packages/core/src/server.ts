@@ -462,8 +462,9 @@ export function createApp(deps: AppDeps) {
     if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
     const numRaw = c.req.query('number');
     const prNumber = numRaw ? Number(numRaw) || undefined : undefined;
+    const refresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true';
     try {
-      return c.json(await prStatus(s.workspace, prNumber));
+      return c.json(await prStatus(s.workspace, prNumber, refresh));
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);
     }

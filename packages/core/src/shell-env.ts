@@ -4,8 +4,8 @@ import { execFileSync } from 'node:child_process';
 
 let cached: string | undefined;
 
-export function shellPath(): string {
-  if (cached !== undefined) return cached;
+export function shellPath(refresh = false): string {
+  if (cached !== undefined && !refresh) return cached;
   let p = process.env.PATH ?? '';
   if (process.platform !== 'win32') {
     try {
@@ -15,7 +15,13 @@ export function shellPath(): string {
     } catch {
       // 取不到就用自带的 PATH
     }
-    const extra = ['/opt/homebrew/bin', '/usr/local/bin', `${process.env.HOME}/.local/bin`, `${process.env.HOME}/.cargo/bin`];
+    const home = process.env.HOME ?? '';
+    const extra = [
+      '/opt/homebrew/bin',
+      '/opt/homebrew/sbin',
+      '/usr/local/bin',
+      ...(home ? [`${home}/.local/bin`, `${home}/go/bin`, `${home}/.cargo/bin`, `${home}/.asdf/shims`, `${home}/.local/share/mise/shims`] : []),
+    ];
     p = [...new Set([...p.split(':'), ...extra])].filter(Boolean).join(':');
   }
   return (cached = p);

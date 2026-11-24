@@ -168,7 +168,13 @@ export const api = {
   gitDiff: (id: string, path?: string) => json<{ diff: string }>(`/sessions/${id}/git/diff${path ? `?${new URLSearchParams({ path })}` : ''}`),
   gitCommit: (id: string, message: string, paths?: string[]) => json<{ sha: string; branch: string | null; summary: string }>(`/sessions/${id}/git/commit`, { method: 'POST', body: JSON.stringify({ message, ...(paths ? { paths } : {}) }) }),
   gitPush: (id: string) => json<{ branch: string; remote: string; summary: string }>(`/sessions/${id}/git/push`, { method: 'POST', body: '{}' }),
-  gitPr: (id: string, number?: number) => json<PullRequestOverview>(`/sessions/${id}/git/pr${number ? `?number=${number}` : ''}`),
+  gitPr: (id: string, number?: number, refresh = false) => {
+    const q = new URLSearchParams();
+    if (number) q.set('number', String(number));
+    if (refresh) q.set('refresh', '1');
+    const qs = q.toString();
+    return json<PullRequestOverview>(`/sessions/${id}/git/pr${qs ? `?${qs}` : ''}`);
+  },
   gitPrCreate: (id: string, b: PrCreateInput) => json<PrCreateResult>(`/sessions/${id}/git/pr`, { method: 'POST', body: JSON.stringify(b) }),
   gitCiLogs: (id: string, opts: { prNumber?: number; jobId?: string; runId?: string; checkName?: string; tailLines?: number } = {}) => {
     const q = new URLSearchParams();
