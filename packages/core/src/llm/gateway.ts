@@ -47,6 +47,20 @@ export class ModelGateway {
 
   /** 这个模型真正支持的思考强度（按服务商官方的档位），不支持思考的只有「关」 */
   thinkingLevels(model: Model<any>): ThinkingLevel[] {
+    if (!model.reasoning) return ['off'];
+    // OpenAI 兼容接口里只有思考开关（不支持 reasoning_effort 也没有 thinking_budget）且无自定义档位映射的模型（如 kimi-k2.6、通义千问 3.7），
+    // 实际上只区分「关」和「开」，避免列出多档发出完全相同请求的伪选项。
+    const compat = model.compat as Record<string, unknown> | undefined;
+    if (
+      model.api === 'openai-completions' &&
+      !model.thinkingLevelMap &&
+      compat?.supportsReasoningEffort === false &&
+      !compat?.supportsThinkingTokenBudget &&
+      !compat?.thinkingTokenBudgetField &&
+      (!compat?.chatTemplateKwargs || !Object.keys(compat.chatTemplateKwargs as Record<string, unknown>).length)
+    ) {
+      return ['off', 'high'];
+    }
     const supported = getSupportedThinkingLevels(model) as string[];
     const levels = THINKING_LEVELS.filter((l) => supported.includes(l));
     return levels.length ? levels : ['off'];
@@ -60,18 +74,18 @@ export class ModelGateway {
     return levels.includes(c) ? c : levels.find((l) => THINKING_LEVELS.indexOf(l) > THINKING_LEVELS.indexOf(level)) ?? levels.at(-1)!;
   }
 
-  /** 输入框里可选的模型：每家推荐的几个；没填 Key 的标成不可用 */
+  /** 输入框里可选的模型：每家推荐的几个；没填 Key 的标成不可用（自定义接口允许无 Key） */
   listModels() {
     const out: { ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; levels: ThinkingLevel[]; contextWindow: number; cost: Model<any>['cost']; available: boolean }[] = [];
-    const push = (provider: string, providerName: string, ids: string[]) => {
-      const available = !!this.apiKey(provider);
+    const push = (provider: string, providerName: string, ids: string[], forceAvailable = false) => {
+      const available = forceAvailable || !!this.apiKey(provider);
       for (const id of ids) {
         const m = this.models.getModel(provider, id);
         if (m) out.push({ ref: `${provider}/${m.id}`, provider, providerName, id: m.id, name: m.name, reasoning: !!m.reasoning, levels: this.thinkingLevels(m), contextWindow: m.contextWindow, cost: m.cost, available });
       }
     };
     for (const p of PRESETS) if (this.apiKey(p.id)) push(p.id, p.name, p.models);
-    for (const c of this.config.get().providers ?? []) push(c.id, c.name, c.models);
+    for (const c of this.config.get().providers ?? []) push(c.id, c.name, c.models, true);
     // 一个 Key 都没有时至少把默认的列出来，界面能提示去填 Key
     if (!out.length) push('deepseek', 'DeepSeek', PRESETS[0].models);
     return out;
@@ -87,19 +101,24 @@ export class ModelGateway {
       })),
       ...(this.config.get().providers ?? []).map((c) => ({
         id: c.id, name: c.name, hint: c.api === 'anthropic' ? 'Anthropic 兼容接口' : 'OpenAI 兼容接口', kind: 'custom' as const,
-        hasKey: !!this.apiKey(c.id), isDefault: main === c.id, baseUrl: c.baseUrl, api: c.api, models: c.models,
+        hasKey: true, isDefault: main === c.id, baseUrl: c.baseUrl, api: c.api, models: c.models,
       })),
     ];
   }
 
-  /** 把某家设为默认：对话用它的主模型，后台杂活用它的小模型 */
+  /** 把某家设为默认：对话用它的主模型，后台杂活用它的小模型，并同步把默认思考强度对齐到新主模型支持的档位 */
   setDefault(providerId: string) {
     const preset = PRESETS.find((p) => p.id === providerId);
     const custom = (this.config.get().providers ?? []).find((c) => c.id === providerId);
     const main = preset?.main ?? custom?.models[0];
     const small = preset?.small ?? custom?.models.at(-1);
     if (!main || !small) throw new Error('这个服务商还没有可用的模型');
-    this.config.update({ models: { 'kaze-main': { provider: providerId, model: main }, 'kaze-small': { provider: providerId, model: small } } });
+    const nextModel = this.models.getModel(providerId, main);
+    const nextThinking = nextModel ? this.clampThinking(nextModel, this.config.get().thinking) : this.config.get().thinking;
+    this.config.update({
+      models: { 'kaze-main': { provider: providerId, model: main }, 'kaze-small': { provider: providerId, model: small } },
+      thinking: nextThinking,
+    });
   }
 
   /** 某家用来做后台杂活的小模型（测试连接也用它，便宜） */
@@ -113,7 +132,11 @@ export class ModelGateway {
   }
 
   apiKey(provider: string): string | undefined {
-    return apiKeyFor(provider) ?? (this.config.get().providers ?? []).find((c) => c.id === provider)?.key;
+    const envKey = apiKeyFor(provider);
+    if (envKey) return envKey;
+    const custom = (this.config.get().providers ?? []).find((c) => c.id === provider);
+    if (custom) return custom.key || 'not-needed';
+    return undefined;
   }
 
   /** 给 Pi Agent 用的流式调用函数。 */

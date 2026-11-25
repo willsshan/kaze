@@ -707,7 +707,7 @@ code { font-size: 12px; background: var(--surface); padding: 3px 8px; border-rad
 .mp-pill.lv1 { border-color: color-mix(in srgb, var(--lv1) 45%, var(--border)); }
 .mp-pill.lv2 { border-color: color-mix(in srgb, var(--lv2) 50%, var(--border)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lv2) 10%, transparent); }
 .mp-pill.lv3 { border-color: color-mix(in srgb, var(--lv3) 55%, var(--border)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lv3) 12%, transparent), 0 0 14px color-mix(in srgb, var(--lv3) 25%, transparent); animation: mp-breathe 2.4s ease-in-out infinite; }
-.mp-name { font-weight: 500; }
+.mp-name { font-weight: 500; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mp-effort { font-size: 11px; font-weight: 600; background: var(--lv-grad); -webkit-background-clip: text; background-clip: text; color: transparent; animation: mp-pop-in .35s cubic-bezier(.34, 1.56, .64, 1); }
 .mp-caret { color: var(--muted); transition: transform .25s cubic-bezier(.34, 1.56, .64, 1); }
 .mp-pill.open .mp-caret { transform: rotate(180deg); }
@@ -731,6 +731,10 @@ code { font-size: 12px; background: var(--surface); padding: 3px 8px; border-rad
 .mp-level { font-size: 12px; font-weight: 600; letter-spacing: 0; color: var(--muted); animation: mp-pop-in .3s cubic-bezier(.34, 1.56, .64, 1); }
 .mp-level.lv1, .mp-level.lv2, .mp-level.lv3 { background: var(--lv-grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .mp-divider { height: 1px; background: var(--border); margin: 8px 6px 4px; }
+.mp-models-scroll { max-height: min(360px, 48vh); overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding-right: 2px; }
+.mp-group { display: flex; flex-direction: column; gap: 1px; }
+.mp-group + .mp-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
+.mp-group-label { padding: 2px 10px 3px; font-size: 11px; font-weight: 600; color: var(--muted); }
 
 .mp-model { position: relative; width: 100%; display: flex; gap: 10px; align-items: flex-start; text-align: left; padding: 9px 10px; border-radius: 10px; border: 1px solid transparent; transition: background .15s, border-color .2s, transform .12s; }
 .mp-model:hover:not(:disabled) { background: var(--surface); }
@@ -754,7 +758,7 @@ code { font-size: 12px; background: var(--surface); padding: 3px 8px; border-rad
 .mp-rail, .mp-fill { position: absolute; top: 50%; left: 0; height: 6px; margin-top: -3px; border-radius: 3px; }
 .mp-rail { right: 0; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); }
 .mp-fill { right: 0; background: var(--lv-grad); overflow: hidden; clip-path: inset(0 calc((1 - var(--p)) * 100%) 0 0 round 3px); transition: clip-path .35s cubic-bezier(.34, 1.56, .64, 1); }
-.mp-fill::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 60px; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .6), transparent); animation: mp-flow calc(2.6s - var(--near) * .6s) linear infinite; }
+.mp-fill::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 60px; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .6), transparent); animation: mp-flow calc(2.6s - var(--p) * 1.8s) linear infinite; }
 .mp-stop { position: absolute; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; background: var(--border); transition: background .2s, transform .25s cubic-bezier(.34, 1.56, .64, 1); }
 .mp-stop.on { background: rgba(255, 255, 255, .9); transform: scale(.7); }
 .mp-thumb { position: absolute; top: 50%; left: calc(var(--p) * 100%); width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 2px var(--muted), 0 2px 6px rgba(0, 0, 0, .25); transition: left .35s cubic-bezier(.34, 1.56, .64, 1), box-shadow .25s, transform .2s; }

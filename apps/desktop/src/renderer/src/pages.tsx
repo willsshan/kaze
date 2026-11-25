@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, formatCost, formatTokens, resetConnection, type BalanceRow, type Config, type JournalDetail, type JournalEntry, type NotesInfo, type SandboxInfo } from './api.ts';
+import { api, formatCost, formatTokens, resetConnection, type BalanceRow, type Config, type JournalDetail, type JournalEntry, type ModelInfo, type NotesInfo, type SandboxInfo, type Thinking } from './api.ts';
+import { clampTo, levelsOf, levelsSummary } from './picker.tsx';
 import { ProviderSetup } from './providers.tsx';
 import { APPROVAL } from './workspace.tsx';
 import { AboutUpdate } from './update.tsx';
@@ -26,17 +27,52 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
   onKeySaved: () => Promise<void>;
 }) {
   const [config, setConfig] = useState<Config | null>(null);
+  const [models, setModels] = useState<ModelInfo[]>([]);
   const [sandbox, setSandbox] = useState<(SandboxInfo & { enabled: boolean }) | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [rate, setRate] = useState('');
 
-  useEffect(() => {
-    void api.settings().then((c) => {
-      setConfig(c);
-      setRate(String(c.currency.usdToCny));
-    });
-    void api.sandboxStatus().then(setSandbox).catch(() => {});
+  const reloadConfigAndModels = useCallback(async () => {
+    const [c, m] = await Promise.all([api.settings(), api.models().catch(() => ({ models: [] as ModelInfo[] }))]);
+    setConfig(c);
+    setRate(String(c.currency.usdToCny));
+    setModels(m.models.filter((x) => x.available));
   }, []);
+
+  useEffect(() => {
+    void reloadConfigAndModels();
+    void api.sandboxStatus().then(setSandbox).catch(() => {});
+  }, [reloadConfigAndModels]);
+
+  const saveDefaultModel = async (slot: 'kaze-main' | 'kaze-small', ref: string) => {
+    if (!config) return;
+    const slash = ref.indexOf('/');
+    if (slash < 0) return;
+    const provider = ref.slice(0, slash);
+    const model = ref.slice(slash + 1);
+    const next = await api.updateSettings({ models: { ...config.models, [slot]: { provider, model } } });
+    setConfig(next);
+    await onSettingsChanged();
+  };
+
+  const saveDefaultThinking = async (thinking: Thinking) => {
+    if (!config) return;
+    const next = await api.updateSettings({ thinking });
+    setConfig(next);
+    await onSettingsChanged();
+  };
+
+  const mainModelRef = config ? `${config.models['kaze-main'].provider}/${config.models['kaze-main'].model}` : '';
+  const mainModelInfo = models.find((m) => m.ref === mainModelRef);
+  const mainLevels = levelsOf(mainModelInfo);
+  const effectiveThinking = config ? clampTo(mainLevels, config.thinking) : 'off';
+
+  const groupedModels = [...models.reduce((map, m) => {
+    const list = map.get(m.provider) ?? { name: m.providerName, items: [] as ModelInfo[] };
+    list.items.push(m);
+    map.set(m.provider, list);
+    return map;
+  }, new Map<string, { name: string; items: ModelInfo[] }>()).values()];
 
   const connect = async (path: string | null, create = false) => {
     if (!path) return;
@@ -101,8 +137,75 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
         后台整理记忆、起标题用它便宜的小模型（现在是 {config?.models['kaze-small'].model}）。
       </p>
       <section className="box prov-box">
-        <ProviderSetup mode="settings" onReady={() => { void onKeySaved(); void onSettingsChanged(); }} />
+        <ProviderSetup
+          mode="settings"
+          onChanged={() => { void reloadConfigAndModels(); void onSettingsChanged(); }}
+          onReady={() => { void reloadConfigAndModels(); void onKeySaved(); void onSettingsChanged(); }}
+        />
       </section>
+      {config && models.length > 0 && (
+        <section className="box" style={{ marginTop: 10 }}>
+          <div className="row">
+            <div>
+              <div>默认对话模型（主模型）</div>
+              <div className="muted small">新对话默认使用该模型；每个对话也可以在输入框左下角单独切换</div>
+            </div>
+            <select
+              value={mainModelRef}
+              onChange={(e) => void saveDefaultModel('kaze-main', e.target.value)}
+            >
+              {!models.some((m) => m.ref === mainModelRef) && (
+                <option value={mainModelRef}>
+                  {config.models['kaze-main'].model}
+                </option>
+              )}
+              {groupedModels.map((g) => (
+                <optgroup key={g.name} label={g.name}>
+                  {g.items.map((m) => <option key={m.ref} value={m.ref}>{m.name}</option>)}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+          <div className="row">
+            <div>
+              <div>默认思考强度</div>
+              <div className="muted small">随主模型支持的档位自动同步（当前主模型：{levelsSummary(mainLevels)}）</div>
+            </div>
+            <select
+              value={effectiveThinking}
+              disabled={mainLevels.length <= 1}
+              onChange={(e) => void saveDefaultThinking(e.target.value as Thinking)}
+            >
+              {mainLevels.map((l) => (
+                <option key={l.value} value={l.value}>
+                  {mainLevels.length === 1 && l.value !== 'off' ? `固定 · ${l.label}` : l.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="row">
+            <div>
+              <div>后台小模型</div>
+              <div className="muted small">用于后台整理记忆、给对话起标题和命令安全审查（建议选速度快、便宜的模型）</div>
+            </div>
+            <select
+              value={`${config.models['kaze-small'].provider}/${config.models['kaze-small'].model}`}
+              onChange={(e) => void saveDefaultModel('kaze-small', e.target.value)}
+            >
+              {!models.some((m) => m.ref === `${config.models['kaze-small'].provider}/${config.models['kaze-small'].model}`) && (
+                <option value={`${config.models['kaze-small'].provider}/${config.models['kaze-small'].model}`}>
+                  {config.models['kaze-small'].model}
+                </option>
+              )}
+              {groupedModels.map((g) => (
+                <optgroup key={g.name} label={g.name}>
+                  {g.items.map((m) => <option key={m.ref} value={m.ref}>{m.name}</option>)}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+        </section>
+      )}
 
       <h2>审批方式</h2>
       <p className="muted small">

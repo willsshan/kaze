@@ -110,6 +110,7 @@ export function App() {
   const [hasKey, setHasKey] = useState(true);
   const [notes, setNotes] = useState<NotesInfo | null>(null);
   const [, setCurrencyTick] = useState(0);
+  const [modelsTick, setModelsTick] = useState(0);
   const [coreError, setCoreError] = useState<string | null>(null);
   /** null：还在判断；true：显示首次引导 */
   const [onboarding, setOnboarding] = useState<boolean | null>(null);
@@ -219,6 +220,7 @@ export function App() {
     const c = await api.settings();
     setCurrency(c.currency);
     setCurrencyTick((t) => t + 1);
+    setModelsTick((t) => t + 1);
   }, []);
 
   // 更新后第一次打开：弹出这次更新了什么（刚装好走引导的不弹）
@@ -290,7 +292,10 @@ export function App() {
   };
 
   useEffect(() => {
-    if (view === 'chat') void refreshSkillNames();
+    if (view === 'chat') {
+      void refreshSkillNames();
+      setModelsTick((t) => t + 1);
+    }
   }, [view, refreshSkillNames]);
 
   const newChat = async (workspace?: string, server?: string, db?: string, draft?: string, worktree?: boolean | { branch?: string; baseRef?: string }) => {
@@ -653,6 +658,7 @@ export function App() {
                 group={group}
                 agents={agents}
                 skillNames={skillNames}
+                modelsTick={modelsTick}
                 onPickFolder={() => void newFolderChat()}
                 onGroupChanged={() => void refreshAgents()}
                 onOpenMember={(id) => void switchAgent(id)}
@@ -725,6 +731,7 @@ export function App() {
             onOpenDshImport={() => setDshImport(true)}
             onKeySaved={async () => {
               setHasKey(true);
+              setModelsTick((t) => t + 1);
               await refreshSessions();
               await refreshNotes();
             }}
@@ -900,9 +907,9 @@ function Welcome({ onPick, folder, db, agent, memory }: { onPick?: (text: string
   );
 }
 
-function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFolder, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory, onOpenForkedSession }: {
+function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTick = 0, onPickFolder, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory, onOpenForkedSession }: {
   /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字）；group：这是群聊话题 */
-  sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; skillNames?: Record<string, string>; onPickFolder?: () => void; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
+  sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; skillNames?: Record<string, string>; modelsTick?: number; onPickFolder?: () => void; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
   focus?: SearchTarget | null; onFocusDone?: () => void;
   onGroupChanged?: () => void; onOpenMember?: (id: string) => void; onGroupDeleted?: () => void;
   /** 标题栏的「项目记忆」：到记忆页打开这个文件夹的那篇 */
@@ -991,15 +998,27 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
     loadGit(d.workspace);
   }, [sessionId, loadChanges, loadGit, setTurns]);
 
+  const refreshModels = useCallback(() => {
+    void api.models().then((r) => setModels(r.models)).catch(() => {});
+  }, []);
+
   useEffect(() => {
     void load();
-    void api.models().then((r) => setModels(r.models));
-  }, [load]);
+    refreshModels();
+  }, [load, refreshModels]);
+
+  // 在设置页新增服务商、填 Key 或切换默认模型后，保持挂载中的对话立即同步最新可选模型与默认模型
+  useEffect(() => {
+    if (!modelsTick) return;
+    refreshModels();
+    void api.session(sessionId).then(setDetail).catch(() => {});
+  }, [modelsTick, sessionId, refreshModels]);
 
   const changeModel = async (model: string, thinking: Thinking) => {
     setDetail((d) => (d ? { ...d, model, thinking } : d));
     try {
-      await api.setSessionModel(sessionId, model, thinking);
+      const synced = await api.setSessionModel(sessionId, model, thinking);
+      setDetail((d) => (d ? { ...d, model: synced.model, thinking: synced.thinking } : d));
     } catch (e) {
       setError(String(e));
       void load();
@@ -1717,7 +1736,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, onPickFol
             </button>}
             {group && <span className="chip" title="每个成员用自己的模型，在它的单聊里换">各自的模型</span>}
             {detail && !group && (
-              <ModelPicker models={models} model={detail.model} thinking={detail.thinking} disabled={busy} onChange={(m, t) => void changeModel(m, t)} />
+              <ModelPicker key={sessionId} models={models} model={detail.model} thinking={detail.thinking} disabled={busy} onOpen={refreshModels} onChange={(m, t) => void changeModel(m, t)} />
             )}
             {detail?.server && !detail.server.missing
               ? <ServerPermPicker server={detail.server} onChange={(p) => void changeServerPerm(p)} />

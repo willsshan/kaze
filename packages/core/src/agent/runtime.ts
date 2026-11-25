@@ -390,7 +390,7 @@ export class Runtime {
         ? (qs, sig) => this.deps.questions!.ask(sessionId, qs, (e) => live.emit(e), sig)
         : undefined,
       runSubagent: !readOnly
-        ? (opts, signal) => this.runSubagent(sessionId, { workspace, model, thinkingLevel, readOnlyTools: subagentTools }, opts, signal)
+        ? (opts, signal) => this.runSubagent(sessionId, { workspace, model: live.agent.state.model, thinkingLevel: live.agent.state.thinkingLevel, readOnlyTools: subagentTools }, opts, signal)
         : undefined,
     });
     subagentTools = [...baseTools, ...workspaceToolList].filter((t) => READ_ONLY_TOOLS.has(t.name));
@@ -781,7 +781,7 @@ export class Runtime {
    * 换模型或思考强度：存进会话，并作为这个 Agent 以后新对话的默认值；正在用的 Agent 下一轮生效。
    * Kaze 自己的默认就是设置里的默认主模型（快速唤起等也用它）。
    */
-  setModel(sessionId: string, ref: string, level: ThinkingLevel) {
+  setModel(sessionId: string, ref: string, level: ThinkingLevel): { model: string; thinking: ThinkingLevel } {
     const model = this.gateway.resolveRef(ref);
     const thinking = this.gateway.clampThinking(model, level);
     const id = `${model.provider}/${model.id}`;
@@ -794,6 +794,7 @@ export class Runtime {
       live.agent.state.model = model;
       live.agent.state.thinkingLevel = thinking;
     }
+    return { model: id, thinking };
   }
 
   /** 这个对话的审批方式：对话里选过就用对话的，否则用设置里的默认 */

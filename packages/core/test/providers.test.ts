@@ -44,6 +44,17 @@ describe('服务商预设', () => {
       gw.setDefault('magpie');
       expect(gw.resolve('kaze-main')).toMatchObject({ id: 'claude-sonnet', baseUrl: 'http://127.0.0.1:3425/v1', api: 'openai-completions' });
       expect(gw.providers().find((p) => p.id === 'magpie')).toMatchObject({ hasKey: true, isDefault: true, kind: 'custom' });
+      // 无 Key 的自定义接口（如本机 Ollama / 内网网关）：同样可用且可设为默认
+      config.update({
+        providers: [
+          ...config.get().providers,
+          { id: 'custom-local', name: '本机 Ollama', api: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', models: ['qwen3:32b'] },
+        ],
+      });
+      gw.refreshCustom();
+      expect(gw.listModels().find((m) => m.ref === 'custom-local/qwen3:32b')).toMatchObject({ available: true, providerName: '本机 Ollama' });
+      expect(gw.providers().find((p) => p.id === 'custom-local')).toMatchObject({ hasKey: true, kind: 'custom' });
+      expect(gw.apiKey('custom-local')).toBeTruthy();
     } finally {
       process.env = saved;
     }
@@ -74,5 +85,63 @@ describe('服务商预设', () => {
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+
+  it('不同预设与自定义模型的思考强度按真实能力同步，换默认模型时自动对齐思考档位', () => {
+    const { gw, config } = setup();
+    // 内置多服务商：支持完整的 minimal / xhigh 档位，且严格匹配官方范围
+    expect(gw.thinkingLevels(gw.models.getModel('anthropic', 'claude-sonnet-5-5')!)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(gw.thinkingLevels(gw.models.getModel('anthropic', 'claude-haiku-5-5')!)).toEqual(['off', 'low', 'medium', 'high', 'xhigh', 'max']);
+    expect(gw.thinkingLevels(gw.models.getModel('openai', 'gpt-6.1-sol')!)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(gw.thinkingLevels(gw.models.getModel('google', 'gemini-4-argon')!)).toEqual(['low', 'medium', 'high']);
+    expect(gw.thinkingLevels(gw.models.getModel('google', 'gemini-3.5-flash-lite')!)).toEqual(['minimal', 'low', 'medium', 'high']);
+    expect(gw.thinkingLevels(gw.models.getModel('moonshotai-cn', 'kimi-k3')!)).toEqual(['low', 'high', 'max']);
+    // 只有开关的模型（Kimi K2.6、通义千问 3.7）只暴露「关 / 开」，不造假档位
+    expect(gw.thinkingLevels(gw.models.getModel('moonshotai-cn', 'kimi-k2.6')!)).toEqual(['off', 'high']);
+    expect(gw.thinkingLevels(gw.models.getModel('qwen', 'qwen-plus')!)).toEqual(['off', 'high']);
+    expect(gw.thinkingLevels(gw.models.getModel('qwen', 'qwen-max')!)).toEqual(['off', 'high']);
+    // 智谱 GLM-5.3 走官方 low / high / max
+    expect(gw.thinkingLevels(gw.models.getModel('zhipu', 'glm-5.3')!)).toEqual(['low', 'high', 'max']);
+
+    // 自定义 OpenAI / Anthropic 兼容中转站：自动识别已知模型与推理模型家族的思考档位，非推理模型为 off
+    config.update({
+      providers: [
+        {
+          id: 'custom-relay',
+          name: '中转站',
+          api: 'openai',
+          baseUrl: 'https://relay.example.com/v1',
+          models: ['claude-sonnet-5-5', 'gpt-5.4', 'gpt-4o', 'deepseek-v4-pro', 'qwen3:32b', 'glm-5.3'],
+        },
+        {
+          id: 'custom-claude',
+          name: 'Claude 代理',
+          api: 'anthropic',
+          baseUrl: 'https://claude-proxy.example.com',
+          models: ['claude-opus-4-7', 'claude-sonnet-4.6'],
+        },
+      ],
+    });
+    gw.refreshCustom();
+    expect(gw.thinkingLevels(gw.models.getModel('custom-relay', 'claude-sonnet-5-5')!)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(gw.thinkingLevels(gw.models.getModel('custom-relay', 'gpt-5.4')!)).toEqual(['off', 'low', 'medium', 'high', 'xhigh']);
+    expect(gw.thinkingLevels(gw.models.getModel('custom-relay', 'gpt-4o')!)).toEqual(['off']);
+    expect(gw.thinkingLevels(gw.models.getModel('custom-relay', 'deepseek-v4-pro')!)).toEqual(['off', 'low', 'high', 'max']);
+    expect(gw.thinkingLevels(gw.models.getModel('custom-relay', 'qwen3:32b')!)).toEqual(['off', 'low', 'medium', 'high']);
+    expect(gw.thinkingLevels(gw.models.getModel('custom-relay', 'glm-5.3')!)).toEqual(['low', 'high', 'max']);
+    // 通用 OpenAI 中转站必须关掉 supportsDeveloperRole，防止开启思考后发出 role:"developer" 导致 400
+    expect((gw.models.getModel('custom-relay', 'gpt-5.4')!.compat as Record<string, unknown> | undefined)?.supportsDeveloperRole).toBe(false);
+    // 第三方 Anthropic 代理保留自适应思考但不注入私有 mid-convo beta
+    expect(gw.thinkingLevels(gw.models.getModel('custom-claude', 'claude-opus-4-7')!)).toContain('xhigh');
+    expect(gw.thinkingLevels(gw.models.getModel('custom-claude', 'claude-sonnet-4.6')!)).toContain('max');
+    expect((gw.models.getModel('custom-claude', 'claude-opus-4-7')!.compat as Record<string, unknown> | undefined)?.supportsMidConvoEffort).toBeUndefined();
+
+    // 切换默认服务商时自动把 config.thinking 对齐到新主模型支持的档位
+    config.update({ thinking: 'off' });
+    gw.setDefault('anthropic'); // claude-sonnet-5-5 不支持 off，自动抬到 low
+    expect(config.get().thinking).toBe('low');
+    config.update({ thinking: 'xhigh' });
+    gw.setDefault('google'); // gemini-4-argon 最高 high，自动落到 high
+    expect(config.get().thinking).toBe('high');
   });
 });

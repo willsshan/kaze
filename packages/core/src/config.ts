@@ -6,9 +6,9 @@ import { join } from 'node:path';
 
 export type LogicalModel = 'kaze-main' | 'kaze-small';
 export type ModelRef = { provider: string; model: string };
-/** 思考强度。每个模型实际支持哪几档不一样（比如 DeepSeek 是 关 / 低 / 高 / 最高），见 ModelGateway.thinkingLevels */
-export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'max';
-export const THINKING_LEVELS: ThinkingLevel[] = ['off', 'low', 'medium', 'high', 'max'];
+/** 思考强度。每个模型实际支持哪几档不一样（比如 DeepSeek 是 关 / 低 / 高 / 最高，Claude 5.5 / GPT-6 是 低 / 中 / 高 / 极高 / 最高），见 ModelGateway.thinkingLevels */
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export const THINKING_LEVELS: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 /** 一个 MCP 服务的配置。stdio 用 command/args/env，http 用 url/headers */
 export type McpServerConfig = {

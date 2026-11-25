@@ -6,11 +6,20 @@ import { createProvider, type Model } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
+import { ANTHROPIC_MODELS } from '@earendil-works/pi-ai/providers/anthropic.models';
 import { DEEPSEEK_MODELS } from '@earendil-works/pi-ai/providers/deepseek.models';
 import { googleProvider } from '@earendil-works/pi-ai/providers/google';
+import { GOOGLE_MODELS } from '@earendil-works/pi-ai/providers/google.models';
+import { MINIMAX_CN_MODELS } from '@earendil-works/pi-ai/providers/minimax-cn.models';
 import { moonshotaiCnProvider } from '@earendil-works/pi-ai/providers/moonshotai-cn';
+import { MOONSHOTAI_CN_MODELS } from '@earendil-works/pi-ai/providers/moonshotai-cn.models';
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
+import { OPENAI_MODELS } from '@earendil-works/pi-ai/providers/openai.models';
 import { OPENROUTER_MODELS } from '@earendil-works/pi-ai/providers/openrouter.models';
+import { QWEN_TOKEN_PLAN_CN_MODELS } from '@earendil-works/pi-ai/providers/qwen-token-plan-cn.models';
+import { XAI_MODELS } from '@earendil-works/pi-ai/providers/xai.models';
+import { ZAI_CODING_CN_MODELS } from '@earendil-works/pi-ai/providers/zai-coding-cn.models';
+import { ZAI_MODELS } from '@earendil-works/pi-ai/providers/zai.models';
 import type { CustomProvider } from '../config.ts';
 
 export type Preset = {
@@ -41,7 +50,7 @@ export const PRESETS: Preset[] = [
     models: ['qwen-max', 'qwen-plus', 'qwen-flash'], main: 'qwen-plus', small: 'qwen-flash', region: 'cn', kind: 'compat',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     // 百炼的别名指向当前最新版本，价格按 OpenRouter 上对应版本估算
-    prices: { 'qwen-max': 'qwen/qwen3.7-max', 'qwen-plus': 'qwen/qwen-plus', 'qwen-flash': 'qwen/qwen3.7-flash' },
+    prices: { 'qwen-max': 'qwen/qwen3.7-max', 'qwen-plus': 'qwen/qwen3.7-plus', 'qwen-flash': 'qwen/qwen3.7-flash' },
   },
   {
     id: 'zhipu', name: '智谱 GLM', hint: '智谱开放平台', keyUrl: 'https://open.bigmodel.cn/usercenter/apikeys', keyPlaceholder: '一串字母数字',
@@ -102,17 +111,172 @@ function deepseekProvider() {
 const OPENROUTER = OPENROUTER_MODELS as unknown as Record<string, Model<any>>;
 const openrouterModel = (id: string) => Object.values(OPENROUTER).find((m) => m.id === id);
 
-/** OpenAI 兼容接口的一个模型。价格不知道时为 0，界面上显示「价格未知」 */
+// 按官方目录 + OpenRouter 目录建立只读索引，供兼容预设（千问、智谱）和自定义接口自动匹配模型的真实思考能力、档位、上下文窗口和参考价格
+let catalogIndex: { official: Map<string, Model<any>>; openrouter: Map<string, Model<any>> } | null = null;
+function getCatalogIndex() {
+  if (catalogIndex) return catalogIndex;
+  const official = new Map<string, Model<any>>();
+  const addOfficial = (dict: Record<string, Model<any>>, transform?: (m: Model<any>) => Model<any>) => {
+    for (const raw of Object.values(dict)) {
+      const m = transform ? transform(raw) : raw;
+      const key = m.id.toLowerCase();
+      if (!official.has(key)) official.set(key, m);
+    }
+  };
+  addOfficial(ANTHROPIC_MODELS as unknown as Record<string, Model<any>>);
+  addOfficial(OPENAI_MODELS as unknown as Record<string, Model<any>>);
+  addOfficial(GOOGLE_MODELS as unknown as Record<string, Model<any>>);
+  addOfficial(DEEPSEEK_MODELS as unknown as Record<string, Model<any>>, (m) => ({ ...m, thinkingLevelMap: { ...DEEPSEEK_EFFORT } }));
+  addOfficial(MOONSHOTAI_CN_MODELS as unknown as Record<string, Model<any>>);
+  addOfficial(ZAI_CODING_CN_MODELS as unknown as Record<string, Model<any>>);
+  addOfficial(ZAI_MODELS as unknown as Record<string, Model<any>>);
+  addOfficial(QWEN_TOKEN_PLAN_CN_MODELS as unknown as Record<string, Model<any>>);
+  addOfficial(XAI_MODELS as unknown as Record<string, Model<any>>);
+  addOfficial(MINIMAX_CN_MODELS as unknown as Record<string, Model<any>>);
+
+  const openrouter = new Map<string, Model<any>>();
+  for (const m of Object.values(OPENROUTER)) {
+    const key = m.id.toLowerCase();
+    if (!openrouter.has(key)) openrouter.set(key, m);
+    // 去掉 vendor/ 前缀做次级索引（跳过 :batch / :nitro 等路由变体）
+    if (!key.includes(':') && key.includes('/')) {
+      const short = key.slice(key.lastIndexOf('/') + 1);
+      if (!openrouter.has(short)) openrouter.set(short, m);
+    }
+  }
+  catalogIndex = { official, openrouter };
+  return catalogIndex;
+}
+
+/** 构造模型名归一化候选（去掉 vendor/、:free 标签、日期后缀、dot/dash 版本号互转） */
+function modelLookupKeys(raw: string): string[] {
+  const seen = new Set<string>();
+  const add = (s: string) => {
+    const v = s.trim().toLowerCase();
+    if (v && !seen.has(v)) seen.add(v);
+  };
+  const base = raw.trim().toLowerCase();
+  const variants = [base];
+  const noTag = base.replace(/:[^/]+$/, '');
+  if (noTag !== base) variants.push(noTag);
+  for (const v of [...variants]) {
+    if (v.includes('/')) variants.push(v.slice(v.lastIndexOf('/') + 1));
+  }
+  for (const v of variants) {
+    add(v);
+    // 去掉常见日期后缀或 thinking 后缀再匹配一次
+    const stripped = v.replace(/-(?:20\d{2}-?\d{2}-?\d{2}|thinking)$/, '');
+    add(stripped);
+    // Claude 等模型在 OpenRouter 用点号（4.6），在官方用连字符（4-6）
+    for (const s of [v, stripped]) {
+      const toDash = s.replace(/(claude-(?:opus|sonnet|haiku|fable)-)(\d+)\.(\d+)/g, '$1$2-$3');
+      const toDot = s.replace(/(claude-(?:opus|sonnet|haiku|fable)-)(\d+)-(\d+)/g, '$1$2.$3');
+      add(toDash);
+      add(toDot);
+    }
+  }
+  return [...seen];
+}
+
+/** 查已知目录里的模型元信息；按「官方目录优先，OpenRouter 兜底」解析思考档位与上下文上限 */
+function lookupCatalogModel(id: string, priceRef?: string): { spec?: Model<any>; price?: Model<any> } {
+  const { official, openrouter } = getCatalogIndex();
+  const findIn = (map: Map<string, Model<any>>, raw: string) => {
+    for (const k of modelLookupKeys(raw)) {
+      const hit = map.get(k);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  const price = priceRef ? openrouterModel(priceRef) : undefined;
+  const spec = findIn(official, id)
+    ?? (priceRef ? findIn(official, priceRef) : undefined)
+    ?? price
+    ?? findIn(openrouter, id);
+  return { spec, price: price ?? (spec?.cost?.input || spec?.cost?.output ? spec : undefined) };
+}
+
+/** 目录里没收录的私有/本地模型名：识别常见支持思考的家族（如 deepseek-r1 / deepseek-reasoner / qwen3:32b / qwq / *-thinking） */
+const REASONING_NAME_RE = /(?:^|\/)(?:deepseek-(?:r1|reasoner|v4)|qwq|qwen3(?:\.\d+)?|o[134](?:-|$)|gpt-[56](?:-|\.|$)|claude-(?:3[.-]7|4|5|(?:opus|sonnet|haiku|fable)-[45])|gemini-(?:2\.5|3|4)|glm-[45]|kimi-k[23]|grok-4|minimax-m[23])|(?:^|[-_:/])(?:thinking|reasoner)(?:$|[-_:/])/i;
+const DEFAULT_CUSTOM_THINKING_MAP = { minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null } as const;
+
+/** 根据兼容接口地址和参考模型构造安全的 compat 配置，避免向非 OpenAI / 非 Anthropic 中转站发不兼容字段 */
+function buildCompatForEndpoint(api: 'openai' | 'anthropic', baseUrl: string, spec: Model<any> | undefined, reasoning: boolean): { compat?: Record<string, unknown>; thinkingLevelMap?: Record<string, string | null> } {
+  const url = baseUrl.toLowerCase();
+  const rawMap = spec?.thinkingLevelMap ? { ...spec.thinkingLevelMap } as Record<string, string | null> : undefined;
+  const specCompat = spec?.compat as Record<string, unknown> | undefined;
+
+  if (api === 'anthropic') {
+    if (url.includes('api.anthropic.com') && spec?.api === 'anthropic-messages') {
+      return { compat: specCompat ? { ...specCompat } : undefined, thinkingLevelMap: rawMap };
+    }
+    // 第三方 Anthropic 兼容代理：只保留自适应思考开关，不发送 Anthropic 私有 beta 头与 mid-convo system effort 块
+    const compat = specCompat?.forceAdaptiveThinking === true
+      ? { forceAdaptiveThinking: true, supportsTemperature: false }
+      : undefined;
+    return { compat, thinkingLevelMap: rawMap };
+  }
+
+  // OpenAI 兼容接口（openai-completions）
+  if (url.includes('openrouter.ai')) {
+    return { compat: { thinkingFormat: 'openrouter', supportsDeveloperRole: false, supportsStore: false }, thinkingLevelMap: rawMap };
+  }
+  if (url.includes('deepseek.com')) {
+    return {
+      compat: { supportsStore: false, supportsDeveloperRole: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true, thinkingFormat: 'deepseek', supportsReasoningEffort: true },
+      thinkingLevelMap: rawMap ?? { ...DEEPSEEK_EFFORT },
+    };
+  }
+  if (url.includes('open.bigmodel.cn') || url.includes('api.z.ai')) {
+    const supportsEffort = typeof specCompat?.supportsReasoningEffort === 'boolean' ? specCompat.supportsReasoningEffort : !!rawMap;
+    return {
+      compat: { supportsStore: false, supportsDeveloperRole: false, maxTokensField: 'max_tokens', thinkingFormat: 'zai', supportsReasoningEffort: supportsEffort, supportsStrictMode: true },
+      thinkingLevelMap: rawMap,
+    };
+  }
+  if (url.includes('dashscope.aliyuncs.com') || url.includes('aliyuncs.com')) {
+    const supportsEffort = specCompat?.thinkingFormat === 'qwen' ? !!specCompat.supportsReasoningEffort : false;
+    return {
+      compat: { supportsStore: false, supportsDeveloperRole: false, thinkingFormat: 'qwen', supportsReasoningEffort: supportsEffort, supportsStrictMode: true },
+      thinkingLevelMap: supportsEffort ? rawMap : undefined,
+    };
+  }
+  if (url.includes('api.openai.com')) {
+    return { compat: { thinkingFormat: 'openai', supportsReasoningEffort: true }, thinkingLevelMap: rawMap };
+  }
+  // 其他通用 OpenAI 兼容中转（OneAPI / NewAPI / LiteLLM / magpie / Ollama / vLLM 等）：
+  // 关键：supportsDeveloperRole: false 避免 reasoning=true 时发出 role:"developer" 被不兼容网关 400 拒掉；
+  // 并且把 off:'none' 去掉，关思考时直接不带 reasoning_effort，兼容性最好。
+  const safeMap = rawMap ? { ...rawMap } : undefined;
+  if (safeMap && safeMap.off === 'none') delete safeMap.off;
+  return {
+    compat: reasoning ? { supportsStore: false, supportsDeveloperRole: false, thinkingFormat: 'openai', supportsReasoningEffort: true } : undefined,
+    thinkingLevelMap: safeMap,
+  };
+}
+
+/** OpenAI / Anthropic 兼容接口的一个模型。自动对齐已知模型的思考档位、上下文窗口和参考价格；价格未知时为 0 */
 function compatModel(provider: string, baseUrl: string, api: 'openai' | 'anthropic', id: string, name?: string, priceRef?: string): Model<any> {
-  const ref = priceRef ? openrouterModel(priceRef) : undefined;
+  const { spec, price } = lookupCatalogModel(id, priceRef);
+  const inferredReasoning = !spec && REASONING_NAME_RE.test(id);
+  const reasoning = spec ? !!spec.reasoning : inferredReasoning;
+  const { compat, thinkingLevelMap } = buildCompatForEndpoint(
+    api,
+    baseUrl,
+    spec,
+    reasoning,
+  );
+  const finalMap = thinkingLevelMap ?? (inferredReasoning && !compat?.thinkingFormat?.toString().match(/^qwen$/) ? { ...DEFAULT_CUSTOM_THINKING_MAP } : undefined);
   return {
     id, name: name ?? id, provider, baseUrl,
     api: api === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
-    reasoning: false,
+    reasoning,
+    ...(finalMap ? { thinkingLevelMap: finalMap } : {}),
+    ...(compat ? { compat } : {}),
     input: ['text'],
-    cost: ref?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: ref?.contextWindow ?? 128_000,
-    maxTokens: Math.min(ref?.maxTokens ?? 16_384, 32_768),
+    cost: price?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: spec?.contextWindow ?? price?.contextWindow ?? 128_000,
+    maxTokens: Math.min(spec?.maxTokens ?? price?.maxTokens ?? 16_384, 32_768),
   } as Model<any>;
 }
 

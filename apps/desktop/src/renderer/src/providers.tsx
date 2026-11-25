@@ -5,7 +5,7 @@ import { api, resetConnection, type ProviderInfo } from './api.ts';
 // 选一家 → 填 Key → 保存并测试；也可以接自定义的 OpenAI / Anthropic 兼容地址，本机在跑 magpie 时一键接入。
 type Test = { kind: 'idle' | 'testing' | 'ok' | 'error'; msg?: string };
 
-export function ProviderSetup({ mode, onReady }: { mode: 'onboarding' | 'settings'; onReady?: (ok: boolean) => void }) {
+export function ProviderSetup({ mode, onReady, onChanged }: { mode: 'onboarding' | 'settings'; onReady?: (ok: boolean) => void; onChanged?: () => void }) {
   const [list, setList] = useState<ProviderInfo[] | null>(null);
   const [magpie, setMagpie] = useState(false);
   const [sel, setSel] = useState<string | null>(null);
@@ -24,10 +24,17 @@ export function ProviderSetup({ mode, onReady }: { mode: 'onboarding' | 'setting
   const check = async (id: string) => {
     setTest({ kind: 'testing' });
     const r = await api.testModel(id);
-    if (!r.ok) { setTest({ kind: 'error', msg: r.error }); onReady?.(false); return; }
+    if (!r.ok) {
+      await reload();
+      setTest({ kind: 'error', msg: r.error });
+      onChanged?.();
+      onReady?.(false);
+      return;
+    }
     if (mode === 'onboarding') await api.setDefaultProvider(id);
     await reload();
-    setTest({ kind: 'ok', msg: `连接成功（${r.model}）${mode === 'onboarding' ? '，Kaze 会用它和你对话' : ''}` });
+    setTest({ kind: 'ok', msg: `连接成功（${r.model}）${mode === 'onboarding' ? '，Kaze 会用它和你对话' : '，现在可在下方或对话输入框左下角随时切换'}` });
+    onChanged?.();
     onReady?.(true);
   };
 
@@ -72,8 +79,8 @@ export function ProviderSetup({ mode, onReady }: { mode: 'onboarding' | 'setting
         <CustomForm
           key={sel}
           initial={current?.kind === 'custom' ? current : null}
-          onSaved={async (id) => { await reload(); setSel(id); await check(id); }}
-          onDeleted={async () => { setSel(null); await reload(); }}
+          onSaved={async (id) => { await reload(); setSel(id); onChanged?.(); await check(id); }}
+          onDeleted={async () => { setSel(null); await reload(); onChanged?.(); }}
         />
       ) : current && (
         <KeyForm p={current} busy={test.kind === 'testing'} onSaved={() => check(current.id)} />
@@ -84,7 +91,7 @@ export function ProviderSetup({ mode, onReady }: { mode: 'onboarding' | 'setting
       {test.kind === 'error' && <div className="error">{test.msg}</div>}
       {mode === 'settings' && current && current.hasKey && !current.isDefault && test.kind !== 'testing' && (
         <div className="prov-actions">
-          <button className="btn-outline" onClick={() => void api.setDefaultProvider(current.id).then(reload).then(() => setTest({ kind: 'ok', msg: `已把 ${current.name} 设为默认：新对话用它的主模型，后台整理用它的小模型` }))}>设为默认</button>
+          <button className="btn-outline" onClick={() => void api.setDefaultProvider(current.id).then(reload).then(() => { onChanged?.(); onReady?.(true); setTest({ kind: 'ok', msg: `已把 ${current.name} 设为默认：新对话用它的主模型，后台整理用它的小模型` }); })}>设为默认</button>
           <span className="muted small">默认服务商：新对话用它的主模型，后台整理记忆用它便宜的小模型</span>
         </div>
       )}

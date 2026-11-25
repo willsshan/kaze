@@ -601,8 +601,8 @@ export function createApp(deps: AppDeps) {
     if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);
     const { model, thinking } = await c.req.json<{ model: string; thinking: ThinkingLevel }>();
     if (!THINKING_LEVELS.includes(thinking)) return c.json({ error: 'bad thinking level' }, 400);
-    runtime.setModel(id, model, thinking);
-    return c.json({ ok: true });
+    const synced = runtime.setModel(id, model, thinking);
+    return c.json({ ok: true, ...synced });
   });
   app.get('/models', (c) => c.json({ models: gateway.listModels(), defaultModel: (() => { const m = gateway.resolve('kaze-main'); return `${m.provider}/${m.id}`; })(), defaultThinking: gateway.clampThinking(gateway.resolve('kaze-main'), config.get().thinking) }));
   app.get('/sessions/:id/messages', (c) => {
@@ -736,12 +736,23 @@ export function createApp(deps: AppDeps) {
   app.put('/settings', async (c) => {
     const patch = await c.req.json<Partial<Config>>();
     if (patch.approval !== undefined && !APPROVAL_MODES.includes(patch.approval)) return c.json({ error: 'bad approval mode' }, 400);
-    const updated = config.update(patch);
+    if (patch.thinking !== undefined && !THINKING_LEVELS.includes(patch.thinking)) return c.json({ error: 'bad thinking level' }, 400);
+    let nextPatch: Partial<Config> = patch;
+    if (patch.models !== undefined || patch.thinking !== undefined) {
+      const current = config.get();
+      const mainRef = patch.models?.['kaze-main'] ?? current.models['kaze-main'];
+      const mainModel = gateway.models.getModel(mainRef.provider, mainRef.model);
+      if (mainModel) {
+        const clamped = gateway.clampThinking(mainModel, patch.thinking ?? current.thinking);
+        nextPatch = { ...patch, thinking: clamped };
+      }
+    }
+    const updated = config.update(nextPatch);
     if (patch.browser !== undefined) {
       await browser?.close();
       runtime.invalidate();
     }
-    if (patch.sandbox !== undefined) {
+    if (patch.sandbox !== undefined || patch.models !== undefined || patch.thinking !== undefined) {
       runtime.invalidate();
     }
     return c.json(updated);

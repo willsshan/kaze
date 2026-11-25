@@ -1,5 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, FilePreviewResult, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, TreeEntry, UserQuestion, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+import type { BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, FilePreviewResult, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, ThinkingLevel, TreeEntry, UserQuestion, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
 export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, FilePreviewResult, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, TreeEntry, UserQuestion, SandboxConfig, SandboxInfo, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
@@ -60,10 +60,10 @@ export type ProjectMemoryDetail = ProjectMemory & { body: string; exists: boolea
 export type Group = GroupInfo & { topics: number; noticePath: string | null };
 export type { GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep };
 export type GroupTemplate = { key: string; name: string; intro: string; goal: string; mode?: GroupMode; roles: { key: string; name: string; role: string; avatar: string; color: string; intro: string; skills?: string[] }[] };
-export type Thinking = 'off' | 'low' | 'medium' | 'high' | 'max';
+export type Thinking = ThinkingLevel;
 export type ModelInfo = {
   ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean;
-  /** 这个模型真正支持的思考强度，按服务商官方的档位（DeepSeek：关 / 低 / 高 / 最高） */
+  /** 这个模型真正支持的思考强度，按服务商官方的档位（DeepSeek：关 / 低 / 高 / 最高；Claude 5.5 / GPT-6：低 / 中 / 高 / 极高 / 最高） */
   levels: Thinking[]; contextWindow: number; available: boolean;
   cost: { input: number; output: number; cacheRead: number };
 };
@@ -206,7 +206,7 @@ export const api = {
   usage: (days = 14) => json<UsageRow[]>(`/usage?days=${days}`),
   models: () => json<{ models: ModelInfo[]; defaultModel: string; defaultThinking: Thinking }>('/models'),
   setSessionModel: (id: string, model: string, thinking: Thinking) =>
-    json<{ ok: boolean }>(`/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ model, thinking }) }),
+    json<{ ok: boolean; model: string; thinking: Thinking }>(`/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ model, thinking }) }),
   updateSettings: (patch: Partial<Config>) => json<Config>('/settings', { method: 'PUT', body: JSON.stringify(patch) }),
   notes: () => json<NotesInfo>('/notes'),
   setNotes: (path: string | null, create = false) => json<NotesStatus>('/notes', { method: 'PUT', body: JSON.stringify({ path, create }) }),
