@@ -85,6 +85,58 @@ function setup(opts: { env?: ServerEnv; perm?: ServerPerm; output?: string; answ
   return { store, servers, srv, session, run, ran, files, uploads, updates, downloads: realpathSync(downloads), asked, reviewed, changes, setPerm: (p: ServerPerm) => { perm = p; } };
 }
 
+describe('通用/项目会话按名字指定多台服务器', () => {
+  it('不绑定 serverId 时通过 server 参数路由到指定服务器并遵守各自权限，且 includeLocalRead=false 不重复暴露 local_read_file', async () => {
+    const store = new Store(':memory:');
+    const servers = new Servers(store.db, mkdtempSync(join(tmpdir(), 'kaze-ssh-multi-')));
+    const prod = servers.add({ name: '线上Web', alias: null, host: '10.0.0.1', user: 'deploy', port: 22, env: 'prod', perm: 'read', hostKey: 'ssh-ed25519 AAAA', fingerprint: 'SHA256:p' });
+    const testSrv = servers.add({ name: '测试机A', alias: null, host: '10.0.0.2', user: 'deploy', port: 22, env: 'test', perm: 'ask', hostKey: 'ssh-ed25519 BBBB', fingerprint: 'SHA256:t' });
+    const session = store.createSession('kaze', '通用对话');
+    const ran: { server: string; command: string }[] = [];
+    const ssh = {
+      exec: async (s: { name: string }, command: string) => {
+        ran.push({ server: s.name, command });
+        return { exitCode: 0, output: `from ${s.name}\n`, status: 'done', durationMs: 5 };
+      },
+      readFile: async (s: { name: string }, path: string) => `content:${s.name}:${path}`,
+    } as unknown as Ssh;
+    const list = serverTools({
+      sessionId: session.id,
+      servers,
+      ssh,
+      changes: new Changes(store.db),
+      perm: (s) => s?.perm ?? 'read',
+      confirm: async () => true,
+      remembered: () => false,
+      review: async () => ({ allow: false, why: '' }),
+      unattended: () => false,
+      local: { ws: new Workspace(homedir(), { computer: true }), named: () => false, downloads: mkdtempSync(join(tmpdir(), 'kaze-dl-')) },
+      includeLocalRead: false,
+    });
+    const map = Object.fromEntries(list.map((t) => [t.name, t]));
+    expect(map.local_read_file).toBeUndefined();
+    expect(map.server_upload).toBeDefined();
+
+    // 多台服务器时不填 server 参数会提示可用列表
+    const missing = await map.server_run.execute('c1', { command: 'uptime', reason: '看负载' } as never);
+    expect((missing.content[0] as { text: string }).text).toContain('要填 server');
+    expect((missing.content[0] as { text: string }).text).toContain('线上Web');
+    expect((missing.content[0] as { text: string }).text).toContain('测试机A');
+
+    // 指定服务器名可以分别路由并各自遵守权限：线上Web 只看会拦写命令，测试机A 允许确认执行
+    const okRead = await map.server_run.execute('c2', { server: prod.name, command: 'uptime', reason: '看负载' } as never);
+    expect((okRead.content[0] as { text: string }).text).toContain('from 线上Web');
+    const blockedWrite = await map.server_run.execute('c3', { server: prod.name, command: 'systemctl restart nginx', reason: '重启', effect: '重启 nginx', impact: '短暂中断', undo: '再次重启' } as never);
+    expect((blockedWrite.content[0] as { text: string }).text).toContain('只看');
+    const okWrite = await map.server_run.execute('c4', { server: testSrv.name, command: 'systemctl restart nginx', reason: '重启', effect: '重启 nginx', impact: '测试中断', undo: '再次重启' } as never);
+    expect((okWrite.content[0] as { text: string }).text).toContain('from 测试机A');
+    expect(ran).toEqual([
+      { server: '线上Web', command: 'uptime' },
+      { server: '测试机A', command: 'systemctl restart nginx' },
+    ]);
+  });
+});
+
 describe('服务器工具：权限', () => {
   it('只看：查看类的直接执行，会改东西的拦下、不发到服务器上', async () => {
     const env = setup({ perm: 'read' });

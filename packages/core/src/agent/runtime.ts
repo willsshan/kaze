@@ -11,7 +11,7 @@ import type { Journal } from '../vault/journal.ts';
 import type { Notes } from '../vault/notes.ts';
 import { needsApproval, taskGrant, type Approvals, type ApprovalMode, type ApprovalRequest, type TaskGrant } from './approvals.ts';
 import type { Questions, UserQuestion } from './questions.ts';
-import { TASK_PREFIX, buildSystemPrompt, splitRefs, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
+import { TASK_PREFIX, buildSystemPrompt, splitRefs, splitResources, stripTaskPrefix, stripTime, withTime, type Snapshot } from './prompt.ts';
 import { dayKey, type MemoryService } from '../memory/memory.ts';
 import { buildTools, describeTool, residentNote } from './tools.ts';
 import { SUMMARY_REQUEST, compactLimits, contextTokens, estimateMessages, injectSummary, planCut, renderForSummary } from './compact.ts';
@@ -325,6 +325,8 @@ export class Runtime {
     ];
     // 用户加了数据库：每个对话都能查（用名字指定哪一个）；连着数据库的对话只查它
     const dbs = session?.db ? (boundDb ? [boundDb] : []) : this.deps.databases?.list() ?? [];
+    // 用户加了服务器：普通/项目对话里也能按名字指定操作；连着服务器的对话只操作它；连着数据库的对话不混用服务器
+    const availableServers = session?.server ? (server ? [server] : []) : session?.db ? [] : this.deps.servers?.list() ?? [];
     const browserOn = !!(this.deps.browser && this.deps.config.get().browser.enabled && !session?.server);
     const spillDir = this.deps.dataDir ? join(this.deps.dataDir, 'command-logs') : undefined;
     const sandboxOpts = workspace && !workspace.computer && this.deps.config.get().sandbox.enabled
@@ -394,17 +396,26 @@ export class Runtime {
         : undefined,
     });
     subagentTools = [...baseTools, ...workspaceToolList].filter((t) => READ_ONLY_TOOLS.has(t.name));
+    const canUploadLocal = (abs: string) => {
+      if (named(abs)) return true;
+      if (workspace && !workspace.computer) {
+        const rel = relative(workspace.root, abs);
+        return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+      }
+      return false;
+    };
     const tools = baseTools
       .concat(workspaceToolList)
-      .concat(server && this.deps.servers && this.deps.ssh && this.deps.changes ? serverTools({
-        sessionId, serverId: server.id, servers: this.deps.servers, ssh: this.deps.ssh, changes: this.deps.changes,
-        perm: () => this.serverPerm(sessionId),
+      .concat(availableServers.length && this.deps.servers && this.deps.ssh && this.deps.changes ? serverTools({
+        sessionId, serverId: session?.server ?? undefined, servers: this.deps.servers, ssh: this.deps.ssh, changes: this.deps.changes,
+        perm: (srv) => this.serverPerm(sessionId, srv),
         confirm,
         remembered: (req) => this.deps.approvals.isRemembered(sessionId, req),
         review: (input, signal) => this.reviewServer(sessionId, live, input, signal),
         unattended: () => live.unattended,
-        // 电脑上的文件只碰用户点过名的（存密钥的地方照样不行），下载默认放到「下载」文件夹
-        local: { ws: new Workspace(homedir(), { computer: true, deny }), named, downloads: join(homedir(), 'Downloads') },
+        // 电脑上的文件只碰用户点过名的（项目对话里同时允许上传项目文件夹内的文件），下载默认放到「下载」文件夹
+        local: { ws: new Workspace(homedir(), { computer: true, deny }), named: canUploadLocal, downloads: join(homedir(), 'Downloads') },
+        includeLocalRead: !workspace,
       }) : [])
       .concat(dbs.length && this.deps.databases && this.deps.dbClients ? databaseTools({
         sessionId, databases: this.deps.databases, clients: this.deps.dbClients, confirm,
@@ -446,6 +457,9 @@ export class Runtime {
           computer: !session?.workspace && !session?.server && !session?.db && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
           server: session?.server
             ? server ? { name: server.name, address: `${server.user ? `${server.user}@` : ''}${server.host}${server.port !== 22 ? `:${server.port}` : ''}`, env: server.env } : { name: '已删除的服务器', address: '', env: 'prod', missing: true }
+            : undefined,
+          servers: !session?.server && availableServers.length
+            ? availableServers.map((s) => ({ name: s.name, address: `${s.user ? `${s.user}@` : ''}${s.host}${s.port !== 22 ? `:${s.port}` : ''}`, env: s.env, perm: this.serverPerm(sessionId, s) }))
             : undefined,
           databases: dbs.map((d) => ({ name: d.name, kind: d.kind, version: d.version, env: d.env, perm: this.dbPerm(sessionId, d), database: d.database })),
           dbBound: session?.db ? (boundDb ? 'ok' : 'missing') : undefined,
@@ -691,7 +705,7 @@ export class Runtime {
     }
     emit({ type: 'done' });
     if (opts.unattended || opts.hidden || !agent.state.messages.some((m) => m.role === 'user')) return;
-    if (firstTurn) void this.title(sessionId, splitRefs(text).text || text);
+    if (firstTurn) void this.title(sessionId, splitResources(splitRefs(text).text).text || text);
     this.deps.onTurnEnd?.(sessionId);
   }
 
@@ -850,13 +864,13 @@ export class Runtime {
     }
   }
 
-  /** 这个对话对它连着的服务器的权限：对话单独改过的，没改过就跟着服务器；生产服务器最多「每步问我」 */
-  serverPerm(sessionId: string): ServerPerm {
+  /** 这个对话对某台服务器的权限：连着这台服务器、单独改过的用对话的，否则跟着服务器；生产服务器最多「每步问我」 */
+  serverPerm(sessionId: string, srv?: ServerInfo): ServerPerm {
     const s = this.store.getSession(sessionId);
-    const server = s?.server ? this.deps.servers?.get(s.server) : undefined;
-    if (!server) return 'read';
-    const own = SERVER_PERMS.includes(s!.serverPerm as ServerPerm) ? (s!.serverPerm as ServerPerm) : server.perm;
-    return clampPerm(server.env, own);
+    const target = srv ?? (s?.server ? this.deps.servers?.get(s.server) : undefined);
+    if (!target) return 'read';
+    const own = s?.server === target.id && SERVER_PERMS.includes(s.serverPerm as ServerPerm) ? (s.serverPerm as ServerPerm) : target.perm;
+    return clampPerm(target.env, own);
   }
 
   /** 这个对话对某个数据库的权限：连着这个数据库、单独改过的用对话的，否则跟着数据库；生产库最多「每步问我」 */

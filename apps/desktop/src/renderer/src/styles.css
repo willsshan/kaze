@@ -1905,9 +1905,41 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .q-custom:focus { border-color: var(--accent); }
 .q-history .q-hist-a { font-weight: 500; color: var(--text); }
 
-.file-mention-pop { max-height: 280px; overflow-y: auto; }
-.file-mention-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; }
-.file-mention-base { font-family: var(--mono); font-size: 12.5px; font-weight: 500; white-space: nowrap; }
+.file-mention-pop { width: 340px; max-height: 300px; overflow-y: auto; }
+.mention-section { padding: 4px 8px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.mention-section:not(:first-child) { margin-top: 4px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
+.mention-ico { flex-shrink: 0; }
+.mention-ico.db { color: var(--accent); }
+.mention-ico.srv { color: var(--sage); }
+.mention-env { flex-shrink: 0; font-size: 10.5px; font-weight: 600; padding: 0 5px; border-radius: 4px; line-height: 16px; }
+.mention-env.prod { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+.mention-env.test { background: color-mix(in srgb, var(--sage) 16%, transparent); color: var(--sage); }
+.mention-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-mention-text { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; flex: 1; }
+.file-mention-base { font-family: var(--mono); font-size: 12.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.res-chips { margin-bottom: 2px; }
+.res-chip { gap: 5px; }
+.res-chip.res-db { border-color: color-mix(in srgb, var(--accent) 32%, var(--border)); background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface)); }
+.res-chip.res-db > svg { color: var(--accent); }
+.res-chip.res-server { border-color: color-mix(in srgb, var(--sage) 35%, var(--border)); background: color-mix(in srgb, var(--sage) 10%, var(--surface)); }
+.res-chip.res-server > svg { color: var(--sage); }
+.res-kind { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+.res-env { font-size: 10px; font-weight: 600; padding: 0 4px; border-radius: 4px; line-height: 15px; flex-shrink: 0; }
+.res-env.prod { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.res-env.test { background: color-mix(in srgb, var(--sage) 18%, transparent); color: var(--sage); }
+.res-picker-wrap { position: relative; display: flex; }
+.res-btn { position: relative; }
+.res-btn.on { border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent); background: var(--accent-soft); }
+.res-btn-count { position: absolute; top: -4px; right: -4px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 10px; font-weight: 600; line-height: 14px; text-align: center; }
+.res-pop { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 20; width: 320px; max-height: min(360px, 50vh); overflow-y: auto; padding: 6px; border-radius: 13px; border: 1px solid var(--border); background: color-mix(in srgb, var(--card) 94%, transparent); backdrop-filter: blur(18px) saturate(1.4); -webkit-backdrop-filter: blur(18px) saturate(1.4); box-shadow: var(--shadow-lg); transform-origin: 18px 100%; animation: mp-open .18s cubic-bezier(.2, .9, .3, 1.15) both; }
+.res-group + .res-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
+.res-item { width: 100%; display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-radius: 9px; text-align: left; border: 1px solid transparent; transition: background .15s, border-color .15s; }
+.res-item:hover { background: var(--surface); }
+.res-item.on { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 28%, transparent); }
+.res-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.res-item-name { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; }
+.res-item-main .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.res-pop-tip { padding: 6px 9px 4px; margin-top: 4px; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
 .patch-group { display: flex; flex-direction: column; gap: 4px; }
 
 .git-chip.wt { border-color: color-mix(in srgb, var(--accent) 40%, transparent); }

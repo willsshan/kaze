@@ -94,6 +94,12 @@ export class Servers {
     return r && toServer(r);
   }
 
+  /** 按名字找（模型用名字指定服务器），也认 id */
+  find(nameOrId: string): ServerInfo | undefined {
+    const n = nameOrId.trim();
+    return this.list().find((s) => s.name === n) ?? this.get(n) ?? this.list().find((s) => s.name.toLowerCase() === n.toLowerCase());
+  }
+
   private checkName(name: string, except?: string): string {
     const n = name.replace(/\s+/g, ' ').trim().slice(0, 40);
     if (!n) throw new ServerError('名字不能为空');

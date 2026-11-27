@@ -14,11 +14,11 @@ import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
 import { getLive, liveSetters, retainLive, updateLive, useLive, useLiveStatus, type Turn } from './live.ts';
-import { CopyButton, RefChips, RenameInput, loadDraft, loadSent, rememberSent, saveDraft, splitRefs, withRefs } from './bits.tsx';
+import { CopyButton, RefChips, RenameInput, ResourceChips, loadDraft, loadSent, rememberSent, saveDraft, splitAttachments, withAttachments, type ResourceRef } from './bits.tsx';
 import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 import { BrowserApproval } from './rich.tsx';
 import { DshImportDialog } from './dsh.tsx';
-import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionDialog, useFileMentions } from './coding.tsx';
+import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionDialog, ResourcePickerButton, useFileMentions } from './coding.tsx';
 import { FileDrawer, SessionMenu } from './files.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
@@ -302,7 +302,7 @@ export function App() {
     try {
       const wtOpts = worktree ? (typeof worktree === 'object' ? { worktree: true, ...worktree } : { worktree: true }) : undefined;
       const s = await api.createSession(agentRef.current, workspace, server, db, wtOpts);
-      if (draft) saveDraft(s.id, splitRefs(draft));
+      if (draft) saveDraft(s.id, splitAttachments(draft));
       await refreshSessions();
       void refreshAgents();
       setCurrent(s.id);
@@ -671,7 +671,7 @@ export function App() {
                 onFocusDone={() => setFocus(null)}
                 onOpenProjectMemory={(root) => { setMemoryProject(root); setView('memory'); }}
                 onOpenForkedSession={async (id, draftText) => {
-                  if (draftText) saveDraft(id, splitRefs(draftText));
+                  if (draftText) saveDraft(id, splitAttachments(draftText));
                   await refreshSessions();
                   void refreshAgents();
                   setCurrent(id);
@@ -925,7 +925,11 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   const [input, setInput] = useState(() => loadDraft(sessionId).text);
   /** 输入框「+」引用的文件 */
   const [refs, setRefs] = useState<string[]>(() => loadDraft(sessionId).refs);
-  useEffect(() => saveDraft(sessionId, { text: input, refs }), [sessionId, input, refs]);
+  /** 通过 @ 或资源按钮选中的数据库 / 服务器 */
+  const [resources, setResources] = useState<ResourceRef[]>(() => loadDraft(sessionId).resources ?? []);
+  useEffect(() => saveDraft(sessionId, { text: input, refs, resources }), [sessionId, input, refs, resources]);
+  const [allDatabases, setAllDatabases] = useState<Database[]>([]);
+  const [allServers, setAllServers] = useState<Server[]>([]);
   /** 要一起发的图片（粘贴、拖进来、「+」选的） */
   const [images, setImages] = useState<PendingImage[]>(() => loadPendingImages(sessionId));
   const [dragging, setDragging] = useState(false);
@@ -975,8 +979,28 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   const members = group ? group.members.flatMap((id) => agents.find((a) => a.id === id) ?? []) : [];
   const who = (id?: string) => agents.find((a) => a.id === id);
   const [showSettings, setShowSettings] = useState(false);
+  const refreshResources = useCallback(() => {
+    void api.databases().then(setAllDatabases).catch(() => {});
+    void api.servers().then(setAllServers).catch(() => {});
+  }, []);
+  const selectableDbs = !group && !detail?.database ? allDatabases : [];
+  const selectableServers = !group && !detail?.server && !detail?.database ? allServers : [];
+  const resourceEnvOf = useCallback((r: ResourceRef): 'prod' | 'test' | undefined => {
+    if (r.kind === 'db') return allDatabases.find((d) => d.name === r.name)?.env;
+    return allServers.find((s) => s.name === r.name)?.env;
+  }, [allDatabases, allServers]);
+  const toggleResource = useCallback((r: ResourceRef) => {
+    setResources((prev) => prev.some((x) => x.kind === r.kind && x.name === r.name)
+      ? prev.filter((x) => !(x.kind === r.kind && x.name === r.name))
+      : [...prev, r]);
+  }, []);
   const mention = useMentions(members, input, setInput, inputRef);
-  const fileMention = useFileMentions(sessionId, !group ? detail?.workspace : null, input, setInput, setRefs, inputRef);
+  const fileMention = useFileMentions(sessionId, !group ? detail?.workspace : null, input, setInput, setRefs, inputRef, {
+    databases: selectableDbs,
+    servers: selectableServers,
+    setResources,
+    onOpen: refreshResources,
+  });
   const speaking = turns.findLast((t) => t.streaming)?.speaker;
   const loadChanges = useCallback(() => { void api.changes(sessionId).then(setChanges).catch(() => {}); }, [sessionId]);
   const loadGit = useCallback((ws?: string | null) => {
@@ -1005,14 +1029,16 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   useEffect(() => {
     void load();
     refreshModels();
-  }, [load, refreshModels]);
+    refreshResources();
+  }, [load, refreshModels, refreshResources]);
 
   // 在设置页新增服务商、填 Key 或切换默认模型后，保持挂载中的对话立即同步最新可选模型与默认模型
   useEffect(() => {
     if (!modelsTick) return;
     refreshModels();
+    refreshResources();
     void api.session(sessionId).then(setDetail).catch(() => {});
-  }, [modelsTick, sessionId, refreshModels]);
+  }, [modelsTick, sessionId, refreshModels, refreshResources]);
 
   const changeModel = async (model: string, thinking: Thinking) => {
     setDetail((d) => (d ? { ...d, model, thinking } : d));
@@ -1046,9 +1072,10 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     if (!confirm('回退到这一步提问之前？\n\n这一步及之后的对话消息会移除，Kaze 在这期间修改/新建/删除的文件会自动逆序恢复，你的原话会填回输入框。')) return;
     try {
       const r = await api.rewindSession(sessionId, seq);
-      const restored = splitRefs(r.restoredText);
+      const restored = splitAttachments(r.restoredText);
       setInput(restored.text);
       setRefs(restored.refs);
+      setResources(restored.resources);
       await load();
       onTurnDone();
       if (r.skippedFiles.length) {
@@ -1285,23 +1312,24 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
    * 输入框是空的才开始翻；翻的过程中一直按 ↑ / ↓ 换，打字或点一下输入框就停在当前这条；
    * ↓ 翻过最新的一条回到翻之前的草稿。
    */
-  const history = useRef<{ at: number; list: string[]; draft: { text: string; refs: string[] } } | null>(null);
+  const history = useRef<{ at: number; list: string[]; draft: { text: string; refs: string[]; resources: ResourceRef[] } } | null>(null);
   const recall = (dir: 1 | -1): boolean => {
     let h = history.current;
     if (!h) {
-      if (dir === -1 || input.trim() || refs.length) return false;
+      if (dir === -1 || input.trim() || refs.length || resources.length) return false;
       const own = turns.filter((t) => t.role === 'user').map((t) => t.text).reverse();
       const list = [...new Set([...own, ...loadSent()])].filter((t) => t.trim());
       if (!list.length) return false;
-      h = history.current = { at: -1, list, draft: { text: input, refs } };
+      h = history.current = { at: -1, list, draft: { text: input, refs, resources } };
     }
     const at = h.at + dir;
     if (at >= h.list.length) return true;
     h.at = at;
-    const next = at < 0 ? h.draft : splitRefs(h.list[at]);
+    const next = at < 0 ? h.draft : splitAttachments(h.list[at]);
     if (at < 0) history.current = null;
     setInput(next.text);
     setRefs(next.refs);
+    setResources(next.resources);
     requestAnimationFrame(() => {
       const ta = inputRef.current;
       if (ta) ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -1311,7 +1339,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
 
   const send = async (preset?: string) => {
     const typed = (preset ?? input).trim();
-    const text = preset ? typed : withRefs(typed, refs);
+    const text = preset ? typed : withAttachments(typed, refs, resources);
     const pics = preset ? [] : images;
     if (!text && !pics.length) return;
     if (busy) {
@@ -1323,6 +1351,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     if (!preset) {
       setInput('');
       setRefs([]);
+      setResources([]);
       setImages([]);
       mention.close();
       fileMention.close();
@@ -1337,7 +1366,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   /** 运行中插话纠偏（steer）或排队（queue） */
   const sendSteer = async (mode: 'steer' | 'queue', textArg?: string, picsArg?: PendingImage[], clearComposer = true) => {
     const typed = input.trim();
-    const text = textArg ?? withRefs(typed, refs);
+    const text = textArg ?? withAttachments(typed, refs, resources);
     const pics = picsArg ?? images;
     if ((!text && !pics.length) || group) return;
     try {
@@ -1350,6 +1379,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
       if (clearComposer) {
         setInput('');
         setRefs([]);
+        setResources([]);
         setImages([]);
         fileMention.close();
       }
@@ -1416,6 +1446,13 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     if (/^(https?:|mailto:|tel:|#)/i.test(href)) return false;
     if (href.startsWith('file://')) return true;
     return !!detail?.workspace && !detail.workspaceMissing;
+  };
+  const decodePreviewHref = (href: string): string => {
+    try {
+      return decodeURIComponent(href);
+    } catch {
+      return href;
+    }
   };
   return (
     <div className="chat">
@@ -1554,6 +1591,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
               rowRef={(el) => { rowRefs.current[i] = el; }}
               className={flash?.row === i ? `flash f${flash.n % 2}` : ''}
               onOpenRef={openFilePreview}
+              envOf={resourceEnvOf}
               onRewind={!group && !busy && t.seq != null ? () => void rewindTo(t.seq!) : undefined}
               onFork={!group && !busy && t.seq != null ? () => void forkFrom(t.seq!) : undefined}
             />
@@ -1583,14 +1621,17 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
                   <Markdown
                     remarkPlugins={[remarkGfm]}
                     components={{
-                      a: ({ href, children }) =>
-                        isLocalPreviewHref(href) ? (
-                          <button type="button" className="md-file-link" title={`在右侧直接预览 ${href}`} onClick={() => openFilePreview(href!)}>
-                            {children}
-                          </button>
-                        ) : (
-                          <a href={href} target="_blank" rel="noreferrer">{children}</a>
-                        ),
+                      a: ({ href, children }) => {
+                        if (isLocalPreviewHref(href)) {
+                          const decoded = decodePreviewHref(href!);
+                          return (
+                            <button type="button" className="md-file-link" title={`在右侧直接预览 ${decoded}`} onClick={() => openFilePreview(decoded)}>
+                              {children}
+                            </button>
+                          );
+                        }
+                        return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
+                      },
                     }}
                   >
                     {group ? withMentions(t.text, members) : t.text}
@@ -1659,6 +1700,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         >
           {dragging && <div className="drop-hint">{group ? '松手，把图片放进来' : '松手，把文件放进来'}</div>}
           <ImageStrip images={images} onRemove={(id) => setImages((l) => l.filter((x) => x.id !== id))} />
+          <ResourceChips resources={resources} envOf={resourceEnvOf} onRemove={toggleResource} />
           <RefChips refs={refs} onOpen={openFilePreview} onRemove={(p) => setRefs((r) => r.filter((x) => x !== p))} />
           <textarea
             ref={inputRef}
@@ -1669,12 +1711,14 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
                 : busy
                   ? '回答进行中：直接输入按 Enter 可插话纠偏（Alt+Enter 排队下一条）…'
                   : detail?.interactionMode === 'plan'
-                    ? `【规划模式】先和 ${agent?.name ?? 'Kaze'} 对齐方案（打 @ 可快速引用项目文件）…`
+                    ? `【规划模式】先和 ${agent?.name ?? 'Kaze'} 对齐方案（打 @ 可快速引用文件 / 数据库 / 服务器）…`
                     : detail?.workspace
                       ? detail.worktreeBranch
-                        ? `在「${folderName(detail.worktreeParent || detail.workspace)}」的隔离分支 ${detail.worktreeBranch} 里做点什么（打 @ 引用文件）…`
-                        : `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么（打 @ 引用文件）…`
-                      : `和 ${agent?.name ?? 'Kaze'} 说点什么…`
+                        ? `在「${folderName(detail.worktreeParent || detail.workspace)}」的隔离分支 ${detail.worktreeBranch} 里做点什么（打 @ 引用文件 / 数据库 / 服务器）…`
+                        : `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么（打 @ 引用文件 / 数据库 / 服务器）…`
+                      : (selectableDbs.length > 0 || selectableServers.length > 0)
+                        ? `和 ${agent?.name ?? 'Kaze'} 说点什么（打 @ 可选中数据库或服务器）…`
+                        : `和 ${agent?.name ?? 'Kaze'} 说点什么…`
             }
             rows={2}
             onChange={(e) => {
@@ -1734,6 +1778,16 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
             >
               <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
             </button>}
+            {!group && detail && (
+              <ResourcePickerButton
+                databases={selectableDbs}
+                servers={selectableServers}
+                selected={resources}
+                disabled={busy}
+                onOpen={refreshResources}
+                onToggle={toggleResource}
+              />
+            )}
             {group && <span className="chip" title="每个成员用自己的模型，在它的单聊里换">各自的模型</span>}
             {detail && !group && (
               <ModelPicker key={sessionId} models={models} model={detail.model} thinking={detail.thinking} disabled={busy} onOpen={refreshModels} onChange={(m, t) => void changeModel(m, t)} />
@@ -1749,7 +1803,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
             <span className="spacer" />
             {busy ? (
               <div className="composer-run-btns">
-                {!group && !!(input.trim() || refs.length || images.length) && (
+                {!group && !!(input.trim() || refs.length || resources.length || images.length) && (
                   <>
                     <button className="btn-outline small steer-btn" title="本轮结束后接着处理（Alt+Enter）" onClick={() => void sendSteer('queue')}>排队</button>
                     <button className="btn-primary small steer-btn" title="当前工具步跑完后立即插入纠偏（Enter）" onClick={() => void sendSteer('steer')}>插话</button>
@@ -1836,21 +1890,22 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
 }
 
 /** 用户说的一句话：引用的文件显示成标签，下面有复制、按轮次回退、分叉按钮（鼠标移上来出现） */
-function UserTurn({ text, images, seenBy, rowRef, className, onOpenRef, onRewind, onFork }: {
+function UserTurn({ text, images, seenBy, rowRef, className, onOpenRef, envOf, onRewind, onFork }: {
   text: string; images?: string[]; seenBy?: string; rowRef: (el: HTMLDivElement | null) => void; className: string;
-  onOpenRef?: (path: string) => void; onRewind?: () => void; onFork?: () => void;
+  onOpenRef?: (path: string) => void; envOf?: (r: ResourceRef) => 'prod' | 'test' | undefined; onRewind?: () => void; onFork?: () => void;
 }) {
-  const { text: body, refs } = splitRefs(text);
+  const { text: body, refs, resources } = splitAttachments(text);
   return (
     <div ref={rowRef} className={`user-row ${className}`}>
       <div className="user-col">
         {!!images?.length && <MessageImages urls={images} seenBy={seenBy} />}
-        {(body || refs.length > 0) && <div className="bubble find-scope">
+        {(body || refs.length > 0 || resources.length > 0) && <div className="bubble find-scope">
           {body}
+          {resources.length > 0 && <ResourceChips resources={resources} envOf={envOf} />}
           {refs.length > 0 && <RefChips refs={refs} onOpen={onOpenRef} />}
         </div>}
         <div className="msg-actions user-actions">
-          <CopyButton text={body || refs.join('\n')} />
+          <CopyButton text={body || refs.join('\n') || resources.map((r) => `${r.kind === 'db' ? '数据库' : '服务器'}：${r.name}`).join('\n')} />
           {onRewind && (
             <button className="copy-btn" title="回退到这一步之前（同时恢复之后改过的文件，原话填回输入框）" onClick={onRewind}>
               <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M3 6.5h6.5a3.5 3.5 0 1 1 0 7H6M5.5 4 3 6.5 5.5 9" /></svg>

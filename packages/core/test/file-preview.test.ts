@@ -94,6 +94,23 @@ describe('工作区文件树浏览与直接预览（preview.ts & HTTP 路由）'
     expect(body.kind).toBe('text');
     expect(body.highlightStart).toBe(1);
     expect(body.highlightEnd).toBe(2);
+
+    // Markdown 链接传入 URL 百分号编码的中文/空格路径也能正常预览并保留行号高亮
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    writeFileSync(join(dir, 'docs', '工单通知 WebSocket对接文档.md'), '# 标题\n第二行\n第三行\n');
+    const encodedRel = 'docs/' + encodeURIComponent('工单通知 WebSocket对接文档.md');
+    const cjkPreview = await previewWorkspaceFile(dir, `${encodedRel}#L2-L3`, [secretDir]);
+    expect(cjkPreview.kind).toBe('text');
+    if (cjkPreview.kind === 'text') {
+      expect(cjkPreview.path).toBe('docs/工单通知 WebSocket对接文档.md');
+      expect(cjkPreview.highlightStart).toBe(2);
+      expect(cjkPreview.highlightEnd).toBe(3);
+    }
+    const rEncoded = await app.request(`/sessions/${sess.id}/file?path=${encodeURIComponent(encodedRel)}`, { headers: auth });
+    expect(rEncoded.status).toBe(200);
+    const encodedBody = (await rEncoded.json()) as { kind: string; path: string };
+    expect(encodedBody.kind).toBe('text');
+    expect(encodedBody.path).toBe('docs/工单通知 WebSocket对接文档.md');
     store.db.close();
   });
 });

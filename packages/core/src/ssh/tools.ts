@@ -21,12 +21,13 @@ import type { Ssh } from './ssh.ts';
 
 export type ServerToolContext = {
   sessionId: string;
-  serverId: string;
+  /** 连着服务器的对话：只能操作这台（服务器 id），server 参数可不填；不填表示普通/项目对话，按名字指定任意已添加的服务器 */
+  serverId?: string;
   servers: Servers;
   ssh: Ssh;
   changes: Changes;
-  /** 这个对话现在对这台服务器的权限（服务器的设置，或者这个对话单独改过的） */
-  perm: () => ServerPerm;
+  /** 这个对话对这台服务器的权限（服务器的设置，或者连着它的对话单独改过的） */
+  perm: (s?: ServerInfo) => ServerPerm;
   /** 请用户确认；定时任务里没人在场时直接不同意 */
   confirm: (req: ApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   /** 用户在这个对话里勾过「不再询问」 */
@@ -40,6 +41,8 @@ export type ServerToolContext = {
    * （用「+」选过、拖进来、或在消息里写出了路径）；downloads：「下载」文件夹。不给就不能碰电脑上的文件
    */
   local?: { ws: Workspace; named: (abs: string) => boolean; downloads: string };
+  /** 是否注册 local_read_file（普通/项目对话已有 read_file，设为 false 避免重复） */
+  includeLocalRead?: boolean;
 };
 
 const DEFAULT_TIMEOUT = 120;
@@ -58,9 +61,9 @@ function tool<P extends TSchema>(def: {
 }
 
 const GONE = '这台服务器已经从 Kaze 里删掉了，不能再操作。告诉用户可以在「服务器」里重新添加。';
-const READ_ONLY = (name: string) =>
+const READ_ONLY = (name: string, bound: boolean) =>
   `Kaze 已经拦下，这条命令没有执行，也没有发到服务器上：服务器「${name}」现在是「只看」，只能执行查看类的命令。` +
-  '停下来告诉用户你想执行什么、为什么；用户可以在输入框下面把这个对话改成「每步问我」。不要换别的写法绕过去。';
+  `停下来告诉用户你想执行什么、为什么；用户可以${bound ? '在输入框下面把这个对话改成' : '在「服务器」页里把它改成'}「每步问我」。不要换别的写法绕过去。`;
 const DENIED = '用户没有同意，这次没有执行。停下来告诉用户你本来打算做什么，不要换别的命令绕过去。';
 const NOT_NAMED = (p: string) =>
   `${p} 不是用户在这个对话里给你的文件，Kaze 只能碰用户点过名的电脑上的文件，这次没有动它。` +
@@ -126,16 +129,32 @@ export function remoteFiles(servers: Servers, ssh: Ssh): RemoteFiles {
 }
 
 export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
-  const server = () => ctx.servers.get(ctx.serverId);
+  const names = () => ctx.servers.list().map((s) => `「${s.name}」`).join('、');
+  const find = (name?: string): ServerInfo | string => {
+    const want = name?.trim();
+    if (ctx.serverId) {
+      const s = ctx.servers.get(ctx.serverId);
+      if (!s) return GONE;
+      const other = want ? ctx.servers.find(want) : undefined;
+      if (other && other.id !== s.id) return `这个对话只连着服务器「${s.name}」，不能操作「${other.name}」。要操作别的服务器，请用户开一个普通对话，或者开一个连着那台服务器的对话。`;
+      return s;
+    }
+    if (!want) {
+      const all = ctx.servers.list();
+      return all.length === 1 ? all[0] : `要填 server：操作哪台服务器。可以用的：${names() || '（还没有添加服务器）'}`;
+    }
+    return ctx.servers.find(want) ?? `没有叫「${want}」的服务器。可以用的：${names() || '（还没有添加服务器）'}`;
+  };
+  const SERVER_PARAM = Type.Optional(Type.String({ description: '服务器的名字（用户在 Kaze 里起的名字）。对话连着服务器、或者只有一台服务器时可以不填' }));
 
   const log = (s: ServerInfo, kind: ServerLogKind, command: string, status: string, approved: string, extra: { exitCode?: number | null; durationMs?: number | null; output?: string } = {}) =>
     ctx.servers.log({ serverId: s.id, sessionId: ctx.sessionId, kind, command, status, approved, exitCode: extra.exitCode ?? null, durationMs: extra.durationMs ?? null, output: extra.output });
 
   /** 改东西之前：只看就拦下；被别的对话占着也拦下。可以继续返回 null */
   const gate = (s: ServerInfo, kind: ServerLogKind, what: string): string | null => {
-    if (ctx.perm() === 'read') {
+    if (ctx.perm(s) === 'read') {
       log(s, kind, what, 'blocked', '拦下：这台服务器是「只看」');
-      return READ_ONLY(s.name);
+      return READ_ONLY(s.name, !!ctx.serverId);
     }
     const holder = ctx.servers.lock(s.id, ctx.sessionId);
     if (holder) {
@@ -203,10 +222,11 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
       name: 'server_run',
       label: '在服务器上执行命令',
       description:
-        `在这个对话连着的服务器上执行一条命令（bash），返回输出和退出码。默认 ${DEFAULT_TIMEOUT} 秒超时，最长 ${MAX_TIMEOUT} 秒。不能交互：` +
+        `在服务器上执行一条命令（bash），返回输出和退出码。默认 ${DEFAULT_TIMEOUT} 秒超时，最长 ${MAX_TIMEOUT} 秒。不能交互：` +
         '需要管理员权限用 sudo -n；不要用 vim、nano、less、tail -f、top（不带 -b）这类一直等输入或一直运行的命令。' +
         '查看类的命令（看状态、日志、磁盘、进程、配置）直接执行；会改东西的命令按服务器的权限，可能被拦下或先请用户确认。',
       parameters: Type.Object({
+        server: SERVER_PARAM,
         command: Type.String({ description: '要执行的命令' }),
         reason: Type.String({ description: '为什么要执行，一句话，用户确认时会看到' }),
         effect: Type.Optional(Type.String({ description: '会改东西的命令必填：这条命令做什么，用大白话说，不懂技术的人也能看懂' })),
@@ -214,9 +234,9 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
         undo: Type.Optional(Type.String({ description: '会改东西的命令必填：能不能撤销、怎么撤销' })),
         timeout_seconds: Type.Optional(Type.Number({ description: `超时秒数，默认 ${DEFAULT_TIMEOUT}` })),
       }),
-      execute: async ({ command, reason, effect, impact, undo, timeout_seconds }, signal, id, onUpdate) => {
-        const s = server();
-        if (!s) return text(GONE);
+      execute: async ({ server: serverName, command, reason, effect, impact, undo, timeout_seconds }, signal, id, onUpdate) => {
+        const s = find(serverName);
+        if (typeof s === 'string') return text(s);
         const cls = classifyServerCommand(command);
         const base = { kind: 'command' as const, id, command, server: s.name };
         if (cls.kind === 'blocked') {
@@ -230,7 +250,7 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
         if (cls.kind !== 'read') {
           const blocked = gate(s, kind, command);
           if (blocked) {
-            const readonly = ctx.perm() === 'read';
+            const readonly = ctx.perm(s) === 'read';
             const activity: Activity = {
               ...base, output: '', exitCode: null, status: 'blocked', blocked: readonly ? 'readonly' : 'busy',
               note: readonly ? `服务器「${s.name}」现在是「只看」，会改东西的命令不执行，也没有发到服务器上` : '另一个对话正在操作这台服务器，这次没有执行',
@@ -244,7 +264,7 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
           };
           const remembered = ctx.remembered(req);
           // 替我审批（只有测试服务器）：红线以外的命令先让小模型判断，不危险就不问
-          if (ctx.perm() === 'auto' && cls.kind === 'write' && !remembered && !ctx.unattended()) {
+          if (ctx.perm(s) === 'auto' && cls.kind === 'write' && !remembered && !ctx.unattended()) {
             const v = await ctx.review({ command, reason: reason ?? '', server: s }, signal).catch(() => ({ allow: false, why: '' }));
             if (v.allow) auto = v.why || '判断不危险';
             else req.why = v.why || '拿不准';
@@ -300,14 +320,15 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
       label: '读服务器上的文件',
       description: `读服务器上的文本文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读，一次最多 ${READ_LINES} 行。只有 root 能读的文件设 sudo: true。`,
       parameters: Type.Object({
+        server: SERVER_PARAM,
         path: Type.String({ description: '服务器上的路径：/ 开头的绝对路径，或 ~/ 开头' }),
         offset: Type.Optional(Type.Number({ description: '从第几行开始（从 1 数），默认 1' })),
         limit: Type.Optional(Type.Number({ description: `读多少行，默认 ${READ_LINES}` })),
         sudo: Type.Optional(Type.Boolean({ description: '用 sudo 读' })),
       }),
-      execute: async ({ path: p, offset, limit, sudo }, signal) => {
-        const s = server();
-        if (!s) return text(GONE);
+      execute: async ({ server: serverName, path: p, offset, limit, sudo }, signal) => {
+        const s = find(serverName);
+        if (typeof s === 'string') return text(s);
         const path = checkPath(p);
         const blocked = secretFile(s, path, '读文件');
         if (blocked) return blocked;
@@ -342,6 +363,7 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
         '改之前先用 server_read_file 读过。每次都会先请用户确认；改之前自动备份，改完能撤销。' +
         '改配置文件时填 check_command（比如 nginx -t），改完自动检查，不通过就自动改回去。只有 root 能改的文件设 sudo: true。',
       parameters: Type.Object({
+        server: SERVER_PARAM,
         path: Type.String({ description: '服务器上的路径：/ 开头的绝对路径，或 ~/ 开头' }),
         old_text: Type.String({ description: '要被替换的原文' }),
         new_text: Type.String({ description: '替换成的新内容' }),
@@ -350,9 +372,9 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
         sudo: Type.Optional(Type.Boolean({ description: '用 sudo 读写' })),
         check_command: Type.Optional(Type.String({ description: '改完用来检查的命令，只能是检查类的（nginx -t、sudo nginx -t、apachectl configtest 之类）' })),
       }),
-      execute: async ({ path: p, old_text, new_text, replace_all, reason, sudo, check_command }, signal, id) => {
-        const s = server();
-        if (!s) return text(GONE);
+      execute: async ({ server: serverName, path: p, old_text, new_text, replace_all, reason, sudo, check_command }, signal, id) => {
+        const s = find(serverName);
+        if (typeof s === 'string') return text(s);
         const path = checkPath(p);
         const blocked = secretFile(s, path, '改文件');
         if (blocked) return blocked;
@@ -374,15 +396,16 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
         '在服务器上新建文件，或者用新内容整篇覆盖已有文件（上层目录会自动建好）。只改一部分时用 server_edit_file。' +
         '每次都会先请用户确认；覆盖之前自动备份，改完能撤销。可以填 check_command，改完自动检查，不通过就自动改回去。',
       parameters: Type.Object({
+        server: SERVER_PARAM,
         path: Type.String({ description: '服务器上的路径：/ 开头的绝对路径，或 ~/ 开头' }),
         content: Type.String({ description: '文件的完整内容' }),
         reason: Type.String({ description: '为什么要写，一句话，用户确认时会看到' }),
         sudo: Type.Optional(Type.Boolean({ description: '用 sudo 读写' })),
         check_command: Type.Optional(Type.String({ description: '写完用来检查的命令，只能是检查类的' })),
       }),
-      execute: async ({ path: p, content, reason, sudo, check_command }, signal, id) => {
-        const s = server();
-        if (!s) return text(GONE);
+      execute: async ({ server: serverName, path: p, content, reason, sudo, check_command }, signal, id) => {
+        const s = find(serverName);
+        if (typeof s === 'string') return text(s);
         const path = checkPath(p);
         const blocked = secretFile(s, path, '写文件');
         if (blocked) return blocked;
@@ -403,7 +426,7 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
       const abs = local.ws.resolve(p.trim()).abs;
       return local.named(abs) || local.named(given(p)) ? abs : null;
     };
-    return [tool({
+    return [...(ctx.includeLocalRead === false ? [] : [tool({
       name: 'local_read_file',
       label: '读电脑上的文件',
       description:
@@ -424,23 +447,24 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
         if (!f) throw new ServerError(`电脑上没有这个文件：${path}（可能被移动、改名或删掉了）`);
         return text(numberLines(f, offset, limit));
       },
-    }), tool({
+    })]), tool({
       name: 'server_upload',
       label: '把电脑上的文件传到服务器',
       description:
-        '把用户电脑上的一个文件原样传到这台服务器上：导入用的数据库备份（.sql）、安装包、压缩包、证书、配置文件都行，多大都可以。' +
-        '只能传用户在这个对话里给你的文件：消息里写出了完整路径的，或者用「+」选过、拖进来的（消息末尾「引用的文件」）；你看不到用户电脑上别的文件。' +
+        '把用户电脑上的一个文件原样传到服务器上：导入用的数据库备份（.sql）、安装包、压缩包、证书、配置文件都行，多大都可以。' +
+        '只能传用户在这个对话里给你的文件（或当前项目文件夹里的文件）；你看不到用户电脑上别的文件。' +
         '每次都会先请用户确认；传完核对内容和电脑上的一致才放到位置上。服务器上已经有同名文件时要设 overwrite: true（原来的会先备份到 ~/.kaze-backup/）。' +
         '要放的位置只有管理员能写时自动用 sudo。传文件用这个，不要读出内容再用 server_write_file 写。',
       parameters: Type.Object({
+        server: SERVER_PARAM,
         local_path: Type.String({ description: '电脑上的文件：照用户给的完整路径写（/ 开头或 ~/ 开头）' }),
         path: Type.String({ description: '放到服务器上的哪里：/ 开头的绝对路径或 ~/ 开头。可以写完整的文件路径，也可以写一个已有的文件夹（放进去，用原来的文件名）' }),
         reason: Type.String({ description: '为什么要传，一句话，用户确认时会看到' }),
         overwrite: Type.Optional(Type.Boolean({ description: '服务器上已经有同名文件时替换它（原来的先备份）' })),
       }),
-      execute: async ({ local_path, path: p, reason, overwrite }, signal, id, onUpdate) => {
-        const s = server();
-        if (!s) return text(GONE);
+      execute: async ({ server: serverName, local_path, path: p, reason, overwrite }, signal, id, onUpdate) => {
+        const s = find(serverName);
+        if (typeof s === 'string') return text(s);
         const abs = named(local_path);
         if (!abs) return text(NOT_NAMED(local_path));
         if (!existsSync(abs)) throw new ServerError(`电脑上找不到 ${local_path} 了（可能被移动、改名或删掉了），请用户重新选一下`);
@@ -456,7 +480,7 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
         const base = { kind: 'transfer' as const, direction: 'upload' as const, id, server: s.name, local: abs, localShow: from, remote: dest, size: st.size, sent: 0 };
         const blocked = gate(s, 'file', what);
         if (blocked) {
-          const readonly = ctx.perm() === 'read';
+          const readonly = ctx.perm(s) === 'read';
           const activity: Activity = {
             ...base, status: 'blocked', blocked: readonly ? 'readonly' : 'busy',
             note: readonly ? `服务器「${s.name}」现在是「只看」，不能往上面传文件` : '另一个对话正在操作这台服务器，这次没有传',
@@ -526,13 +550,14 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
         '不填 local_path 就放到电脑的「下载」文件夹；要放别处，只能是「下载」文件夹里，或者用户在对话里写出过的文件夹。电脑上已经有同名文件时自动在名字后面加 (1)，不会覆盖。' +
         '文件夹要先在服务器上打包成一个文件再下载。只有 root 能读的文件设 sudo: true。',
       parameters: Type.Object({
+        server: SERVER_PARAM,
         path: Type.String({ description: '服务器上的文件：/ 开头的绝对路径，或 ~/ 开头' }),
         local_path: Type.Optional(Type.String({ description: '放到电脑上的哪里：一个文件夹，或者完整的文件路径。不填就是「下载」文件夹' })),
         sudo: Type.Optional(Type.Boolean({ description: '用 sudo 读' })),
       }),
-      execute: async ({ path: p, local_path, sudo }, signal, id, onUpdate) => {
-        const s = server();
-        if (!s) return text(GONE);
+      execute: async ({ server: serverName, path: p, local_path, sudo }, signal, id, onUpdate) => {
+        const s = find(serverName);
+        if (typeof s === 'string') return text(s);
         const path = checkPath(p);
         const secret = secretFile(s, path, '读文件');
         if (secret) return secret;
@@ -596,13 +621,14 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
 /** 给界面显示的一句话 */
 export function describeServerTool(name: string, args: Record<string, unknown>): string | undefined {
   const a = (k: string) => String(args?.[k] ?? '');
+  const srv = a('server') ? `「${a('server')}」` : '';
   switch (name) {
-    case 'server_run': return `执行 ${a('command').split('\n')[0].slice(0, 80)}`;
-    case 'server_read_file': return `读了 ${a('path')}`;
-    case 'server_edit_file': return `修改 ${a('path')}`;
-    case 'server_write_file': return `写入 ${a('path')}`;
-    case 'server_upload': return `上传 ${a('local_path').split(/[\\/]/).pop()} 到 ${a('path')}`;
-    case 'server_download': return `下载 ${a('path')}`;
+    case 'server_run': return `${srv ? `在${srv}上` : ''}执行 ${a('command').split('\n')[0].slice(0, 80)}`;
+    case 'server_read_file': return `读了${srv ? `${srv}上的 ` : ' '}${a('path')}`;
+    case 'server_edit_file': return `修改${srv ? `${srv}上的 ` : ' '}${a('path')}`;
+    case 'server_write_file': return `写入${srv ? `${srv}上的 ` : ' '}${a('path')}`;
+    case 'server_upload': return `上传 ${a('local_path').split(/[\\/]/).pop()} 到${srv} ${a('path')}`;
+    case 'server_download': return `从${srv || '服务器'}下载 ${a('path')}`;
     case 'local_read_file': return `读了电脑上的 ${a('path').split(/[\\/]/).pop()}`;
     default: return undefined;
   }

@@ -1,5 +1,6 @@
-import { useEffect, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { api, type Activity, type ChangeSummary, type GitStatusInfo, type PrCheckItem, type PrMergeMethod, type PullRequestInfo, type PullRequestOverview, type QuestionAnswers, type QuestionEvent } from './api.ts';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { api, type Activity, type ChangeSummary, type Database, type GitStatusInfo, type PrCheckItem, type PrMergeMethod, type PullRequestInfo, type PullRequestOverview, type QuestionAnswers, type QuestionEvent, type Server } from './api.ts';
+import type { ResourceRef } from './bits.tsx';
 import { DiffViewer } from './diff.tsx';
 
 /** 输入框底部「执行 / 规划」模式切换胶囊（支持 Shift+Tab 切换） */
@@ -188,9 +189,21 @@ export function PatchCard({ a, changes, onView, onRevert, onPreview }: {
   );
 }
 
+type MentionItem =
+  | { kind: 'db'; key: string; db: Database }
+  | { kind: 'server'; key: string; server: Server }
+  | { kind: 'file'; key: string; path: string };
+
+const matchResourceQuery = (q: string, fields: (string | null | undefined)[]): boolean => {
+  const s = q.trim().toLowerCase();
+  if (!s) return true;
+  return fields.some((f) => !!f && f.toLowerCase().includes(s));
+};
+
 /**
- * 单聊工作文件夹 @ 文件模糊补全：
- * 输入 @ 弹出项目文件候选（支持 @src/app.ts:10-40 带行号），上下键选、Enter/Tab 确认并自动加入引用芯片。
+ * 单聊 @ 统一模糊补全：
+ * - 支持在通用会话和工程会话里通过 @ 直接选中已添加的数据库、服务器，以及工作文件夹内的项目文件；
+ * - 上下键选、Enter/Tab 确认，自动插入语义文本并挂上对应的引用芯片。
  */
 export function useFileMentions(
   sessionId: string,
@@ -199,18 +212,30 @@ export function useFileMentions(
   setInput: (v: string) => void,
   setRefs: (fn: (prev: string[]) => string[]) => void,
   inputRef: RefObject<HTMLTextAreaElement | null>,
+  opts?: {
+    databases?: Database[];
+    servers?: Server[];
+    setResources?: (fn: (prev: ResourceRef[]) => ResourceRef[]) => void;
+    onOpen?: () => void;
+  },
 ) {
+  const databases = opts?.databases ?? [];
+  const servers = opts?.servers ?? [];
+  const hasAny = !!workspaceRoot || databases.length > 0 || servers.length > 0;
   const [state, setState] = useState<{ start: number; query: string; sel: number } | null>(null);
   const [files, setFiles] = useState<string[]>([]);
 
   const sync = () => {
     const el = inputRef.current;
-    if (!el || !workspaceRoot) { setState(null); return; }
+    if (!el || !hasAny) { setState(null); return; }
     const before = el.value.slice(0, el.selectionStart ?? el.value.length);
     const m = /(?:^|\s)[@＠]([^\s@＠]*)$/.exec(before);
     if (!m) { setState(null); return; }
     const atPos = before.lastIndexOf(m[0].includes('@') ? '@' : '＠');
-    setState((prev) => ({ start: atPos, query: m[1], sel: prev?.query === m[1] ? prev.sel : 0 }));
+    setState((prev) => {
+      if (!prev) opts?.onOpen?.();
+      return { start: atPos, query: m[1], sel: prev?.query === m[1] ? prev.sel : 0 };
+    });
   };
 
   useEffect(() => {
@@ -224,32 +249,60 @@ export function useFileMentions(
     return () => { cancelled = true; clearTimeout(t); };
   }, [sessionId, workspaceRoot, state?.query]);
 
+  const query = state?.query ?? '';
+  const matchedDbs = state
+    ? databases.filter((d) => matchResourceQuery(query, [d.name, d.database, d.host, d.kind, d.env === 'prod' ? '生产 prod' : '测试 test', 'db database sql 数据库']))
+    : [];
+  const matchedServers = state
+    ? servers.filter((s) => matchResourceQuery(query, [s.name, s.host, s.alias, s.user, s.env === 'prod' ? '生产 prod' : '测试 test', 'ssh server srv 服务器']))
+    : [];
+
+  const items: MentionItem[] = [
+    ...matchedDbs.map((db): MentionItem => ({ kind: 'db', key: `db:${db.id}`, db })),
+    ...matchedServers.map((server): MentionItem => ({ kind: 'server', key: `server:${server.id}`, server })),
+    ...files.map((path): MentionItem => ({ kind: 'file', key: `file:${path}`, path })),
+  ];
+  const activeSel = items.length ? Math.min(state?.sel ?? 0, items.length - 1) : 0;
+
   const choose = (idx: number) => {
     const el = inputRef.current;
-    const picked = files[idx];
-    if (!el || !state || !picked || !workspaceRoot) return;
+    const item = items[idx];
+    if (!el || !state || !item) return;
     const end = el.selectionStart ?? input.length;
-    const sep = workspaceRoot.includes('\\') ? '\\' : '/';
-    const absRef = `${workspaceRoot.replace(/[\\/]+$/, '')}${sep}${picked.replace(/\//g, sep)}`;
-    const next = `${input.slice(0, state.start)}\`${picked}\` ${input.slice(end)}`;
+    if (item.kind === 'file') {
+      if (!workspaceRoot) return;
+      const picked = item.path;
+      const sep = workspaceRoot.includes('\\') ? '\\' : '/';
+      const absRef = `${workspaceRoot.replace(/[\\/]+$/, '')}${sep}${picked.replace(/\//g, sep)}`;
+      const next = `${input.slice(0, state.start)}\`${picked}\` ${input.slice(end)}`;
+      setInput(next);
+      setRefs((prev) => (prev.includes(absRef) ? prev : [...prev, absRef]));
+      setState(null);
+      const pos = state.start + picked.length + 3;
+      requestAnimationFrame(() => { el.focus(); el.setSelectionRange(pos, pos); });
+      return;
+    }
+    const label = item.kind === 'db' ? `数据库「${item.db.name}」` : `服务器「${item.server.name}」`;
+    const ref: ResourceRef = item.kind === 'db' ? { kind: 'db', name: item.db.name } : { kind: 'server', name: item.server.name };
+    const next = `${input.slice(0, state.start)}${label} ${input.slice(end)}`;
     setInput(next);
-    setRefs((prev) => (prev.includes(absRef) ? prev : [...prev, absRef]));
+    opts?.setResources?.((prev) => (prev.some((x) => x.kind === ref.kind && x.name === ref.name) ? prev : [...prev, ref]));
     setState(null);
-    const pos = state.start + picked.length + 3;
+    const pos = state.start + label.length + 1;
     requestAnimationFrame(() => { el.focus(); el.setSelectionRange(pos, pos); });
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if (!state || !files.length || e.nativeEvent.isComposing) return false;
+    if (!state || !items.length || e.nativeEvent.isComposing) return false;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       const d = e.key === 'ArrowDown' ? 1 : -1;
-      setState({ ...state, sel: (state.sel + d + files.length) % files.length });
+      setState({ ...state, sel: (activeSel + d + items.length) % items.length });
       return true;
     }
     if (e.key === 'Enter' || e.key === 'Tab') {
       e.preventDefault();
-      choose(state.sel);
+      choose(activeSel);
       return true;
     }
     if (e.key === 'Escape') {
@@ -260,26 +313,192 @@ export function useFileMentions(
     return false;
   };
 
-  const popup: ReactNode = state && files.length ? (
-    <div className="mention-pop file-mention-pop" role="listbox" aria-label="引用项目文件">
-      {files.map((f, i) => {
-        const parts = f.split('/');
-        const base = parts.pop()!;
-        const dir = parts.join('/');
-        return (
-          <button key={f} role="option" aria-selected={i === state.sel} className={i === state.sel ? 'on' : ''} onMouseDown={(e) => { e.preventDefault(); choose(i); }}>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
-            <span className="file-mention-text">
-              <span className="file-mention-base">{base}</span>
-              {dir && <span className="muted small">{dir}/</span>}
-            </span>
-          </button>
-        );
-      })}
+  const sectionCount = Number(matchedDbs.length > 0) + Number(matchedServers.length > 0) + Number(files.length > 0);
+  let cursor = 0;
+  const popup: ReactNode = state && items.length ? (
+    <div className="mention-pop file-mention-pop" role="listbox" aria-label="选择数据库、服务器或文件">
+      {matchedDbs.length > 0 && (
+        <>
+          {sectionCount > 1 && <div className="mention-section">数据库</div>}
+          {matchedDbs.map((db) => {
+            const i = cursor++;
+            return (
+              <button key={`db:${db.id}`} role="option" aria-selected={i === activeSel} className={i === activeSel ? 'on' : ''} onMouseDown={(e) => { e.preventDefault(); choose(i); }}>
+                <svg className="mention-ico db" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <ellipse cx="8" cy="3.5" rx="5.5" ry="2" />
+                  <path d="M2.5 3.5v9c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2v-9" />
+                  <path d="M2.5 8c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2" />
+                </svg>
+                <span className="file-mention-text">
+                  <span className="file-mention-base">{db.name}</span>
+                  <span className={`mention-env ${db.env}`}>{db.env === 'prod' ? '生产' : '测试'}</span>
+                  <span className="muted small mention-meta">{db.kind === 'mysql' ? 'MySQL' : 'PG'}{db.database ? ` · ${db.database}` : ''}</span>
+                </span>
+              </button>
+            );
+          })}
+        </>
+      )}
+      {matchedServers.length > 0 && (
+        <>
+          {sectionCount > 1 && <div className="mention-section">服务器</div>}
+          {matchedServers.map((s) => {
+            const i = cursor++;
+            return (
+              <button key={`server:${s.id}`} role="option" aria-selected={i === activeSel} className={i === activeSel ? 'on' : ''} onMouseDown={(e) => { e.preventDefault(); choose(i); }}>
+                <svg className="mention-ico srv" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <rect x="2" y="2.25" width="12" height="4.5" rx="1.2" />
+                  <rect x="2" y="9.25" width="12" height="4.5" rx="1.2" />
+                  <circle cx="4.5" cy="4.5" r=".75" fill="currentColor" stroke="none" />
+                  <circle cx="4.5" cy="11.5" r=".75" fill="currentColor" stroke="none" />
+                </svg>
+                <span className="file-mention-text">
+                  <span className="file-mention-base">{s.name}</span>
+                  <span className={`mention-env ${s.env}`}>{s.env === 'prod' ? '生产' : '测试'}</span>
+                  <span className="muted small mention-meta">{s.user ? `${s.user}@` : ''}{s.host}</span>
+                </span>
+              </button>
+            );
+          })}
+        </>
+      )}
+      {files.length > 0 && (
+        <>
+          {sectionCount > 1 && <div className="mention-section">项目文件</div>}
+          {files.map((f) => {
+            const i = cursor++;
+            const parts = f.split('/');
+            const base = parts.pop()!;
+            const dir = parts.join('/');
+            return (
+              <button key={`file:${f}`} role="option" aria-selected={i === activeSel} className={i === activeSel ? 'on' : ''} onMouseDown={(e) => { e.preventDefault(); choose(i); }}>
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M4 1.75h5.5L12.5 4.75v9.5H4Z" /><path d="M9.5 1.75v3h3" /></svg>
+                <span className="file-mention-text">
+                  <span className="file-mention-base">{base}</span>
+                  {dir && <span className="muted small">{dir}/</span>}
+                </span>
+              </button>
+            );
+          })}
+        </>
+      )}
     </div>
   ) : null;
 
   return { popup, onKeyDown, sync, close: () => setState(null) };
+}
+
+/** 输入框底栏快速选择数据库 / 服务器的弹出按钮（不打 @ 也能一键勾选/取消） */
+export function ResourcePickerButton({ databases, servers, selected, disabled, onOpen, onToggle }: {
+  databases: Database[];
+  servers: Server[];
+  selected: ResourceRef[];
+  disabled?: boolean;
+  onOpen?: () => void;
+  onToggle: (r: ResourceRef) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const total = databases.length + servers.length;
+
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: MouseEvent) => { if (!wrapRef.current?.contains(e.target as Node)) setOpen(false); };
+    const esc = (e: KeyboardEvent | globalThis.KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('keydown', esc);
+    return () => {
+      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('keydown', esc);
+    };
+  }, [open]);
+
+  if (!total) return null;
+  const has = (kind: 'db' | 'server', name: string) => selected.some((x) => x.kind === kind && x.name === name);
+  const count = selected.length;
+  const label = databases.length && servers.length ? '选择数据库或服务器（也可在输入框打 @）' : databases.length ? '选择数据库（也可在输入框打 @）' : '选择服务器（也可在输入框打 @）';
+
+  return (
+    <div className="res-picker-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={`composer-plus res-btn ${open || count > 0 ? 'on' : ''}`}
+        disabled={disabled}
+        title={label}
+        aria-label={label}
+        onClick={() => {
+          if (open) setOpen(false);
+          else {
+            onOpen?.();
+            setOpen(true);
+          }
+        }}
+      >
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <ellipse cx="8" cy="3.5" rx="5.5" ry="2" />
+          <path d="M2.5 3.5v9c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2v-9" />
+          <path d="M2.5 8c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2" />
+        </svg>
+        {count > 0 && <span className="res-btn-count">{count}</span>}
+      </button>
+      {open && (
+        <div className="res-pop" role="dialog" aria-label="选择数据库或服务器">
+          {databases.length > 0 && (
+            <div className="res-group">
+              <div className="mp-section">数据库</div>
+              {databases.map((db) => {
+                const on = has('db', db.name);
+                return (
+                  <button key={db.id} type="button" className={`res-item ${on ? 'on' : ''}`} onClick={() => onToggle({ kind: 'db', name: db.name })}>
+                    <svg className="mention-ico db" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      <ellipse cx="8" cy="3.5" rx="5.5" ry="2" />
+                      <path d="M2.5 3.5v9c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2v-9" />
+                      <path d="M2.5 8c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2" />
+                    </svg>
+                    <span className="res-item-main">
+                      <span className="res-item-name">
+                        <span>{db.name}</span>
+                        <span className={`mention-env ${db.env}`}>{db.env === 'prod' ? '生产' : '测试'}</span>
+                      </span>
+                      <span className="muted small">{db.kind === 'mysql' ? 'MySQL' : 'PostgreSQL'}{db.database ? ` · ${db.database}` : ''} · {db.host}</span>
+                    </span>
+                    {on && <svg className="mp-check" viewBox="0 0 16 16" width="15" height="15"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {servers.length > 0 && (
+            <div className="res-group">
+              <div className="mp-section">服务器</div>
+              {servers.map((s) => {
+                const on = has('server', s.name);
+                return (
+                  <button key={s.id} type="button" className={`res-item ${on ? 'on' : ''}`} onClick={() => onToggle({ kind: 'server', name: s.name })}>
+                    <svg className="mention-ico srv" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      <rect x="2" y="2.25" width="12" height="4.5" rx="1.2" />
+                      <rect x="2" y="9.25" width="12" height="4.5" rx="1.2" />
+                      <circle cx="4.5" cy="4.5" r=".75" fill="currentColor" stroke="none" />
+                      <circle cx="4.5" cy="11.5" r=".75" fill="currentColor" stroke="none" />
+                    </svg>
+                    <span className="res-item-main">
+                      <span className="res-item-name">
+                        <span>{s.name}</span>
+                        <span className={`mention-env ${s.env}`}>{s.env === 'prod' ? '生产' : '测试'}</span>
+                      </span>
+                      <span className="muted small">{s.user ? `${s.user}@` : ''}{s.host}{s.port !== 22 ? `:${s.port}` : ''}</span>
+                    </span>
+                    {on && <svg className="mp-check" viewBox="0 0 16 16" width="15" height="15"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <div className="res-pop-tip muted small">提示：在输入框里打 <code>@</code> 也能直接搜索并选中</div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** 对话流中的 PR / MR 操作记录卡片（创建 PR、回复 Review、合并上线） */

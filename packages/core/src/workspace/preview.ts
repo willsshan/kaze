@@ -123,29 +123,46 @@ export async function previewWorkspaceFile(
   rawPath: string,
   deny: string[] = [],
 ): Promise<FilePreviewResult> {
-  const { cleanPath, highlightStart, highlightEnd } = normalizePreviewPath(rawPath);
-  if (!cleanPath) throw new WorkspaceError('文件路径不能为空');
+  const { cleanPath: initialPath, highlightStart, highlightEnd } = normalizePreviewPath(rawPath);
+  if (!initialPath) throw new WorkspaceError('文件路径不能为空');
 
-  let ws: Workspace;
-  let target: { abs: string; rel: string };
-
-  if (workspaceRoot && existsSync(workspaceRoot)) {
-    const bound = new Workspace(workspaceRoot, { deny });
-    try {
-      target = bound.resolve(cleanPath);
-      ws = bound;
-    } catch (e) {
-      // 若传入绝对路径且不在工作文件夹内（如通过「+」引用的电脑文件），回退到受 deny 保护的整台电脑边界
-      if (isAbsolute(cleanPath) || /^~(?=$|[\\/])/.test(cleanPath)) {
-        ws = new Workspace(homedir(), { computer: true, deny });
-        target = ws.resolve(cleanPath);
-      } else {
+  const resolveCandidate = (candidate: string): { ws: Workspace; target: { abs: string; rel: string } } => {
+    if (workspaceRoot && existsSync(workspaceRoot)) {
+      const bound = new Workspace(workspaceRoot, { deny });
+      try {
+        return { ws: bound, target: bound.resolve(candidate) };
+      } catch (e) {
+        // 若传入绝对路径且不在工作文件夹内（如通过「+」引用的电脑文件），回退到受 deny 保护的整台电脑边界
+        if (isAbsolute(candidate) || /^~(?=$|[\\/])/.test(candidate)) {
+          const computer = new Workspace(homedir(), { computer: true, deny });
+          return { ws: computer, target: computer.resolve(candidate) };
+        }
         throw e;
       }
     }
-  } else {
-    ws = new Workspace(homedir(), { computer: true, deny });
-    target = ws.resolve(cleanPath);
+    const computer = new Workspace(homedir(), { computer: true, deny });
+    return { ws: computer, target: computer.resolve(candidate) };
+  };
+
+  let cleanPath = initialPath;
+  let { ws, target } = resolveCandidate(cleanPath);
+
+  // Markdown 渲染器会对中文路径和空格做 URL 百分号编码（如 docs/%E5%B7%A5%E5%8D%95.md），
+  // 若按字面路径找不到且包含 %XX 编码，自动解码后再按同样的安全边界解析一次
+  if (!existsSync(target.abs) && /%[0-9A-Fa-f]{2}/.test(cleanPath)) {
+    try {
+      const decoded = decodeURIComponent(cleanPath);
+      if (decoded !== cleanPath) {
+        const alt = resolveCandidate(decoded);
+        if (existsSync(alt.target.abs)) {
+          cleanPath = decoded;
+          ws = alt.ws;
+          target = alt.target;
+        }
+      }
+    } catch {
+      // 非法百分号序列：保留原路径报错
+    }
   }
 
   if (!existsSync(target.abs)) throw new WorkspaceError(`文件不存在：${cleanPath}`);
