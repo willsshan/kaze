@@ -3,9 +3,9 @@
 import type { Hono } from 'hono';
 import { SERVER_ENVS, SERVER_PERMS, type ServerEnv, type ServerPerm, type Servers } from '../ssh/servers.ts';
 import type { DbClients } from './client.ts';
-import { DB_KINDS, DB_PORT, DatabaseError, type Databases, type DbTarget } from './databases.ts';
+import { DB_KINDS, DB_PORT, KAFKA_SASL, DatabaseError, isSqlDb, type Databases, type DbTarget, type KafkaSasl } from './databases.ts';
 
-type TargetBody = { kind?: string; host?: string; port?: number | string; user?: string; database?: string | null; via?: string | null };
+type TargetBody = { kind?: string; host?: string; port?: number | string; user?: string; database?: string | null; via?: string | null; tls?: boolean; sasl?: KafkaSasl | null };
 
 export function databaseRoutes(app: Hono, deps: { databases: Databases; clients: DbClients; servers: Servers; onChanged: () => void }) {
   const { databases, clients, servers } = deps;
@@ -13,19 +13,22 @@ export function databaseRoutes(app: Hono, deps: { databases: Databases; clients:
 
   /** 用户填的连接方式：检查一遍，换成要存的样子 */
   const checkTarget = (b: TargetBody): DbTarget => {
-    if (!DB_KINDS.includes(b.kind as never)) throw new DatabaseError('选一下数据库的种类');
+    if (!DB_KINDS.includes(b.kind as never)) throw new DatabaseError('选一下连接类型');
     const kind = b.kind as DbTarget['kind'];
     const host = (b.host ?? '').trim();
     if (!host || !/^[\w.:%[\]-]+$/.test(host) || host.startsWith('-')) throw new DatabaseError('地址只能是域名或 IP，比如 127.0.0.1 或 db.example.com');
     const port = b.port === undefined || b.port === '' ? DB_PORT[kind] : Number(b.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new DatabaseError(`端口是 1 到 65535 之间的数字，${kind === 'mysql' ? 'MySQL 一般是 3306' : 'PostgreSQL 一般是 5432'}`);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new DatabaseError(`端口应在 1 到 65535 之间，默认端口为 ${DB_PORT[kind]}`);
     const user = (b.user ?? '').trim();
-    if (!user || user.length > 128 || /[\0-\x1f]/.test(user)) throw new DatabaseError('填一下用户名');
-    const database = (b.database ?? '').trim() || null;
+    if (((isSqlDb(kind) || (kind === 'kafka' && b.sasl)) && !user) || user.length > 128 || /[\0-\x1f]/.test(user)) throw new DatabaseError('填写有效的用户名');
+    const database = kind === 'kafka' ? null : (b.database ?? '').trim() || null;
     if (database && (database.length > 128 || /[\0-\x1f]/.test(database))) throw new DatabaseError('库名不对');
+    if (kind === 'redis' && database !== null && (!/^\d+$/.test(database) || Number(database) > 2147483647)) throw new DatabaseError('Redis 库编号应为非负整数');
     const via = b.via || null;
     if (via && !servers.get(via)) throw new DatabaseError('选的那台服务器不在了，重新选一下');
-    return { kind, host, port, user, database, via };
+    if (kind === 'kafka' && via) throw new DatabaseError('Kafka 需要本机能访问各 Broker 通告的地址，请使用直连');
+    if (kind === 'kafka' && b.sasl && !KAFKA_SASL.includes(b.sasl)) throw new DatabaseError('请选择支持的 Kafka SASL 机制');
+    return { kind, host, port, user, database, via, ...(isSqlDb(kind) ? {} : { tls: b.tls === true }), sasl: kind === 'kafka' ? b.sasl ?? null : null };
   };
   const checkEnvPerm = (env?: string, perm?: string) => {
     if (env !== undefined && !SERVER_ENVS.includes(env as ServerEnv)) throw new DatabaseError('用途不对');
@@ -40,7 +43,7 @@ export function databaseRoutes(app: Hono, deps: { databases: Databases; clients:
     const b = await c.req.json<TargetBody & { password?: string; id?: string }>();
     try {
       const t = checkTarget(b);
-      const password = b.password ? b.password : b.id ? databases.password(b.id) : '';
+      const password = b.password !== undefined ? b.password : b.id ? databases.password(b.id) : '';
       if (password === null) throw new DatabaseError('存的密码解不开了（系统钥匙串换过），重新填一下密码');
       return c.json({ ok: true, ...(await clients.probe(t, password)) });
     } catch (e) {
@@ -71,7 +74,10 @@ export function databaseRoutes(app: Hono, deps: { databases: Databases; clients:
     try {
       checkEnvPerm(b.env, b.perm);
       const target = b.target ? checkTarget(b.target) : undefined;
-      let probe: { version: string; tls: boolean } | undefined;
+      if (target && target.kind !== old.kind && (!isSqlDb(target.kind) || !isSqlDb(old.kind))) {
+        throw new DatabaseError('请为 Redis 或 Kafka 单独添加连接');
+      }
+      let probe: Awaited<ReturnType<DbClients['probe']>> | undefined;
       if (target || b.password !== undefined) {
         const password = b.password !== undefined ? b.password : databases.password(id);
         if (password === null) throw new DatabaseError('存的密码解不开了（系统钥匙串换过），重新填一下密码');

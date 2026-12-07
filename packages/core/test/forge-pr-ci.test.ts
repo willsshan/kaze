@@ -217,7 +217,7 @@ describe('2. GitHub（gh）PR · CI · 行级评论 · Worktree 安全合并全�
     const createdRes = await createTool.execute('c1', { title: 'fix: handle edge case', body: 'Fixes CI regression' });
     expect((createdRes.content[0] as { text: string }).text).toContain('#88');
     expect(((createdRes.details as { activity: Activity }).activity).kind).toBe('pr');
-    expect(calls.some((c) => c.startsWith('git push -u origin HEAD:refs/heads/kaze/fix-ci'))).toBe(true);
+    expect(calls).toContain('git push -u -- origin HEAD:refs/heads/kaze/fix-ci');
 
     // 查看 PR：同时拿到 CI 失败 job_id 与行级评论 comment_id=7712
     const viewText = ((await viewTool.execute('v1', {})).content[0] as { text: string }).text;
@@ -249,6 +249,7 @@ describe('3. GitLab（glab）MR · Pipeline Trace · HTTP 路由闭环', () => {
   it('兼容多层子组 GitLab 仓库并打通 /sessions/:id/git/pr 与 /ci-logs HTTP 接口', { timeout: 30_000 }, async () => {
     const repo = initGitRepo('git@gitlab.com:org/platform/api-server.git', 'feat/gitlab-mr');
     mkdirSync(join(repo, 'src'), { recursive: true });
+    let createArgs: string[] | undefined;
 
     setForgeRunnerForTest(async (bin, args, cwd): Promise<CliExecResult> => {
       if (bin === 'git') {
@@ -263,6 +264,7 @@ describe('3. GitLab（glab）MR · Pipeline Trace · HTTP 路由闭环', () => {
         if (args[0] === '--version') return { ok: true, stdout: 'glab 1.51.0', stderr: '', code: 0 };
         if (args[0] === 'auth') return { ok: true, stdout: 'Logged in', stderr: '', code: 0 };
         if (args[0] === 'mr' && args[1] === 'view') {
+          if (!createArgs) return { ok: false, code: 1, stderr: 'no merge request found', stdout: '' };
           return {
             ok: true,
             code: 0,
@@ -313,6 +315,7 @@ describe('3. GitLab（glab）MR · Pipeline Trace · HTTP 路由闭环', () => {
           return { ok: true, code: 0, stderr: '', stdout: 'ERROR: expected 200 got 500 in handler.spec.ts' };
         }
         if (args[0] === 'mr' && args[1] === 'create') {
+          createArgs = [...args];
           return { ok: true, code: 0, stderr: '', stdout: 'https://gitlab.com/org/platform/api-server/-/merge_requests/23' };
         }
         if (args[0] === 'mr' && args[1] === 'note') {
@@ -325,6 +328,10 @@ describe('3. GitLab（glab）MR · Pipeline Trace · HTTP 路由闭环', () => {
       return { ok: false, stdout: '', stderr: 'unexpected', code: 1 };
     });
 
+    const created = await prCreate(repo, { title: 'feat: gitlab mr loop', base: 'main', draft: true });
+    expect(created.number).toBe(23);
+    expect(createArgs).toEqual(['mr', 'create', '--repo', 'org/platform/api-server', '--source-branch', 'feat/gitlab-mr', '--target-branch', 'main', '--title', 'feat: gitlab mr loop', '--description', '', '--draft', '--yes']);
+
     const ov = await prStatus(repo);
     expect(ov.forge.provider).toBe('gitlab');
     expect(ov.forge.repoSlug).toBe('org/platform/api-server');
@@ -336,9 +343,6 @@ describe('3. GitLab（glab）MR · Pipeline Trace · HTTP 路由闭环', () => {
     const ci = await prCiLogs(repo);
     expect(ci.checkName).toBe('unit-test');
     expect(ci.log).toContain('expected 200 got 500');
-
-    const created = await prCreate(repo, { title: 'feat: gitlab mr loop' });
-    expect(created.number).toBe(23);
 
     const replied = await prReply(repo, { body: '已补充边界判断' });
     expect(replied.provider).toBe('gitlab');

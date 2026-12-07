@@ -31,7 +31,7 @@ function ShieldIcon({ mode }: { mode: ApprovalMode }) {
 }
 
 /** 输入框下面的审批方式：一个胶囊按钮，点开向上弹出三档 */
-export function ApprovalPicker({ mode, disabled, onChange }: { mode: ApprovalMode; disabled?: boolean; onChange: (m: ApprovalMode) => void }) {
+export function ApprovalPicker({ mode, disabled, local, onChange }: { mode: ApprovalMode; disabled?: boolean; local?: boolean; onChange: (m: ApprovalMode) => void }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -47,14 +47,14 @@ export function ApprovalPicker({ mode, disabled, onChange }: { mode: ApprovalMod
   }, [open]);
   return (
     <div className="ap" ref={ref}>
-      <button className={`ap-pill ${mode}`} disabled={disabled} title={`审批方式：${APPROVAL[mode].label}`} onClick={() => setOpen(!open)}>
+      <button className={`ap-pill ${mode}`} disabled={disabled} title={`${local ? '本机审批' : '审批方式'}：${APPROVAL[mode].label}`} onClick={() => setOpen(!open)}>
         <ShieldIcon mode={mode} />
-        <span>{APPROVAL[mode].label}</span>
+        <span>{local && '本机 · '}{APPROVAL[mode].label}</span>
         <svg className="mp-caret" width="10" height="10" viewBox="0 0 10 10"><path d="M2 6.5 5 3.5 8 6.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </button>
       {open && (
         <div className="ap-pop" role="dialog" aria-label="审批方式">
-          <div className="mp-section">审批方式 · 哪些事要先问你</div>
+          <div className="mp-section">{local ? '本机审批方式' : '审批方式 · 哪些事要先问你'}</div>
           {MODES.map((m) => (
             <button key={m} className={`ap-item ${m} ${m === mode ? 'on' : ''}`} onClick={() => { onChange(m); setOpen(false); }}>
               <span className="ap-icon"><ShieldIcon mode={m} /></span>
@@ -82,7 +82,7 @@ const seconds = (ms?: number) => (ms == null ? '' : ms < 1000 ? `${ms} 毫秒` :
  * 一条命令，像 Codex 那样：收起时一行（命令 + 状态），点开看完整的命令和全部输出，都能复制。
  * 正在跑的命令自动展开、输出滚到底；跑完自动收起（用户自己点开过就不动）。
  */
-function CommandBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'command' }>; onAllowWrite?: () => void }) {
+function CommandBlock({ a, showLocalScope, onAllowWrite }: { a: Extract<Activity, { kind: 'command' }>; showLocalScope?: boolean; onAllowWrite?: () => void }) {
   const running = a.status === 'running';
   const [open, setOpen] = useState(running);
   const [touched, setTouched] = useState(false);
@@ -103,6 +103,7 @@ function CommandBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'comma
       <button className="cmd-head" aria-expanded={open} onClick={() => { setOpen(!open); setTouched(true); }}>
         <svg className="cmd-caret" width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
         {a.server && <span className="cmd-server" title={`在服务器 ${a.server} 上`}><ServerIcon size={12} />{a.server}</span>}
+        {!a.server && showLocalScope && <span className="cmd-server">本机</span>}
         <span className="cmd-verb">{running ? '正在执行' : a.status === 'blocked' ? '拦下了' : a.status === 'denied' ? '没有执行' : '执行了'}</span>
         <code className="cmd-text">{firstLine}{a.command.includes('\n') ? ' …' : ''}</code>
         <span className={`cmd-status ${a.status}`}>
@@ -316,17 +317,18 @@ function SubagentCard({ a }: { a: Extract<Activity, { kind: 'subagent' }> }) {
 }
 
 /** 一轮回答里执行的命令、改过的文件和步骤清单 */
-export function ActivityList({ items, changes, onView, onRevert, onPreviewFile, onAllowWrite }: {
+export function ActivityList({ items, changes, onView, onRevert, onPreviewFile, onAllowWrite, showLocalScope }: {
   items: Activity[]; changes: Map<number, ChangeSummary>;
   onView: (changeId: number) => void; onRevert: (changeId: number) => void;
   onPreviewFile?: (path: string) => void;
+  showLocalScope?: boolean;
   /** 服务器、数据库「只看」拦下了命令或 SQL：把这个对话改成「每步问我」（已经不是只看就不给） */
   onAllowWrite?: () => void;
 }) {
   return (
     <div className="activity">
       {items.map((a) => a.kind === 'command'
-        ? <CommandBlock key={a.id} a={a} onAllowWrite={onAllowWrite} />
+        ? <CommandBlock key={a.id} a={a} onAllowWrite={onAllowWrite} showLocalScope={showLocalScope} />
         : a.kind === 'todo'
           ? <TodoCard key="todo" a={a} />
           : a.kind === 'sql'
@@ -439,7 +441,7 @@ export function WorkspaceApproval({ req, folder, who = 'Kaze', onAnswer }: {
               <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m3 4.5 3.5 3.5L3 11.5M8.5 12h4.5" /></svg>
             </div>
             <div>
-              <div className="dialog-title">{who} 想执行一条命令</div>
+              <div className="dialog-title">{who} 想在本机执行一条命令</div>
               <div className="muted small">在 <code>{folder === null ? req.cwd : `${folder}${req.cwd !== '.' ? `/${req.cwd}` : ''}`}</code> 里执行</div>
             </div>
           </div>

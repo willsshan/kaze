@@ -7,7 +7,8 @@ import pg from 'pg';
 import Cursor from 'pg-cursor';
 import type { Servers } from '../ssh/servers.ts';
 import type { Ssh } from '../ssh/ssh.ts';
-import { DatabaseError, type Databases, type DbInfo, type DbKind, type DbTarget } from './databases.ts';
+import { DatabaseError, isSqlDb, type Databases, type DbInfo, type DbKind, type DbTarget } from './databases.ts';
+import { kafkaConnection, withRedis } from './service-client.ts';
 
 /** 查出来的行：值都换成文字（null 还是 null）。total：一共查出几行；truncated：超过上限，只留了前面的 */
 export type Rows = { columns: string[]; rows: (string | null)[][]; total: number; truncated: boolean };
@@ -494,6 +495,7 @@ export class DbClients {
 
   /** 打开一个连接。经过服务器的，先在服务器上接好；password 是要用的密码（'' 是没有密码） */
   async open(t: DbTarget, password: string, tls: boolean | null): Promise<Conn> {
+    if (!isSqlDb(t.kind)) throw new DatabaseError('此连接类型使用独立的 Redis 或 Kafka 工具');
     let ep: Endpoint = { host: t.host, port: t.port, user: t.user, password, database: t.database };
     let tunnel: Awaited<ReturnType<Ssh['forward']>> | null = null;
     if (t.via) {
@@ -513,10 +515,31 @@ export class DbClients {
   }
 
   /** 试连一次：添加、编辑时检查能不能连上，顺便拿到版本和加密方式 */
-  async probe(t: DbTarget, password: string): Promise<{ version: string; tls: boolean }> {
+  async probe(t: DbTarget, password: string): Promise<{ version: string | null; tls: boolean }> {
+    if (t.kind === 'redis') {
+      return this.redis(t, password, async (client) => {
+        await client.ping();
+        const info = await client.info('server').catch(() => '');
+        return { version: /^redis_version:([^\r\n]+)/m.exec(info)?.[1] ?? null, tls: t.tls === true };
+      });
+    }
+    if (t.kind === 'kafka') {
+      const admin = kafkaConnection(t, password).admin();
+      try {
+        await admin.connect();
+        await admin.describeCluster();
+        return { version: null, tls: t.tls === true };
+      } finally {
+        await admin.disconnect();
+      }
+    }
     const c = await this.open(t, password, null);
     c.close();
     return { version: c.version, tls: c.tls };
+  }
+
+  redis<T>(t: DbTarget, password: string, work: Parameters<typeof withRedis<T>>[3], signal?: AbortSignal): Promise<T> {
+    return withRedis(t, password, { servers: this.servers, ssh: this.ssh }, work, signal);
   }
 
   /** 用一个连接做事：有空闲的就用空闲的，用完放回去（两分钟没人用就关掉） */

@@ -37,7 +37,7 @@ export type Activity =
   | { kind: 'transfer'; direction: 'upload' | 'download'; id: string; server: string; local: string; localShow: string; remote: string; size: number | null; sent: number;
       status: 'running' | 'done' | 'failed' | 'stopped' | 'denied' | 'blocked'; durationMs?: number; backup?: string; note?: string; blocked?: 'readonly' | 'busy' }
   | { kind: 'todo'; id: string; items: TodoItem[] }
-  | { kind: 'sql'; id: string; database: string; env: 'prod' | 'test'; sql: string;
+  | { kind: 'sql'; service?: 'redis' | 'kafka'; id: string; database: string; env: 'prod' | 'test'; sql: string;
       status: 'done' | 'failed' | 'timeout' | 'stopped' | 'denied' | 'blocked' | 'skipped';
       readOnly?: boolean; auto?: string; note?: string; error?: string; blocked?: 'readonly';
       columns?: string[]; rows?: (string | null)[][]; total?: number; truncated?: boolean;
@@ -118,24 +118,36 @@ export function parsePathWithRange(raw: string): { path: string; offset?: number
   return { path: trimmed };
 }
 
-/** 读到的文件交给模型：每行前面带行号，从 offset 行开始最多 limit 行，太长的行和太多的字截掉 */
-export function numberLines(f: { rel: string; text: string }, offset?: number, limit?: number): string {
+/** 读取一页文本，给出实际行段和可续读的位置。 */
+export function numberLines(f: { rel: string; text: string }, offset?: number, limit?: number, column?: number, maxChars = READ_CHARS): string {
+  if (!f.text) return `${f.rel}（空文件）`;
   const lines = f.text.split('\n');
   const start = Math.max(1, Math.floor(offset ?? 1));
   const count = Math.min(Math.max(1, Math.floor(limit ?? READ_LINES)), READ_LINES);
   if (start > lines.length) return `${f.rel} 只有 ${lines.length} 行。`;
-  const out: string[] = [];
-  let chars = 0;
-  let end = start - 1;
-  for (let i = start - 1; i < Math.min(lines.length, start - 1 + count); i++) {
-    const line = lines[i].length > LONG_LINE ? `${lines[i].slice(0, LONG_LINE)}…（这一行太长，后面省略）` : lines[i];
-    if (chars + line.length > READ_CHARS && out.length) break;
-    out.push(`${String(i + 1).padStart(5)}\t${line}`);
-    chars += line.length;
-    end = i + 1;
+  const firstColumn = Math.max(1, Math.floor(column ?? 1));
+  if (firstColumn > 1 && firstColumn > lines[start - 1].length) {
+    return `${f.rel} 第 ${start} 行只有 ${lines[start - 1].length} 列。`;
   }
-  const rest = end < lines.length ? `\n…（共 ${lines.length} 行，读到第 ${end} 行；接着读用 offset: ${end + 1}）` : '';
-  return (out.join('\n') || '（空文件）') + rest;
+  const out: string[] = [];
+  let remaining = Math.min(READ_CHARS, Math.max(100, Math.floor(maxChars)));
+  let end = start;
+  for (let i = start - 1; i < Math.min(lines.length, start - 1 + count); i++) {
+    const from = i === start - 1 ? firstColumn - 1 : 0;
+    const line = lines[i].slice(from);
+    const prefix = `${String(i + 1).padStart(5)}\t`;
+    const width = Math.min(LONG_LINE, remaining - prefix.length - 1);
+    if (width <= 0 || (line.length > width && width < LONG_LINE && out.length)) break;
+    out.push(prefix + line.slice(0, width));
+    remaining -= prefix.length + Math.min(line.length, width) + 1;
+    end = i + 1;
+    if (line.length > width) {
+      const nextColumn = from + width + 1;
+      return `${f.rel}（第 ${start}–${end} 行，共 ${lines.length} 行${firstColumn > 1 ? `，起始列 ${firstColumn}` : ''}）\n${out.join('\n')}\n…（第 ${end} 行尚未读完，续读用 offset: ${end}, column: ${nextColumn}）`;
+    }
+  }
+  const rest = end < lines.length ? `\n…（接着读用 offset: ${end + 1}）` : '';
+  return `${f.rel}（第 ${start}–${end} 行，共 ${lines.length} 行${firstColumn > 1 ? `，起始列 ${firstColumn}` : ''}）\n${out.join('\n')}${rest}`;
 }
 
 const withEol = (t: string, crlf: boolean) => (crlf ? t.replace(/\r?\n/g, '\r\n') : t);
@@ -312,11 +324,11 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         files_only: Type.Optional(Type.Boolean({ description: '只返回命中文件路径，不输出具体匹配行' })),
       }),
       execute: async ({ pattern, path, glob, ignore_case, context, files_only }, signal) => {
-        const { hits, files, more, partial } = await fastGrep(ws, pattern, {
+        const { hits, files, more, partial, literal } = await fastGrep(ws, pattern, {
           path, glob, ignoreCase: ignore_case, context, filesOnly: files_only, signal,
         });
-        const note = partial ? '\n…范围太大，只搜了一部分文件。指定一个更具体的目录再搜' : '';
-        if (!hits.length) return text(`没有搜到 ${pattern}。${note}`);
+        const note = `${partial ? '\n…搜索未完成，只返回已扫描部分的结果。可缩小目录或文件范围重试。' : ''}${literal ? '\n此表达式不受支持，已按字面文本搜索。' : ''}`;
+        if (!hits.length) return text(`${partial ? '已扫描部分未找到' : '没有搜到'} ${pattern}。${note}`);
         const header = files_only
           ? `共 ${files}${more ? '+' : ''} 个文件命中：`
           : `${files} 个文件里搜到结果${more ? '（已达上限）' : ''}：`;
@@ -328,15 +340,22 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       label: '读文件',
       executionMode: 'parallel',
       description:
-        `读${PLACE}的文件，每行前面带行号（行号不是文件内容）。支持在路径末尾带 :起始-结束（如 src/a.ts:20-60），也支持用 offset / limit 分段读，一次最多 ${READ_LINES} 行。` +
+        `读${PLACE}的文件，每行前面带行号（行号不是文件内容）。支持在路径末尾带 :起始-结束（如 src/a.ts:20-60），也支持用 offset / limit 分段读，一次最多 ${READ_LINES} 行。输出截断时按末尾给出的行列续读。` +
         'Word（.docx）、PDF、Excel（.xlsx / .xls / .ods）也能读，会转成文字，只能读、不能改。',
       parameters: Type.Object({
         path: Type.String({ description: `${PATH}（可选带 :20-60 行段）` }),
         offset: Type.Optional(Type.Number({ description: '从第几行开始（从 1 数），默认 1' })),
         limit: Type.Optional(Type.Number({ description: `读多少行，默认 ${READ_LINES}` })),
+        column: Type.Optional(Type.Integer({ minimum: 1, description: '起始行从第几列开始，默认 1，用于续读超长行' })),
+        max_chars: Type.Optional(Type.Integer({ minimum: 100, maximum: READ_CHARS, description: '本页正文字符上限' })),
       }),
-      execute: async ({ path, offset, limit }) => {
-        const parsed = existsSync(path) ? { path } : parsePathWithRange(path);
+      execute: async ({ path, offset, limit, column, max_chars }) => {
+        let parsed = parsePathWithRange(path);
+        if (parsed.offset !== undefined) {
+          try {
+            if (existsSync(ws.resolve(path).abs)) parsed = { path };
+          } catch { /* 按去掉行段的路径继续解析访问权限 */ }
+        }
         const cleanPath = parsed.path;
         const effOffset = offset ?? parsed.offset;
         const effLimit = limit ?? parsed.limit;
@@ -354,7 +373,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         if (!f) throw new WorkspaceError(`没有这个文件：${cleanPath}`);
         if (f.abs && f.raw !== undefined) readHashes.set(f.abs, sha256(f.raw));
         const subRules = discoverSubdirRules(ws, f.rel, seenRuleDirs, false);
-        return text(numberLines(f, effOffset, effLimit) + subRules);
+        return text(numberLines(f, effOffset, effLimit, column, max_chars) + subRules);
       },
     }),
     tool({

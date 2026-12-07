@@ -517,20 +517,32 @@ export async function detectForge(dir: string, knownRoot?: string, refresh = fal
 }
 
 /** 安全推送当前分支到远端（绝不使用 --force） */
-export async function gitPushBranch(dir: string): Promise<{ branch: string; remote: string; summary: string }> {
+export async function gitPushBranch(dir: string, forgeRemote?: string): Promise<{ branch: string; remote: string; summary: string }> {
   const root = await resolveRepoRoot(dir);
   if (!root) throw new Error('当前目录不是 Git 仓库');
   const sync = await branchSyncInfo(root);
   if (!sync.branch) throw new Error('当前处于游离 HEAD 状态，请先切到具体分支再推送');
-  const forge = await detectForge(root);
-  const remote = forge.remoteName ?? 'origin';
+  const [remoteRes, mergeRes, remotesRes] = await Promise.all([
+    run('git', ['config', '--get', `branch.${sync.branch}.remote`], root),
+    run('git', ['config', '--get', `branch.${sync.branch}.merge`], root),
+    run('git', ['remote'], root),
+  ]);
+  const configuredRemote = remoteRes.stdout.trim();
+  const remotes = toLf(remotesRes.stdout).trim().split('\n').filter(Boolean);
+  const defaultRemote = remotes.includes('origin') ? 'origin' : remotes[0];
+  const remote = forgeRemote ?? (configuredRemote && configuredRemote !== '.' ? configuredRemote : defaultRemote);
+  if (!remote) throw new Error('请先配置 Git 远端仓库');
+  const mergeRef = mergeRes.stdout.trim();
+  const localRef = `refs/heads/${sync.branch}`;
+  const destination = !forgeRemote && remote === configuredRemote && mergeRef.startsWith('refs/heads/') ? mergeRef : localRef;
+  const keepTracking = forgeRemote && sync.hasUpstream && (remote !== configuredRemote || destination !== mergeRef);
 
-  const res = await run('git', ['push', '-u', remote, `HEAD:refs/heads/${sync.branch}`], root, 45_000);
+  const res = await run('git', ['push', ...(keepTracking ? [] : ['-u']), '--', remote, `HEAD:${destination}`], root, 45_000);
   if (!res.ok) {
     throw new Error(`推送失败：${(res.stderr || res.stdout).trim()}`);
   }
   return {
-    branch: sync.branch,
+    branch: destination.slice('refs/heads/'.length),
     remote,
     summary: toLf(`${res.stdout}\n${res.stderr}`).trim().split('\n').pop() || `已推送到 ${remote}/${sync.branch}`,
   };
@@ -838,8 +850,8 @@ export async function prCreate(dir: string, input: PrCreateInput): Promise<PrCre
   }
 
   let pushed = false;
-  if (input.autoPush !== false && (!sync.hasUpstream || sync.ahead > 0)) {
-    await gitPushBranch(root);
+  if (input.autoPush !== false) {
+    await gitPushBranch(root, forge.remoteName ?? undefined);
     pushed = true;
   }
 
@@ -880,6 +892,7 @@ export async function prCreate(dir: string, input: PrCreateInput): Promise<PrCre
 
   const args = [
     'mr', 'create',
+    ...(forge.repoSlug ? ['--repo', forge.repoSlug] : []),
     '--source-branch', sync.branch,
     '--target-branch', base,
     '--title', title,

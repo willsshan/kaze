@@ -6,10 +6,13 @@ import { tx, type DB } from '../sqlite.ts';
 import { openSecret, sealSecret } from '../config.ts';
 import { clampPerm, type ServerEnv, type ServerPerm } from '../ssh/servers.ts';
 
-export type DbKind = 'mysql' | 'postgres';
-export const DB_KINDS: DbKind[] = ['mysql', 'postgres'];
-export const DB_PORT: Record<DbKind, number> = { mysql: 3306, postgres: 5432 };
-export const DB_LABEL: Record<DbKind, string> = { mysql: 'MySQL', postgres: 'PostgreSQL' };
+export type DbKind = 'mysql' | 'postgres' | 'redis' | 'kafka';
+export type KafkaSasl = 'plain' | 'scram-sha-256' | 'scram-sha-512';
+export const KAFKA_SASL: KafkaSasl[] = ['plain', 'scram-sha-256', 'scram-sha-512'];
+export const DB_KINDS: DbKind[] = ['mysql', 'postgres', 'redis', 'kafka'];
+export const DB_PORT: Record<DbKind, number> = { mysql: 3306, postgres: 5432, redis: 6379, kafka: 9092 };
+export const DB_LABEL: Record<DbKind, string> = { mysql: 'MySQL', postgres: 'PostgreSQL', redis: 'Redis', kafka: 'Kafka' };
+export const isSqlDb = (kind: DbKind) => kind === 'mysql' || kind === 'postgres';
 
 export type DbInfo = {
   id: string; name: string; kind: DbKind;
@@ -23,11 +26,12 @@ export type DbInfo = {
   hasPassword: boolean;
   /** 上次连上时：是不是加密连接，数据库的版本 */
   tls: boolean | null; version: string | null;
+  sasl?: KafkaSasl | null;
   addedAt: number; lastUsedAt: number | null;
 };
 
 /** 连接用的那几样：测试、添加、改连接方式时都用它 */
-export type DbTarget = { kind: DbKind; host: string; port: number; user: string; database: string | null; via: string | null };
+export type DbTarget = { kind: DbKind; host: string; port: number; user: string; database: string | null; via: string | null; tls?: boolean | null; sasl?: KafkaSasl | null };
 
 export type DbLogKind = 'read' | 'write' | 'redline';
 export type DbLogEntry = {
@@ -58,7 +62,7 @@ const LOG_OUTPUT = 100_000;
 
 const toDb = (r: Record<string, never>): DbInfo => ({
   id: r.id, name: r.name, kind: r.kind, host: r.host, port: r.port, user: r.user, database: r.db_name ?? null, via: r.via ?? null,
-  env: r.env, perm: r.perm, hasPassword: !!r.password, tls: r.tls == null ? null : !!r.tls, version: r.version ?? null,
+  env: r.env, perm: r.perm, hasPassword: !!r.password, tls: r.tls == null ? null : !!r.tls, version: r.version ?? null, sasl: r.sasl ?? null,
   addedAt: r.added_at, lastUsedAt: r.last_used_at ?? null,
 });
 
@@ -104,10 +108,10 @@ export class Databases {
   add(d: DbTarget & { name: string; env: ServerEnv; perm: ServerPerm; password?: string; tls: boolean | null; version: string | null }): DbInfo {
     const name = this.checkName(d.name);
     const id = randomUUID();
-    this.db.prepare(`INSERT INTO databases (id, name, kind, host, port, user, db_name, via, env, perm, password, tls, version, added_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    this.db.prepare(`INSERT INTO databases (id, name, kind, host, port, user, db_name, via, env, perm, password, tls, version, added_at, sasl)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, name, d.kind, d.host, d.port, d.user, d.database, d.via, d.env, clampPerm(d.env, d.perm), d.password ? sealed(d.password) : null,
-        d.tls == null ? null : d.tls ? 1 : 0, d.version, Date.now());
+        d.tls == null ? null : d.tls ? 1 : 0, d.version, Date.now(), d.sasl ?? null);
     return this.get(id)!;
   }
 
@@ -123,7 +127,7 @@ export class Databases {
     const password = patch.password === undefined ? undefined : patch.password ? sealed(patch.password) : null;
     tx(this.db, () => {
       this.db.prepare('UPDATE databases SET name = ?, env = ?, perm = ? WHERE id = ?').run(name, env, clampPerm(env, patch.perm ?? d.perm), id);
-      if (t) this.db.prepare('UPDATE databases SET kind = ?, host = ?, port = ?, user = ?, db_name = ?, via = ? WHERE id = ?').run(t.kind, t.host, t.port, t.user, t.database, t.via, id);
+      if (t) this.db.prepare('UPDATE databases SET kind = ?, host = ?, port = ?, user = ?, db_name = ?, via = ?, sasl = ? WHERE id = ?').run(t.kind, t.host, t.port, t.user, t.database, t.via, t.sasl ?? null, id);
       if (password !== undefined) this.db.prepare('UPDATE databases SET password = ? WHERE id = ?').run(password, id);
       if (patch.tls !== undefined || patch.version !== undefined) this.probed(id, patch.tls ?? d.tls, patch.version ?? d.version);
     });
@@ -142,7 +146,7 @@ export class Databases {
   }
 
   restore(row: Record<string, unknown>) {
-    const cols = ['name', 'kind', 'host', 'port', 'user', 'db_name', 'via', 'env', 'perm', 'password', 'tls', 'version'];
+    const cols = ['name', 'kind', 'host', 'port', 'user', 'db_name', 'via', 'env', 'perm', 'password', 'tls', 'version', 'sasl'];
     this.db.prepare(`UPDATE databases SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`).run(...cols.map((c) => row[c] as never), row.id as never);
     this.onChange(row.id as string);
   }

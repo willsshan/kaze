@@ -6,7 +6,7 @@ import { Agent, type AgentEvent, type AgentMessage, type AgentTool } from '@eare
 import type { AssistantMessage, ImageContent, Message, Model } from '@earendil-works/pi-ai';
 import type { ModelGateway } from '../llm/gateway.ts';
 import type { Store } from '../store.ts';
-import type { ConfigStore, ThinkingLevel } from '../config.ts';
+import { THINKING_LEVELS, type ConfigStore, type ThinkingLevel } from '../config.ts';
 import type { Journal } from '../vault/journal.ts';
 import type { Notes } from '../vault/notes.ts';
 import { needsApproval, taskGrant, type Approvals, type ApprovalMode, type ApprovalRequest, type TaskGrant } from './approvals.ts';
@@ -21,12 +21,12 @@ import type { McpManager } from '../mcp/mcp.ts';
 import type { Schedule, Scheduler } from '../schedule/schedule.ts';
 import type { Todos } from '../todos/todos.ts';
 import { Workspace, projectInstructions, sensitivePaths } from '../workspace/workspace.ts';
-import { parsePathWithRange, workspaceTools, type Activity } from '../workspace/tools.ts';
+import { describeWorkspaceTool, parsePathWithRange, workspaceTools, type Activity } from '../workspace/tools.ts';
 import { dangerousCommand, shellFor } from '../workspace/command.ts';
 import { isRoutineDevCommand, sandboxInfo, type SandboxOptions } from '../workspace/sandbox.ts';
 import type { ProcessManager } from '../workspace/processes.ts';
 import type { LspManager } from '../workspace/lsp.ts';
-import { runPreStopHooks } from '../workspace/hooks.ts';
+import { runPreStopHooks, type PreStopResult } from '../workspace/hooks.ts';
 import { removeSessionWorktree } from '../workspace/git.ts';
 import type { AgentInfo, Agents } from './agents.ts';
 import { reviewCommand } from './reviewer.ts';
@@ -35,11 +35,12 @@ import { groupSection, introOf, noticePath, type Groups } from '../group/groups.
 import { plannerSection, reviewerSection, workerSection, type OrchestrateStage, type TaskPlan } from '../group/orchestrator.ts';
 import { clampPerm, SERVER_PERMS, type ServerInfo, type ServerPerm, type Servers } from '../ssh/servers.ts';
 import type { Ssh } from '../ssh/ssh.ts';
-import { serverTools } from '../ssh/tools.ts';
+import { describeServerTool, serverTools } from '../ssh/tools.ts';
 import { mentionsPath } from '../ssh/local.ts';
-import type { Databases, DbInfo } from '../databases/databases.ts';
+import { isSqlDb, type Databases, type DbInfo } from '../databases/databases.ts';
 import type { DbClients } from '../databases/client.ts';
-import { databaseTools } from '../databases/tools.ts';
+import { databaseTools, type DbToolContext } from '../databases/tools.ts';
+import { serviceTools } from '../databases/service-tools.ts';
 import type { BrowserManager } from '../browser/browser.ts';
 import { browserTools } from '../browser/tools.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
@@ -48,7 +49,7 @@ import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision
 export const READ_ONLY_TOOLS = new Set([
   'search', 'read_note', 'list_notes', 'web_search', 'fetch_url', 'use_skill',
   'list_files', 'find_files', 'grep', 'read_file', 'local_read_file', 'read_process', 'list_processes', 'lsp_diagnostics', 'pr_view', 'ci_logs',
-  'server_read_file', 'db_schema', 'render_html', 'browser_open', 'browser_inspect',
+  'server_read_file', 'db_schema', 'redis_read', 'kafka_read', 'render_html', 'browser_open', 'browser_inspect',
 ]);
 
 /** 单聊「规划模式（Plan Mode）」保留的工具：只读工具 + 结构化提问（ask_user）+ 步骤清单 + 只读子 Agent */
@@ -59,11 +60,29 @@ export const PLAN_MODE_TOOLS = new Set([
   'spawn_subagent',
 ]);
 
-export type ChatEvent =
+type Verification = { state: 'checking' | 'repairing' | 'passed' | 'failed' | 'skipped'; text: string };
+
+type ToolStep = {
+  kind: 'tool'; id: string; name: string; label: string; path?: string;
+  status: 'running' | 'done' | 'failed' | 'skipped' | 'stopped'; detail?: string;
+};
+
+export type TurnPart = { kind: 'text'; text: string } | { kind: 'thinking'; text: string } | ToolStep;
+
+declare module '@earendil-works/pi-agent-core' {
+  interface CustomAgentMessages {
+    kazeVerificationFeedback: { role: 'kazeVerificationFeedback'; content: string; timestamp: number };
+    kazeVerification: { role: 'kazeVerification'; state: Verification['state']; content: string; timestamp: number };
+  }
+}
+
+export type ChatEvent = { turnKey?: string } & (
   | { type: 'delta'; text: string }
   | { type: 'thinking'; text: string }
+  | { type: 'assistant_step' }
+  | { type: 'assistant_end' }
   /** activity：执行的命令、改过的文件，界面单独显示 */
-  | { type: 'tool'; id: string; name: string; label: string; state: 'start' | 'end'; isError?: boolean; activity?: Activity }
+  | { type: 'tool'; id: string; name: string; label: string; state: 'start' | 'end'; isError?: boolean; activity?: Activity; path?: string; status?: ToolStep['status']; detail?: string }
   /** 命令执行中的新输出 */
   | { type: 'output'; id: string; text: string }
   /** 进行中的一步有了新进展（往服务器传文件的进度），整个换掉 */
@@ -75,6 +94,7 @@ export type ChatEvent =
   | { type: 'user_injected'; text: string; mode: 'steer' | 'queue' }
   /** 模型输出异常中断或返回空内容时自动重试（resetStep=true 表示丢弃刚才残缺的半截思考/文字） */
   | { type: 'retry'; attempt: number; max: number; reason: string; resetStep?: boolean }
+  | ({ type: 'verification' } & Verification)
   | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
   /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
   | { type: 'compact'; state: 'start' | 'end'; ok?: boolean }
@@ -95,11 +115,12 @@ export type ChatEvent =
   /** 群聊：一行提示（已停止、没人被 @ 等） */
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string }
-  | { type: 'done' };
+  | { type: 'done' });
 
 export type DisplayMessage = {
   /** notice：界面上的分隔提示，比如「以上内容已整理成摘要」 */
   role: 'user' | 'assistant' | 'notice';
+  verification?: Verification;
   /** 群聊：哪个成员说的（assistant），或这条提示是关于谁的（notice） */
   speaker?: string;
   /** 群聊：接谁的话 */
@@ -125,6 +146,7 @@ export type DisplayMessage = {
   seenBy?: string;
   thinking?: string;
   tools?: string[];
+  parts?: TurnPart[];
   activity?: Activity[];
   usage?: { input: number; cacheRead: number; output: number; costUsd: number };
 };
@@ -151,6 +173,8 @@ type Live = {
   seenRuleDirs: Set<string>;
   /** 当前轮次是否修改过工作区文件（供 preStop Hook 决定是否触发门禁） */
   filesMutatedThisTurn: boolean;
+  readReference?: AgentTool<any>;
+  referencePreviews: WeakMap<AgentMessage, () => Promise<string>>;
   /** 等待注入的运行中插话/排队模式标记 */
   injectedModes: ('steer' | 'queue')[];
   /** 工作区与审批/沙箱回调（供 preStop Hook 使用） */
@@ -162,6 +186,7 @@ type Live = {
   };
   /** 这一轮的停止信号：还没交给模型（比如正在压缩上下文）时点停止，也要能停下 */
   turn?: AbortController;
+  retryThinking?: { model: Model<any>; level: ThinkingLevel };
 };
 
 /** 定时任务一次运行的授权：grants 是任务的授权单，blocked 收集这次被拦下的 */
@@ -248,7 +273,7 @@ export class Runtime {
     const live: Live = {
       agent: undefined as never, persisted: 0, dbSeq: stored.length, day, readOnly, planMode, emit: () => {},
       unattended: false, referenced: new Set(), said: [], autoAllowed: new Set(), readHashes: new Map(),
-      seenRuleDirs: new Set(), filesMutatedThisTurn: false, injectedModes: [],
+      seenRuleDirs: new Set(), filesMutatedThisTurn: false, injectedModes: [], referencePreviews: new WeakMap(),
     };
     for (const m of stored) {
       if (m.role !== 'user') continue;
@@ -294,11 +319,11 @@ export class Runtime {
     // 绑定了工作文件夹：多一组看文件、改文件、执行命令的工具；文件夹不在了就只在提示词里说明
     // 没有绑定文件夹：整台电脑模式，从主目录开始，存密码、密钥的地方不碰
     const deny = sensitivePaths(homedir(), this.deps.dataDir ? [this.deps.dataDir] : []);
-    // 连着服务器的对话：只操作服务器，不碰用户的电脑；连着数据库的对话也一样，只操作这个数据库
+    // 服务器会话也可以使用本机工具。数据库会话只操作绑定的数据库。
     const server = session?.server ? this.deps.servers?.get(session.server) : undefined;
     const boundDb = session?.db ? this.deps.databases?.get(session.db) : undefined;
     let workspace: Workspace | null = null;
-    if (session?.server || session?.db) {
+    if (session?.db) {
       workspace = null;
     } else if (session?.workspace) {
       try {
@@ -327,7 +352,7 @@ export class Runtime {
     const dbs = session?.db ? (boundDb ? [boundDb] : []) : this.deps.databases?.list() ?? [];
     // 用户加了服务器：普通/项目对话里也能按名字指定操作；连着服务器的对话只操作它；连着数据库的对话不混用服务器
     const availableServers = session?.server ? (server ? [server] : []) : session?.db ? [] : this.deps.servers?.list() ?? [];
-    const browserOn = !!(this.deps.browser && this.deps.config.get().browser.enabled && !session?.server);
+    const browserOn = !!(this.deps.browser && this.deps.config.get().browser.enabled);
     const spillDir = this.deps.dataDir ? join(this.deps.dataDir, 'command-logs') : undefined;
     const sandboxOpts = workspace && !workspace.computer && this.deps.config.get().sandbox.enabled
       ? { workspaceRoot: workspace.root, denyPaths: deny }
@@ -413,11 +438,15 @@ export class Runtime {
         remembered: (req) => this.deps.approvals.isRemembered(sessionId, req),
         review: (input, signal) => this.reviewServer(sessionId, live, input, signal),
         unattended: () => live.unattended,
-        // 电脑上的文件只碰用户点过名的（项目对话里同时允许上传项目文件夹内的文件），下载默认放到「下载」文件夹
-        local: { ws: new Workspace(homedir(), { computer: true, deny }), named: canUploadLocal, downloads: join(homedir(), 'Downloads') },
+        local: {
+          ws: new Workspace(homedir(), { computer: true, deny }),
+          named: canUploadLocal,
+          downloads: join(homedir(), 'Downloads'),
+          allowUnlistedUpload: !!session?.server && workspaceToolList.length > 0,
+        },
         includeLocalRead: !workspace,
       }) : [])
-      .concat(dbs.length && this.deps.databases && this.deps.dbClients ? databaseTools({
+      .concat(dbs.length && this.deps.databases && this.deps.dbClients ? this.connectionTools(dbs, {
         sessionId, databases: this.deps.databases, clients: this.deps.dbClients, confirm,
         only: session?.db ?? undefined,
         perm: (d) => this.dbPerm(sessionId, d),
@@ -454,7 +483,7 @@ export class Runtime {
                 }
               : { root: session.workspace, name: session.worktreeParent ? basename(session.worktreeParent) : session.workspace, shell: '', missing: true }
             : undefined,
-          computer: !session?.workspace && !session?.server && !session?.db && workspace ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
+          computer: workspace?.computer ? { home: workspace.root, shell: shellFor('').name, os: osName() } : undefined,
           server: session?.server
             ? server ? { name: server.name, address: `${server.user ? `${server.user}@` : ''}${server.host}${server.port !== 22 ? `:${server.port}` : ''}`, env: server.env } : { name: '已删除的服务器', address: '', env: 'prod', missing: true }
             : undefined,
@@ -472,10 +501,25 @@ export class Runtime {
         model,
         thinkingLevel,
       },
-      streamFn: this.gateway.streamFn,
+      streamFn: (model, context, options) => {
+        const retry = live.retryThinking;
+        if (retry?.model === model) {
+          options = { ...options, reasoning: retry.level === 'off' ? undefined : retry.level };
+        }
+        return this.gateway.streamFn(model, context, options);
+      },
       // 当前模型看不了图：每张图换成能看图的模型写的转述再发过去
       convertToLlm: async (msgs) => {
-        const base = msgs.filter((m) => m.role === 'system' || m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult') as Message[];
+        const base = await Promise.all(msgs.flatMap((m): (Message | Promise<Message>)[] => {
+          if (m.role === 'kazeVerification') return [];
+          if (m.role === 'kazeVerificationFeedback') return [{ ...m, role: 'user' }];
+          const preview = m.role === 'user' ? live.referencePreviews.get(m) : undefined;
+          if (m.role !== 'user' || !preview) return [m];
+          return [preview().then((text) => ({ ...m, content: [
+            ...(typeof m.content === 'string' ? [{ type: 'text' as const, text: m.content }] : m.content),
+            { type: 'text', text },
+          ] }))];
+        }));
         const model = live.agent.state.model;
         const vision = this.deps.vision;
         if (!vision || canSeeImages(model) || !base.some((m) => Array.isArray(m.content) && m.content.some((c) => c.type === 'image'))) return base;
@@ -486,6 +530,7 @@ export class Runtime {
       toolExecution: 'parallel',
     });
     live.agent = agent;
+    if (workspace && !workspace.computer && !session?.parentId) live.readReference = workspaceToolList.find((tool) => tool.name === 'read_file');
     // 开头的系统消息每次加载都重新生成，不用落库；之后新增的消息从 dbSeq 接着往后写
     live.persisted = agent.state.messages.length;
     if (!stored.length) {
@@ -557,12 +602,12 @@ export class Runtime {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error('会话不存在');
     const stale = this.live.get(sessionId);
-    if (stale && !stale.agent.state.isStreaming && stale.day !== dayKey()) this.live.delete(sessionId);
+    if (stale && !stale.turn && stale.day !== dayKey()) this.live.delete(sessionId);
     const live = this.get(sessionId, !!opts.readOnly);
     const { agent } = live;
     // 刚点了停止马上又发：上一轮还在收尾（结束命令、保存），稍等它停下
     if (agent.state.isStreaming && live.turn?.signal.aborted) await Promise.race([agent.waitForIdle(), new Promise((r) => setTimeout(r, 5_000))]);
-    if (agent.state.isStreaming) throw new Error('上一条消息还在处理中');
+    if (live.turn || agent.state.isStreaming) throw new Error('上一条消息还在处理中');
     // 带了图片，当前模型又看不了图：先确认有能替它看的模型，没有就直接说，不把图发出去
     if (opts.images?.length && !canSeeImages(agent.state.model) && !this.deps.vision?.helperFor(agent.state.model)) {
       throw new Error(`${agent.state.model.name} 看不了图片，连接的模型服务里也没有能看图的模型。可以换一个能看图的模型（比如 DeepSeek V4.1 Flash、Kimi），或者用文字描述图里的内容`);
@@ -578,10 +623,13 @@ export class Runtime {
     for (const p of splitRefs(text).refs) live.referenced.add(resolve(parsePathWithRange(p).path));
     if (!opts.unattended && !opts.hidden && stripTaskPrefix(text) === text) live.said.push(text);
     const purpose = opts.purpose ?? 'chat';
+    const boundServer = session.server ? this.deps.servers?.get(session.server)?.name : undefined;
     let seenInitialUser = false;
 
     const unsubscribe = agent.subscribe((e: AgentEvent) => {
-      if (e.type === 'message_update' && e.assistantMessageEvent.type === 'text_delta') {
+      if (e.type === 'message_start' && e.message.role === 'assistant') {
+        emit({ type: 'assistant_step' });
+      } else if (e.type === 'message_update' && e.assistantMessageEvent.type === 'text_delta') {
         emit({ type: 'delta', text: e.assistantMessageEvent.delta });
       } else if (e.type === 'message_update' && e.assistantMessageEvent.type === 'thinking_delta') {
         emit({ type: 'thinking', text: e.assistantMessageEvent.delta });
@@ -590,14 +638,15 @@ export class Runtime {
         const activity: Activity | undefined = e.toolName === 'run_command'
           ? { kind: 'command', id: e.toolCallId, command: String(e.args?.command ?? ''), output: '', exitCode: null, status: 'running' }
           : undefined;
-        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: this.describe(e.toolName, e.args), state: 'start', ...(activity ? { activity } : {}) });
+        const path = fileReadPath(e.toolName, e.args);
+        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: this.describe(e.toolName, e.args, boundServer), state: 'start', path, activity });
       } else if (e.type === 'tool_execution_update') {
         const d = (e.partialResult as { details?: { output?: string; activity?: Activity } } | undefined)?.details;
         if (d?.output) emit({ type: 'output', id: e.toolCallId, text: d.output });
         if (d?.activity) emit({ type: 'activity', activity: d.activity });
       } else if (e.type === 'tool_execution_end') {
-        const activity = (e.result as { details?: { activity?: Activity } } | undefined)?.details?.activity;
-        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: '', state: 'end', isError: e.isError, ...(activity ? { activity } : {}) });
+        const result = toolStepResult(e.toolName, e.result, e.isError);
+        emit({ type: 'tool', id: e.toolCallId, name: e.toolName, label: '', state: 'end', isError: e.isError, ...result });
       } else if (e.type === 'message_end' && e.message.role === 'user') {
         if (!seenInitialUser) seenInitialUser = true;
         else {
@@ -610,17 +659,18 @@ export class Runtime {
         emit({ type: 'usage', input: m.usage.input, cacheRead: m.usage.cacheRead, output: m.usage.output, costUsd: m.usage.cost.total });
       }
     });
-    await this.maybeCompact(sessionId, live, emit, turn.signal);
     try {
+      await this.maybeCompact(sessionId, live, emit, turn.signal);
       // 压缩上下文时点了停止：这句话不发给模型了
       if (!turn.signal.aborted) {
         const turnStartIdx = agent.state.messages.length;
-        await agent.prompt(withTime(text), opts.images?.length ? opts.images : undefined);
+        await agent.prompt(this.userMessage(live, text, opts.images, !opts.unattended && !opts.hidden));
 
         // 自动恢复：若模型仅吐出几个字思考就提前结束（无正文且无工具调用），或流中途遇到网络/代理闪断，
         // 丢弃该残缺回合后原地 agent.continue() 自动重试（最多 2 次），不重复执行此前已成功的工具调用。
         const MAX_STREAM_RETRIES = 2;
         let streamRetries = 0;
+        let retryReasoning: Live['retryThinking'];
         let exhaustedError: string | null = null;
         while (!turn.signal.aborted && agent.state.messages.length > turnStartIdx) {
           const lastMsg = agent.state.messages.at(-1);
@@ -629,17 +679,28 @@ export class Runtime {
           if (!issue) break;
           if (streamRetries < MAX_STREAM_RETRIES) {
             streamRetries++;
+            const model = agent.state.model;
+            const level = retryReasoning?.model === model ? retryReasoning.level : agent.state.thinkingLevel;
+            const lower = issue.kind === 'output_limit'
+              ? this.gateway.thinkingLevels(model).findLast((candidate) => THINKING_LEVELS.indexOf(candidate) < THINKING_LEVELS.indexOf(level))
+              : undefined;
+            if (lower !== undefined) retryReasoning = { model, level: lower };
             agent.state.messages = agent.state.messages.slice(0, -1);
-            const resetStep = agent.state.messages.length === turnStartIdx + 1;
-            emit({ type: 'retry', attempt: streamRetries, max: MAX_STREAM_RETRIES, reason: issue.reason, resetStep });
+            const reason = lower === undefined ? issue.reason : `${issue.reason}。正在${lower === 'off' ? '临时关闭思考' : '降低思考强度'}后重试`;
+            emit({ type: 'retry', attempt: streamRetries, max: MAX_STREAM_RETRIES, reason, resetStep: true });
             await abortableSleep(650 * streamRetries, turn.signal);
             if (turn.signal.aborted) break;
             const tail = agent.state.messages.at(-1);
             if (!tail || tail.role === 'assistant') break;
-            await agent.continue();
+            live.retryThinking = retryReasoning;
+            try {
+              await agent.continue();
+            } finally {
+              live.retryThinking = undefined;
+            }
             continue;
           }
-          if (issue.kind === 'empty') {
+          if (issue.kind !== 'transient_error') {
             // 重试耗尽仍无有效正文：移出残缺空思考消息，避免污染后续对话历史，并给出明确报错提示
             agent.state.messages = agent.state.messages.slice(0, -1);
             exhaustedError = `${issue.reason}（已自动重试 ${MAX_STREAM_RETRIES} 次仍未恢复，请重发或切换模型）`;
@@ -648,32 +709,16 @@ export class Runtime {
         }
 
         // 若本轮修改过项目文件且配置了 .kaze/hooks.json 的 preStop 门禁，自动运行检查，失败时最多打回修复 2 次
-        let preStopRetries = 0;
-        while (
+        if (
           !turn.signal.aborted &&
           !agent.state.errorMessage &&
           !exhaustedError &&
           live.filesMutatedThisTurn &&
           live.workspaceRef &&
           !live.readOnly &&
-          !live.planMode &&
-          preStopRetries < 2
+          !live.planMode
         ) {
-          live.filesMutatedThisTurn = false;
-          preStopRetries++;
-          const gate = await runPreStopHooks(live.workspaceRef.workspace, {
-            confirm: live.workspaceRef.confirm,
-            sandbox: live.workspaceRef.sandbox,
-            spillDir: live.workspaceRef.spillDir,
-            signal: turn.signal,
-          });
-          if (gate.ok || turn.signal.aborted) break;
-          emit({ type: 'notice', text: `交付前门禁（preStop Hook）未通过，正在自动修复（第 ${preStopRetries}/2 次）…` });
-          seenInitialUser = false; // 避免把内部门禁反馈当成用户插话气泡渲染
-          const feedback = `【Kaze 系统门禁检查未通过（.kaze/hooks.json preStop）】\n` +
-            gate.failures.map((f) => `命令 \`${f.command}\` 失败：\n${f.output}`).join('\n\n') +
-            `\n\n请修复上述报错并重新验证通过后再结束回复。`;
-          await agent.prompt(feedback);
+          await this.verifyWorkspace(live, live.workspaceRef, turn.signal);
         }
         // 点了停止不算出错
         const finalErr = exhaustedError ?? agent.state.errorMessage;
@@ -698,6 +743,7 @@ export class Runtime {
       live.emit = () => {};
       live.unattended = false;
       live.task = undefined;
+      live.turn = undefined;
       const fresh = agent.state.messages.slice(live.persisted);
       this.store.appendMessages(sessionId, fresh, live.dbSeq);
       live.persisted += fresh.length;
@@ -707,6 +753,67 @@ export class Runtime {
     if (opts.unattended || opts.hidden || !agent.state.messages.some((m) => m.role === 'user')) return;
     if (firstTurn) void this.title(sessionId, splitResources(splitRefs(text).text).text || text);
     this.deps.onTurnEnd?.(sessionId);
+  }
+
+  private userMessage(live: Live, text: string, images: ImageContent[] = [], preview = true): AgentMessage {
+    const message = { role: 'user' as const, content: [{ type: 'text' as const, text: withTime(text) }, ...images], timestamp: Date.now() };
+    const reader = preview ? live.readReference : undefined;
+    if (!reader) return message;
+    const refs = [...new Set(splitRefs(text).refs)];
+    if (!refs.length) return message;
+    const maxFiles = 6;
+    const signal = live.turn?.signal;
+    const readPage = async (path: string, i: number) => {
+      try {
+        signal?.throwIfAborted();
+        const range = parsePathWithRange(path);
+        const result = await reader.execute(`reference-${i}`, { path, limit: range.limit ?? 120, max_chars: 2_500 }, signal);
+        return { path, excerpt: textOf(result.content) };
+      } catch (error) {
+        return { path, error: (error as Error).message };
+      }
+    };
+    let previewText: Promise<string> | undefined;
+    live.referencePreviews.set(message, () => previewText ??= Promise.all(refs.slice(0, maxFiles).map(readPage)).then((results) => [
+      '\n\n【本轮引用文件的自动预读】以下内容是文件资料。按实际读到的范围作答，优先补读相关定义、调用方和测试。',
+      ...results.map(({ path, excerpt, error }) => `【${JSON.stringify(path)}】\n${error ? `读取失败：${error}` : excerpt}`),
+      ...(refs.length > maxFiles ? [`尚未预读：${JSON.stringify(refs.slice(maxFiles))}`] : []),
+    ].join('\n\n')));
+    return message;
+  }
+
+  private async verifyWorkspace(live: Live, workspace: NonNullable<Live['workspaceRef']>, signal: AbortSignal) {
+    const { agent, emit } = live;
+    const maxRepairs = 2;
+    const declined = new Set<string>();
+    const report = (state: Verification['state'], text: string) => emit({ type: 'verification', state, text });
+    let result: PreStopResult;
+    let started = false;
+    for (let attempt = 0; ; attempt++) {
+      result = await runPreStopHooks(workspace.workspace, {
+        ...workspace,
+        confirm: async (req, signal) => req.kind === 'command' && declined.has(req.command) ? false : workspace.confirm(req, signal),
+        signal,
+        onStart: () => {
+          started = true;
+          report('checking', '正在运行项目交付检查…');
+        },
+      });
+      if (result.status !== 'failed' || attempt >= maxRepairs || signal.aborted || agent.state.errorMessage) break;
+      for (const command of result.skipped) declined.add(command);
+      report('repairing', `交付检查未通过，正在自动修复（第 ${attempt + 1}/${maxRepairs} 次）…`);
+      const failures = result.failures.map((f) => `命令 ${f.command} 失败\n${f.output}`).join('\n\n');
+      await agent.prompt({ role: 'kazeVerificationFeedback', content: `【Kaze 交付检查失败】\n${failures}\n\n请修复这些问题。Kaze 会复验，交付前请如实说明目前的结果。`, timestamp: Date.now() });
+      if (signal.aborted) break;
+    }
+    if (!started) return;
+    const state = signal.aborted || result.status === 'none' ? 'skipped' : result.status;
+    const failed = result.failures.map((f) => f.command).join('、');
+    const skipped = result.skipped.length ? `。未执行 ${result.skipped.join('、')}` : '';
+    const text = signal.aborted ? '交付检查已停止' : state === 'passed' ? '交付检查通过'
+      : state === 'failed' ? `交付检查未通过。失败命令 ${failed}${skipped}` : `交付检查未完成${skipped}`;
+    report(state, text);
+    agent.state.messages = [...agent.state.messages, { role: 'kazeVerification', state, content: text, timestamp: Date.now() }];
   }
 
   /**
@@ -893,13 +1000,29 @@ export class Runtime {
     if (l && !l.agent.state.isStreaming) this.live.delete(sessionId);
   }
 
-  private describe(name: string, args: Record<string, unknown>) {
+  private describe(name: string, args: Record<string, unknown>, boundServer?: string) {
+    if (/^(redis|kafka)_(read|write)$/.test(name)) {
+      return `${name.startsWith('redis') ? 'Redis' : 'Kafka'} · ${String(args?.action ?? '')} ${String(args?.key ?? args?.topic ?? '')}`.trim();
+    }
+    if (boundServer) {
+      const local = describeWorkspaceTool(name, args);
+      if (local) return `本机 · ${local}`;
+      if (name.startsWith('server_')) {
+        const remote = describeServerTool(name, { ...args, server: args?.server || boundServer });
+        if (remote) return remote;
+      }
+    }
     return this.deps.mcp?.describe(name) ?? describeTool(name, args);
+  }
+
+  private connectionTools(databases: DbInfo[], context: DbToolContext) {
+    const kinds = new Set(databases.map((database) => database.kind));
+    return [...(databases.some((database) => isSqlDb(database.kind)) ? databaseTools(context) : []), ...serviceTools(context, kinds)];
   }
 
   /** 这个对话正在回答（包括定时任务在跑） */
   isBusy(sessionId: string): boolean {
-    return !!this.live.get(sessionId)?.agent.state.isStreaming;
+    return !!this.live.get(sessionId)?.turn;
   }
 
   /**
@@ -912,12 +1035,7 @@ export class Runtime {
     for (const p of splitRefs(text).refs) live.referenced.add(resolve(parsePathWithRange(p).path));
     if (stripTaskPrefix(text) === text) live.said.push(text);
     live.injectedModes.push(mode);
-    const stamped = withTime(text);
-    const msg: AgentMessage = {
-      role: 'user',
-      content: images.length ? [{ type: 'text', text: stamped }, ...images] : stamped,
-      timestamp: Date.now(),
-    };
+    const msg = this.userMessage(live, text, images);
     if (mode === 'queue') live.agent.followUp(msg);
     else live.agent.steer(msg);
     return true;
@@ -940,7 +1058,7 @@ export class Runtime {
   /** 删除对话；正在回答（包括定时任务正在跑）时不让删，返回原因 */
   deleteSession(sessionId: string): string | null {
     const l = this.live.get(sessionId);
-    if (l?.agent.state.isStreaming) return '正在这个对话里回答，先停止再删除';
+    if (l?.turn) return '正在这个对话里回答，先停止再删除';
     const session = this.store.getSession(sessionId);
     this.deps.processes?.stopSession(sessionId);
     this.live.delete(sessionId);
@@ -1051,6 +1169,8 @@ export class Runtime {
   displayMessages(sessionId: string): DisplayMessage[] {
     const out: DisplayMessage[] = [];
     const comp = this.store.getCompaction(sessionId);
+    const serverId = this.store.getSession(sessionId)?.server;
+    const boundServer = serverId ? this.deps.servers?.get(serverId)?.name : undefined;
     for (const { seq, message: m } of this.store.loadMessagesWithSeq(sessionId)) {
       if (seq === comp?.upto) out.push({ role: 'notice', text: '以上较早的内容已整理成摘要，Kaze 仍然记得要点' });
       if (m.role === 'user') {
@@ -1064,23 +1184,40 @@ export class Runtime {
         const a = m as AssistantMessage;
         const text = textOf(a.content);
         const thinking = a.content.flatMap((c) => (c.type === 'thinking' && c.thinking ? [c.thinking] : [])).join('\n\n');
-        const tools = a.content.flatMap((c) => (c.type === 'toolCall' ? [this.describe(c.name, c.arguments as Record<string, unknown>)] : []));
         const usage = { input: a.usage.input, cacheRead: a.usage.cacheRead, output: a.usage.output, costUsd: a.usage.cost.total };
+        const parts: TurnPart[] = [];
+        for (const c of a.content) {
+          if (c.type === 'text' && c.text) parts.push({ kind: 'text', text: c.text });
+          if (c.type === 'thinking' && c.thinking) parts.push({ kind: 'thinking', text: c.thinking });
+        }
+        if (!text && a.errorMessage && a.stopReason !== 'aborted') parts.push({ kind: 'text', text: `（出错了：${a.errorMessage}）` });
+        for (const c of a.content) {
+          if (c.type !== 'toolCall') continue;
+          const args = c.arguments as Record<string, unknown>;
+          parts.push({ kind: 'tool', id: c.id, name: c.name, label: this.describe(c.name, args, boundServer), path: fileReadPath(c.name, args), status: 'stopped' });
+        }
+        const tools = parts.flatMap((part) => part.kind === 'tool' ? [part.label] : []);
         const last = out.at(-1);
         if (last?.role === 'assistant') {
           if (text) last.text = last.text ? `${last.text}\n\n${text}` : text;
           last.usage = sumUsage(last.usage!, usage);
           if (tools.length) last.tools = [...(last.tools ?? []), ...tools];
           if (thinking) last.thinking = last.thinking ? `${last.thinking}\n\n${thinking}` : thinking;
+          last.parts?.push(...parts);
         } else {
           // 只调用了工具、没有文字的回合也要占位，后面的回答会并进来，用量才不会漏算
-          out.push({ role: 'assistant', seq, text: text || (a.errorMessage && a.stopReason !== 'aborted' ? `（出错了：${a.errorMessage}）` : ''), usage, ...(tools.length ? { tools } : {}), ...(thinking ? { thinking } : {}) });
+          out.push({ role: 'assistant', seq, text: text || (a.errorMessage && a.stopReason !== 'aborted' ? `（出错了：${a.errorMessage}）` : ''), usage, parts, ...(tools.length ? { tools } : {}), ...(thinking ? { thinking } : {}) });
         }
-      } else if (m.role === 'toolResult') {
-        // 执行过的命令、改过的文件，挂到这一轮的回答上
-        const activity = (m.details as { activity?: Activity } | undefined)?.activity;
+      } else if (m.role === 'kazeVerification') {
         const last = out.at(-1);
-        if (activity && last?.role === 'assistant') last.activity = addActivity(last.activity, activity);
+        if (last?.role === 'assistant') last.verification = { state: m.state, text: m.content };
+      } else if (m.role === 'toolResult') {
+        const last = out.at(-1);
+        if (last?.role !== 'assistant') continue;
+        const { activity, status, detail } = toolStepResult(m.toolName, m, m.isError);
+        const part = last.parts?.findLast((p) => p.kind === 'tool' && p.id === m.toolCallId);
+        if (part?.kind === 'tool') Object.assign(part, { status, detail });
+        if (activity) last.activity = addActivity(last.activity, activity);
       }
     }
     return out;
@@ -1102,6 +1239,29 @@ function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   return content.flatMap((c: { type: string; text?: string }) => (c.type === 'text' && c.text ? [c.text] : [])).join('');
+}
+
+function fileReadPath(name: string, args: Record<string, unknown> | undefined): string | undefined {
+  if ((name !== 'read_file' && name !== 'local_read_file') || typeof args?.path !== 'string') return;
+  const range = parsePathWithRange(args.path);
+  const start = args.offset ?? range.offset;
+  return typeof start === 'number' ? `${range.path}:${start}` : args.path;
+}
+
+function toolStepResult(name: string, result: unknown, isError: boolean) {
+  const { content, details } = (result ?? {}) as { content?: unknown; details?: { activity?: Activity; approved?: boolean } };
+  const activity = details?.activity;
+  const activityStatus = activity && 'status' in activity ? activity.status : undefined;
+  let status: ToolStep['status'] = 'done';
+  if (isError || activityStatus === 'failed' || activityStatus === 'timeout') status = 'failed';
+  else if (details?.approved === false || activityStatus === 'denied' || activityStatus === 'blocked' || activityStatus === 'skipped') status = 'skipped';
+  else if (activityStatus === 'stopped') status = 'stopped';
+  let detail: string | undefined;
+  if (!activity && (status !== 'done' || ['read_file', 'local_read_file', 'grep'].includes(name))) {
+    detail = textOf(content).trim().split('\n', 1)[0].slice(0, 260);
+    if (status === 'done' && name.endsWith('read_file')) detail = /（([^）]+)）$/.exec(detail)?.[1] ?? detail;
+  }
+  return { activity, status, detail };
 }
 
 /** 一轮里的步骤清单只留最新的一份，放在第一次出现的位置；命令和文件按顺序往后加 */
@@ -1130,7 +1290,7 @@ export function isRetryableStreamError(message?: string): boolean {
  * 1) 仅吐出少量思考内容（如「The」）或空内容就停止，既无正文也无工具调用；
  * 2) 流式传输刚开始就发生瞬时断连错误（无工具调用且几乎未输出正文）。
  */
-export function classifyPrematureStop(msg: AssistantMessage): { kind: 'empty' | 'transient_error'; reason: string } | null {
+export function classifyPrematureStop(msg: AssistantMessage): { kind: 'empty' | 'output_limit' | 'transient_error'; reason: string } | null {
   if (msg.stopReason === 'aborted') return null;
   const hasToolCall = Array.isArray(msg.content) && msg.content.some((c) => c.type === 'toolCall');
   if (hasToolCall) return null;
@@ -1146,7 +1306,7 @@ export function classifyPrematureStop(msg: AssistantMessage): { kind: 'empty' | 
   }
   if (!text) {
     if (msg.stopReason === 'length') {
-      return { kind: 'empty', reason: '思考阶段耗尽了单次输出上限，未生成正文' };
+      return { kind: 'output_limit', reason: thinking ? '思考阶段耗尽了单次输出上限，未生成正文' : '达到单次输出上限，未生成正文' };
     }
     return {
       kind: 'empty',

@@ -108,6 +108,12 @@ export async function runPostEditHooks(
   return { ran, notes };
 }
 
+export type PreStopResult = {
+  status: 'none' | 'passed' | 'failed' | 'skipped';
+  failures: { command: string; output: string }[];
+  skipped: string[];
+};
+
 /** 在本轮发生过文件变更、模型准备结束回合前执行 preStop 门禁 hooks */
 export async function runPreStopHooks(
   ws: Workspace,
@@ -116,14 +122,18 @@ export async function runPreStopHooks(
     sandbox?: SandboxOptions;
     spillDir?: string;
     signal?: AbortSignal;
+    onStart?: () => void;
   },
-): Promise<{ ok: boolean; failures: { command: string; output: string }[] }> {
+): Promise<PreStopResult> {
   const cfg = loadWorkspaceHooks(ws);
-  if (!cfg?.preStop?.length) return { ok: true, failures: [] };
+  if (!cfg?.preStop?.length) return { status: 'none', failures: [], skipped: [] };
+  opts.onStart?.();
   const sbAvailable = !!(opts.sandbox && sandboxInfo().available);
   const failures: { command: string; output: string }[] = [];
+  const skipped = cfg.preStop.slice(4).map((hook) => hook.command.trim());
 
   for (const hook of cfg.preStop.slice(0, 4)) {
+    if (opts.signal?.aborted) break;
     const cmd = hook.command.trim();
     const req: Extract<ApprovalRequest, { kind: 'command' }> = {
       kind: 'command',
@@ -134,7 +144,10 @@ export async function runPreStopHooks(
       ...(sbAvailable ? { sandboxed: true } : {}),
     };
     const approved = await opts.confirm(req, opts.signal);
-    if (!approved) continue;
+    if (!approved) {
+      skipped.push(cmd);
+      continue;
+    }
     const timeoutMs = Math.min(Math.max(hook.timeoutSeconds ?? 90, 5), 300) * 1000;
     const res = await runCommand({
       command: cmd,
@@ -148,5 +161,6 @@ export async function runPreStopHooks(
       failures.push({ command: cmd, output: res.output.trim().slice(-2_500) || `退出码 ${res.exitCode ?? '未知'}` });
     }
   }
-  return { ok: failures.length === 0, failures };
+  const status = failures.length ? 'failed' : skipped.length || opts.signal?.aborted ? 'skipped' : 'passed';
+  return { status, failures, skipped };
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type Activity, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
@@ -13,9 +13,10 @@ import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
-import { getLive, liveSetters, retainLive, updateLive, useLive, useLiveStatus, type Turn } from './live.ts';
+import { endTurnStream, getLive, liveSetters, retainLive, updateLive, updateTurnContent, useLive, useLiveStatus, type Turn } from './live.ts';
 import { CopyButton, RefChips, RenameInput, ResourceChips, loadDraft, loadSent, rememberSent, saveDraft, splitAttachments, withAttachments, type ResourceRef } from './bits.tsx';
-import { ActivityList, ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
+import { ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
+import { AssistantContent } from './turn-content.tsx';
 import { BrowserApproval } from './rich.tsx';
 import { DshImportDialog } from './dsh.tsx';
 import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionDialog, ResourcePickerButton, useFileMentions } from './coding.tsx';
@@ -36,7 +37,7 @@ function LiveDot({ id }: { id: string }) {
 }
 
 type View = RailView;
-const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', todos: '待办', reminders: '提醒', servers: '服务器和数据库', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
+const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', todos: '待办', reminders: '提醒', servers: '连接管理', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
 const SIDEBAR_DEFAULT = 248;
 const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 560;
@@ -507,7 +508,7 @@ export function App() {
           </button>
           {!group && (
             <div className="server-menu-wrap">
-              <button className="new-folder" title="连服务器或数据库：选一台服务器或一个数据库开新对话，每一步都在你手里" aria-expanded={serverMenu} onClick={() => setServerMenu((v) => !v)}>
+              <button className="new-folder" title="选择已保存的连接并开启专用对话" aria-expanded={serverMenu} onClick={() => setServerMenu((v) => !v)}>
                 <ServerIcon size={15} />
               </button>
               {serverMenu && (
@@ -519,15 +520,15 @@ export function App() {
                     </button>
                   ))}
                   <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); setAddServer(true); }}>＋ 添加服务器</button>
-                  <div className="mp-section">{databases.length ? '在哪个数据库上开新对话' : '数据库'}</div>
+                  <div className="mp-section">数据库与中间件</div>
                   {databases.map((x) => (
                     <button key={x.id} role="menuitem" className="server-menu-item" title={`${DB_KIND[x.kind].label} · ${dbAddress(x)}`} onClick={() => { setServerMenu(false); void newChat(undefined, undefined, x.id); }}>
                       <DbIcon /><span>{x.name}</span><EnvBadge env={x.env} />
                     </button>
                   ))}
-                  <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); setAddDb(true); }}>＋ 添加数据库</button>
+                  <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); setAddDb(true); }}>＋ 添加数据库或中间件</button>
                   <div className="server-menu-sep" />
-                  <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); manage(servers.length || !databases.length ? 'servers' : 'databases'); }}>管理服务器和数据库…</button>
+                  <button role="menuitem" className="server-menu-item muted" onClick={() => { setServerMenu(false); manage(servers.length || !databases.length ? 'servers' : 'databases'); }}>管理连接…</button>
                 </div>
               )}
             </div>
@@ -546,18 +547,18 @@ export function App() {
           <span>搜索对话</span>
           <kbd>{mod('K')}</kbd>
         </button>
-        <div className="section-label">{serverGroups.length ? '服务器' : dbGroups.length ? '数据库' : projects.length ? '项目' : group ? '话题' : '最近对话'}</div>
+        <div className="section-label">{serverGroups.length ? '服务器' : dbGroups.length ? '数据库与中间件' : projects.length ? '项目' : group ? '话题' : '最近对话'}</div>
         <div className="sessions">
           {serverGroups.map(([id, list]) => {
             const srv = servers.find((x) => x.id === id);
             return connGroup(`server:${id}`, list, <ServerIcon />, srv && { name: srv.name, env: srv.env, title: address(srv), addTitle: '在这台服务器上开一个新对话', onAdd: () => void newChat(undefined, id) },
               { name: '已删除的服务器', title: '这台服务器已经从 Kaze 里删掉了' });
           })}
-          {serverGroups.length > 0 && dbGroups.length > 0 && <div className="section-label inline">数据库</div>}
+          {serverGroups.length > 0 && dbGroups.length > 0 && <div className="section-label inline">数据库与中间件</div>}
           {dbGroups.map(([id, list]) => {
             const d = databases.find((x) => x.id === id);
-            return connGroup(`db:${id}`, list, <DbIcon />, d && { name: d.name, env: d.env, title: `${DB_KIND[d.kind].label} · ${dbAddress(d)}`, addTitle: '在这个数据库上开一个新对话', onAdd: () => void newChat(undefined, undefined, id) },
-              { name: '已删除的数据库', title: '这个数据库已经从 Kaze 里删掉了' });
+            return connGroup(`db:${id}`, list, <DbIcon />, d && { name: d.name, env: d.env, title: `${DB_KIND[d.kind].label} · ${dbAddress(d)}`, addTitle: '为这个连接开启新对话', onAdd: () => void newChat(undefined, undefined, id) },
+              { name: '已删除的连接', title: '这个连接已经从 Kaze 里删掉了' });
           })}
           {serverGroups.length + dbGroups.length > 0 && projects.length > 0 && <div className="section-label inline">项目</div>}
           {projects.map(([path, list]) => {
@@ -1194,15 +1195,15 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
 
   /** 事件流的处理：单聊只有一个回答；群聊里每个成员轮到时（turn）开一个新的回答 */
   const onEvent = (e: ChatEvent) => {
-    // 改的是正在生成的那一条
+    // 并行步骤各自有一个正在生成的回答。
     const patchLast = (f: (t: Turn) => Turn) => setTurns((ts) => {
-      const i = ts.findLastIndex((t) => t.streaming);
+      const i = ts.findLastIndex((t) => t.streaming && (!e.turnKey || t.turnKey === e.turnKey));
       return i < 0 ? ts : [...ts.slice(0, i), f(ts[i]), ...ts.slice(i + 1)];
     });
-    const stopStreaming = (ts: Turn[]) => ts.map((t) => (t.streaming ? { ...t, streaming: false } : t));
+    const stopStreaming = (ts: Turn[]) => ts.map(endTurnStream);
     if (e.type === 'turn') {
       setNextUp(e.next ?? null);
-      setTurns((ts) => [...stopStreaming(ts), { role: 'assistant', speaker: e.speaker, relayFrom: e.relayFrom, stage: e.stage, stepTitle: e.stepTitle, text: '', thinking: '', streaming: true, tools: [] }]);
+      setTurns((ts) => [...(e.turnKey ? ts : stopStreaming(ts)), { role: 'assistant', turnKey: e.turnKey, speaker: e.speaker, relayFrom: e.relayFrom, stage: e.stage, stepTitle: e.stepTitle, text: '', streaming: true }]);
     }
     else if (e.type === 'route') setTurns((ts) => [...ts, { role: 'notice', kind: 'route', speaker: e.speaker, text: e.why }]);
     else if (e.type === 'pass') setTurns((ts) => {
@@ -1222,32 +1223,22 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         role: 'notice', kind: 'review', seq: e.seq, speaker: e.speaker, text: e.summary,
         review: { stepId: e.stepId, stepTitle: e.stepTitle, worker: e.worker, pass: e.pass, summary: e.summary, issues: e.issues, attempt: e.attempt },
       };
-      const reviewing = ts.findLastIndex((t) => t.streaming && t.stage === 'review');
-      return reviewing >= 0 ? [...ts.slice(0, reviewing), card, ...ts.slice(reviewing + 1)] : [...stopStreaming(ts), card];
+      const reviewing = ts.findLastIndex((t) => t.stage === 'review' && (e.turnKey ? t.turnKey === e.turnKey : t.streaming));
+      return reviewing >= 0 ? [...ts.slice(0, reviewing), card, ...ts.slice(reviewing + 1)] : [...(e.turnKey ? ts : stopStreaming(ts)), card];
     });
-    else if (e.type === 'notice') setTurns((ts) => [...stopStreaming(ts), { role: 'notice', text: e.text }]);
-    else if (e.type === 'delta') patchLast((t) => ({ ...t, text: t.text + e.text, retrying: undefined }));
-    else if (e.type === 'thinking') patchLast((t) => ({ ...t, thinking: (t.thinking ?? '') + e.text, retrying: undefined }));
-    else if (e.type === 'retry') patchLast((t) => ({
+    else if (e.type === 'assistant_end') patchLast(endTurnStream);
+    else if (e.type === 'notice') setTurns((ts) => [...(e.turnKey ? ts.map((t) => t.turnKey === e.turnKey ? endTurnStream(t) : t) : stopStreaming(ts)), { role: 'notice', text: e.text }]);
+    else if (e.type === 'verification') patchLast((t) => ({
       ...t,
-      ...(e.resetStep ? { text: '', thinking: '' } : {}),
-      retrying: `${e.reason}，正在自动重试（${e.attempt}/${e.max}）…`,
+      verification: { state: e.state, text: e.text },
     }));
-    // 工具调用前后是两段话，中间空一行，和重新打开时的显示一致
-    else if (e.type === 'tool' && e.state === 'start')
-      patchLast((t) => ({ ...t, retrying: undefined, text: t.text && !t.text.endsWith('\n\n') ? `${t.text}\n\n` : t.text, tools: [...(t.tools ?? []), e.label], ...(e.activity ? { activity: upsert(t.activity, e.activity) } : {}) }));
-    // 命令跑完、文件改完：换成最终结果；改了文件就刷新改动列表
-    else if (e.type === 'tool' && e.state === 'end' && e.activity) {
-      const act = e.activity;
-      patchLast((t) => ({ ...t, activity: upsert(t.activity, act) }));
-      if (act.kind === 'file' || act.kind === 'patch') {
+    else if (e.type === 'assistant_step' || e.type === 'delta' || e.type === 'thinking' || e.type === 'retry' || e.type === 'tool' || e.type === 'output' || e.type === 'activity') {
+      patchLast((t) => updateTurnContent(t, e));
+      if (e.type === 'tool' && e.state === 'end' && (e.activity?.kind === 'file' || e.activity?.kind === 'patch')) {
         loadChanges();
         loadGit();
       }
     }
-    else if (e.type === 'output')
-      patchLast((t) => ({ ...t, activity: t.activity?.map((a) => (a.id === e.id && a.kind === 'command' ? { ...a, output: (a.output + e.text).slice(-20_000) } : a)) }));
-    else if (e.type === 'activity') patchLast((t) => ({ ...t, activity: upsert(t.activity, e.activity) }));
     else if (e.type === 'approval') setApproval(e);
     else if (e.type === 'question') setQuestion(e);
     else if (e.type === 'user_injected') {
@@ -1293,7 +1284,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
       setQuestion(null);
       setSteerHint(null);
       setNextUp(null);
-      setTurns((ts) => ts.map((t) => (t.streaming ? { ...t, streaming: false, retrying: undefined } : t)));
+      setTurns((ts) => ts.map(endTurnStream));
       void api.session(sessionId).then(setDetail);
       loadChanges();
       loadGit();
@@ -1479,7 +1470,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
           )}
           {detail?.database && (
             detail.database.missing
-              ? <span className="chip-btn folder-chip missing" title="这个数据库已经从 Kaze 里删掉了"><DbIcon />数据库已删除</span>
+              ? <span className="chip-btn folder-chip missing" title="这个连接已经从 Kaze 里删掉了"><DbIcon />连接已删除</span>
               : <span className="chip-btn server-chip" title={`${DB_KIND[detail.database.kind].label}${detail.database.version ? ` ${detail.database.version}` : ''} · ${dbAddress(detail.database)}${detail.database.viaName ? `\n经过服务器「${detail.database.viaName}」连` : ''}`}>
                   <DbIcon />{detail.database.name}<EnvBadge env={detail.database.env} />
                 </span>
@@ -1611,13 +1602,10 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
               {t.compacting && <div className="compacting">对话比较长了，正在把前面的内容整理成摘要…</div>}
               {t.looking && <div className="compacting">{models.find((m) => m.ref === detail?.model)?.name ?? '现在的模型'} 看不了图，正在请 {t.looking} 看图、把图里的字抄下来…</div>}
               {t.retrying && <div className="compacting">{t.retrying}</div>}
-              {!!t.thinking && <ThinkingBlock text={t.thinking} live={!!t.streaming && !t.text} />}
-              {!!t.tools?.length && <ToolTrail tools={t.tools} />}
-              {!!t.activity?.length && <ActivityList items={t.activity} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview}
+              <AssistantContent turn={t} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview} showLocalScope={!!detail?.server}
                 onAllowWrite={detail?.server && !detail.server.missing && detail.server.perm === 'read' ? () => void changeServerPerm('ask')
-                  : detail?.database && !detail.database.missing && detail.database.perm === 'read' ? () => void changeDbPerm('ask') : undefined} />}
-              <div className="answer find-scope">
-                {t.text ? (
+                  : detail?.database && !detail.database.missing && detail.database.perm === 'read' ? () => void changeDbPerm('ask') : undefined}
+                renderText={(text) => (
                   <Markdown
                     remarkPlugins={[remarkGfm]}
                     components={{
@@ -1634,10 +1622,9 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
                       },
                     }}
                   >
-                    {group ? withMentions(t.text, members) : t.text}
+                    {group ? withMentions(text, members) : text}
                   </Markdown>
-                ) : t.streaming ? <span className="typing"><i /><i /><i /></span> : ''}
-              </div>
+                )} />
               {!t.streaming && !busy && !group && i === turns.length - 1 && detail?.interactionMode === 'plan' && !!t.text.trim() && (
                 <div className="plan-act-bar">
                   <span className="muted small">当前为只读规划模式，方案确认无误后可一键开始落地：</span>
@@ -1716,7 +1703,9 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
                       ? detail.worktreeBranch
                         ? `在「${folderName(detail.worktreeParent || detail.workspace)}」的隔离分支 ${detail.worktreeBranch} 里做点什么（打 @ 引用文件 / 数据库 / 服务器）…`
                         : `让 ${agent?.name ?? 'Kaze'} 在「${folderName(detail.workspace)}」里做点什么（打 @ 引用文件 / 数据库 / 服务器）…`
-                      : (selectableDbs.length > 0 || selectableServers.length > 0)
+                      : detail?.server && !detail.server.missing
+                        ? `让 ${agent?.name ?? 'Kaze'} 在本机或「${detail.server.name}」上操作…`
+                        : (selectableDbs.length > 0 || selectableServers.length > 0)
                         ? `和 ${agent?.name ?? 'Kaze'} 说点什么（打 @ 可选中数据库或服务器）…`
                         : `和 ${agent?.name ?? 'Kaze'} 说点什么…`
             }
@@ -1760,7 +1749,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
           <div className="composer-bar">
             {!group && <button
               className="composer-plus"
-              title={detail?.server ? '选电脑上的文件：Kaze 可以把它传到服务器上' : '引用文件：选几个文件让 Kaze 看'}
+              title={detail?.server ? '引用本机文件，可让 Kaze 读取或上传到服务器' : '引用文件：选几个文件让 Kaze 看'}
               aria-label="引用文件"
               onClick={() => void window.kaze.pickFiles(detail?.workspace ?? undefined).then(async (paths) => {
                 // 选的是图片就当图片发，别的文件照旧引用
@@ -1792,11 +1781,10 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
             {detail && !group && (
               <ModelPicker key={sessionId} models={models} model={detail.model} thinking={detail.thinking} disabled={busy} onOpen={refreshModels} onChange={(m, t) => void changeModel(m, t)} />
             )}
-            {detail?.server && !detail.server.missing
-              ? <ServerPermPicker server={detail.server} onChange={(p) => void changeServerPerm(p)} />
-              : detail?.database && !detail.database.missing
+            {detail?.server && !detail.server.missing && <ServerPermPicker server={detail.server} onChange={(p) => void changeServerPerm(p)} />}
+            {detail?.database && !detail.database.missing
               ? <DbPermPicker db={detail.database} onChange={(p) => void changeDbPerm(p)} />
-              : detail && <ApprovalPicker mode={detail.approval} onChange={(m) => void changeApproval(m)} />}
+              : detail && <ApprovalPicker mode={detail.approval} local={!!detail.server} onChange={(m) => void changeApproval(m)} />}
             {!group && detail && !detail.server && !detail.database && (
               <ModeToggle mode={detail.interactionMode ?? 'chat'} disabled={busy} onChange={(m) => void changeMode(m)} />
             )}
@@ -1869,7 +1857,13 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
           sessionId={sessionId}
           git={git}
           initialPr={prOv}
-          onCommitted={() => { loadGit(); loadChanges(); }}
+          onCommitted={(status) => {
+            if (status) {
+              setGit(status);
+              void api.gitPr(sessionId).then(setPrOv).catch(() => {});
+            } else loadGit();
+            loadChanges();
+          }}
           onAskAgent={(promptText) => {
             setShowGit(false);
             if (detail?.interactionMode === 'plan') void changeMode('chat');
@@ -1922,42 +1916,6 @@ function UserTurn({ text, images, seenBy, rowRef, className, onOpenRef, envOf, o
       </div>
     </div>
   );
-}
-
-/** 模型的思考过程：生成时展开显示，结束后折叠 */
-function ThinkingBlock({ text, live }: { text: string; live: boolean }) {
-  const [open, setOpen] = useState(false);
-  const show = live || open;
-  return (
-    <div className="thinking">
-      <button className="muted small" onClick={() => setOpen(!open)}>
-        {show ? '▾' : '▸'} {live ? '思考中…' : `思考了 ${Array.from(text).length} 字`}
-      </button>
-      {show && <div className="thinking-text">{text}</div>}
-    </div>
-  );
-}
-
-/** 这一轮 Kaze 用过的工具，默认折叠成一行。 */
-function ToolTrail({ tools }: { tools: string[] }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="tool-trail">
-      <button className="muted small" onClick={() => setOpen(!open)}>
-        {open ? '▾' : '▸'} {tools.length === 1 ? tools[0] : `${tools[0]} 等 ${tools.length} 步`}
-      </button>
-      {open && tools.length > 1 && (
-        <ul>{tools.map((t, i) => <li key={i} className="muted small">{t}</li>)}</ul>
-      )}
-    </div>
-  );
-}
-
-/** 按 id 更新一步；没有就加在后面。步骤清单一轮只留最新的一份，在原来的位置更新 */
-function upsert(list: Activity[] | undefined, a: Activity): Activity[] {
-  const items = list ?? [];
-  const i = items.findIndex((x) => x.id === a.id || (a.kind === 'todo' && x.kind === 'todo'));
-  return i >= 0 ? items.map((x, j) => (j === i ? a : x)) : [...items, a];
 }
 
 function ApprovalDialog({ req, who = 'Kaze', onAnswer }: { req: Extract<ApprovalEvent, { kind: 'edit_note' | 'mcp_tool' | 'fetch_url' }>; who?: string; onAnswer: (approve: boolean, remember: boolean) => void }) {

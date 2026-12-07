@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { api, type Activity, type ChangeSummary, type Database, type GitStatusInfo, type PrCheckItem, type PrMergeMethod, type PullRequestInfo, type PullRequestOverview, type QuestionAnswers, type QuestionEvent, type Server } from './api.ts';
 import type { ResourceRef } from './bits.tsx';
+import { DB_KIND } from './databases.tsx';
 import { DiffViewer } from './diff.tsx';
 
 /** 输入框底部「执行 / 规划」模式切换胶囊（支持 Shift+Tab 切换） */
@@ -251,7 +252,7 @@ export function useFileMentions(
 
   const query = state?.query ?? '';
   const matchedDbs = state
-    ? databases.filter((d) => matchResourceQuery(query, [d.name, d.database, d.host, d.kind, d.env === 'prod' ? '生产 prod' : '测试 test', 'db database sql 数据库']))
+    ? databases.filter((d) => matchResourceQuery(query, [d.name, d.database, d.host, DB_KIND[d.kind].label, d.kind, d.env === 'prod' ? '生产 prod' : '测试 test', 'db database 数据库 中间件']))
     : [];
   const matchedServers = state
     ? servers.filter((s) => matchResourceQuery(query, [s.name, s.host, s.alias, s.user, s.env === 'prod' ? '生产 prod' : '测试 test', 'ssh server srv 服务器']))
@@ -282,7 +283,7 @@ export function useFileMentions(
       requestAnimationFrame(() => { el.focus(); el.setSelectionRange(pos, pos); });
       return;
     }
-    const label = item.kind === 'db' ? `数据库「${item.db.name}」` : `服务器「${item.server.name}」`;
+    const label = item.kind === 'db' ? `${DB_KIND[item.db.kind].label}「${item.db.name}」` : `服务器「${item.server.name}」`;
     const ref: ResourceRef = item.kind === 'db' ? { kind: 'db', name: item.db.name } : { kind: 'server', name: item.server.name };
     const next = `${input.slice(0, state.start)}${label} ${input.slice(end)}`;
     setInput(next);
@@ -316,10 +317,10 @@ export function useFileMentions(
   const sectionCount = Number(matchedDbs.length > 0) + Number(matchedServers.length > 0) + Number(files.length > 0);
   let cursor = 0;
   const popup: ReactNode = state && items.length ? (
-    <div className="mention-pop file-mention-pop" role="listbox" aria-label="选择数据库、服务器或文件">
+    <div className="mention-pop file-mention-pop" role="listbox" aria-label="选择连接、服务器或文件">
       {matchedDbs.length > 0 && (
         <>
-          {sectionCount > 1 && <div className="mention-section">数据库</div>}
+          {sectionCount > 1 && <div className="mention-section">数据库与中间件</div>}
           {matchedDbs.map((db) => {
             const i = cursor++;
             return (
@@ -332,7 +333,7 @@ export function useFileMentions(
                 <span className="file-mention-text">
                   <span className="file-mention-base">{db.name}</span>
                   <span className={`mention-env ${db.env}`}>{db.env === 'prod' ? '生产' : '测试'}</span>
-                  <span className="muted small mention-meta">{db.kind === 'mysql' ? 'MySQL' : 'PG'}{db.database ? ` · ${db.database}` : ''}</span>
+                  <span className="muted small mention-meta">{DB_KIND[db.kind].label}{db.database ? ` · ${db.database}` : ''}</span>
                 </span>
               </button>
             );
@@ -416,7 +417,7 @@ export function ResourcePickerButton({ databases, servers, selected, disabled, o
   if (!total) return null;
   const has = (kind: 'db' | 'server', name: string) => selected.some((x) => x.kind === kind && x.name === name);
   const count = selected.length;
-  const label = databases.length && servers.length ? '选择数据库或服务器（也可在输入框打 @）' : databases.length ? '选择数据库（也可在输入框打 @）' : '选择服务器（也可在输入框打 @）';
+  const label = servers.length && !databases.length ? '选择服务器（也可在输入框打 @）' : '选择连接（也可在输入框打 @）';
 
   return (
     <div className="res-picker-wrap" ref={wrapRef}>
@@ -442,10 +443,10 @@ export function ResourcePickerButton({ databases, servers, selected, disabled, o
         {count > 0 && <span className="res-btn-count">{count}</span>}
       </button>
       {open && (
-        <div className="res-pop" role="dialog" aria-label="选择数据库或服务器">
+        <div className="res-pop" role="dialog" aria-label={label}>
           {databases.length > 0 && (
             <div className="res-group">
-              <div className="mp-section">数据库</div>
+              <div className="mp-section">数据库与中间件</div>
               {databases.map((db) => {
                 const on = has('db', db.name);
                 return (
@@ -460,7 +461,7 @@ export function ResourcePickerButton({ databases, servers, selected, disabled, o
                         <span>{db.name}</span>
                         <span className={`mention-env ${db.env}`}>{db.env === 'prod' ? '生产' : '测试'}</span>
                       </span>
-                      <span className="muted small">{db.kind === 'mysql' ? 'MySQL' : 'PostgreSQL'}{db.database ? ` · ${db.database}` : ''} · {db.host}</span>
+                      <span className="muted small">{DB_KIND[db.kind].label}{db.database ? ` · ${db.database}` : ''} · {db.host}</span>
                     </span>
                     {on && <svg className="mp-check" viewBox="0 0 16 16" width="15" height="15"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
                   </button>
@@ -565,19 +566,22 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
   sessionId: string;
   git: GitStatusInfo;
   initialPr?: PullRequestOverview | null;
-  onCommitted: () => void;
+  onCommitted: (status?: GitStatusInfo) => void;
   onAskAgent?: (prompt: string) => void;
   onPreviewFile?: (path: string) => void;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<'local' | 'pr'>(() => (git.clean && (initialPr?.pr || git.ahead > 0) ? 'pr' : 'local'));
+  const [tab, setTab] = useState<'local' | 'pr'>('local');
   const [selectedPath, setSelectedPath] = useState<string | undefined>(undefined);
+  const [checkedPaths, setCheckedPaths] = useState<Set<string>>(() => new Set());
   const [fileFilter, setFileFilter] = useState('');
   const [diffText, setDiffText] = useState<string>('');
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [msg, setMsg] = useState('');
-  const [committing, setCommitting] = useState(false);
-  const [pushing, setPushing] = useState(false);
+  const [operation, setOperation] = useState<'pull' | 'commit' | 'message' | 'push' | 'create' | 'merge' | 'refresh' | null>(null);
+  const actionLock = useRef(false);
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const prRequest = useRef(0);
 
   const [prOv, setPrOv] = useState<PullRequestOverview | null>(initialPr ?? null);
   const [loadingPr, setLoadingPr] = useState(false);
@@ -587,9 +591,9 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
     return b && b !== 'main' && b !== 'master' ? b.replace(/^kaze\//, '').replace(/[-_/]+/g, ' ').trim() : '';
   });
   const [prBody, setPrBody] = useState('');
-  const [prBase, setPrBase] = useState(initialPr?.defaultBranch ?? 'main');
+  const [prBase, setPrBase] = useState('');
   const [prDraft, setPrDraft] = useState(false);
-  const [creatingPr, setCreatingPr] = useState(false);
+  const [newRequest, setNewRequest] = useState(false);
 
   const [expandedLogKey, setExpandedLogKey] = useState<string | null>(null);
   const [ciLogsMap, setCiLogsMap] = useState<Record<string, { loading: boolean; text: string }>>({});
@@ -601,95 +605,147 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
 
   const [mergeMethod, setMergeMethod] = useState<PrMergeMethod>('squash');
   const [deleteRemoteBranch, setDeleteRemoteBranch] = useState(true);
-  const [merging, setMerging] = useState(false);
 
   const [err, setErr] = useState<string | null>(null);
   const [okNotice, setOkNotice] = useState<string | null>(null);
+  const branch = git.branch && git.branch !== 'HEAD' ? git.branch : null;
+  const targetBranch = prBase.trim() || prOv?.defaultBranch || 'main';
+  const selectedFiles = git.files.filter((file) => checkedPaths.has(file.path));
+  const visibleFiles = git.files.filter((file) => file.path.toLowerCase().includes(fileFilter.trim().toLowerCase()));
+  const visibleSelected = visibleFiles.filter((file) => checkedPaths.has(file.path)).length;
+  const allVisibleSelected = visibleFiles.length > 0 && visibleSelected === visibleFiles.length;
+  const blockedCommit = git.files.some((file) => file.status === 'U');
+  const diffPath = git.files.some((file) => file.path === selectedPath) ? selectedPath : undefined;
+  const isCommitReady = !!msg.trim() && selectedFiles.length > 0 && !blockedCommit;
+  const query = fileFilter.trim();
+
+  useEffect(() => {
+    setCheckedPaths(new Set());
+    setSelectedPath(undefined);
+  }, [sessionId, branch]);
+
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = visibleSelected > 0 && !allVisibleSelected;
+  }, [visibleSelected, allVisibleSelected, tab, git.clean]);
+
+  useEffect(() => {
+    const paths = new Set(git.files.map((file) => file.path));
+    setCheckedPaths((prior) => {
+      const retained = [...prior].filter((path) => paths.has(path));
+      return retained.length === prior.size ? prior : new Set(retained);
+    });
+    if (!diffPath && selectedPath) setSelectedPath(undefined);
+  }, [git.files, selectedPath, diffPath]);
 
   const refreshPr = async (forceRefresh = false) => {
+    const request = ++prRequest.current;
     setLoadingPr(true);
-    setErr(null);
+    if (forceRefresh) setErr(null);
     try {
       const ov = await api.gitPr(sessionId, undefined, forceRefresh);
+      if (request !== prRequest.current) return;
       setPrOv(ov);
       setCheckedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
-      if (ov.defaultBranch) setPrBase((prev) => prev || ov.defaultBranch);
       if (forceRefresh && ov.forge.authOk) {
         setOkNotice(`已连接 ${ov.forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'}（${ov.forge.host}）`);
         onCommitted();
       }
     } catch (e) {
-      setErr((e as Error).message);
+      if (request === prRequest.current) setErr((e as Error).message);
     } finally {
-      setLoadingPr(false);
+      if (request === prRequest.current) setLoadingPr(false);
     }
   };
 
   useEffect(() => {
     void refreshPr();
-  }, [sessionId]);
+  }, [sessionId, branch]);
 
   useEffect(() => {
     if (tab !== 'local' || git.clean) { setDiffText(''); return; }
+    let cancelled = false;
     setLoadingDiff(true);
-    void api.gitDiff(sessionId, selectedPath)
-      .then((r) => setDiffText(r.diff))
-      .catch((e: Error) => setErr(e.message))
-      .finally(() => setLoadingDiff(false));
-  }, [sessionId, tab, selectedPath, git.clean, git.files.length]);
+    void api.gitDiff(sessionId, diffPath)
+      .then((r) => { if (!cancelled) setDiffText(r.diff); })
+      .catch((e: Error) => { if (!cancelled) { setDiffText(''); setErr(e.message); } })
+      .finally(() => { if (!cancelled) setLoadingDiff(false); });
+    return () => { cancelled = true; };
+  }, [sessionId, tab, diffPath, git]);
+
+  const toggleFiles = (paths: string[], checked: boolean) => {
+    setCheckedPaths((prior) => {
+      const next = new Set(prior);
+      for (const path of paths) {
+        if (checked) next.add(path);
+        else next.delete(path);
+      }
+      return next;
+    });
+  };
+
+  const runAction = async (action: NonNullable<typeof operation>, work: () => Promise<string>) => {
+    if (actionLock.current) return;
+    actionLock.current = true;
+    setOperation(action);
+    setErr(null);
+    setOkNotice(null);
+    try {
+      setOkNotice(await work());
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      if (action !== 'message') {
+        try { onCommitted(await api.gitStatus(sessionId)); }
+        catch { onCommitted(); }
+      }
+      setOperation(null);
+      actionLock.current = false;
+    }
+  };
 
   const doCommit = async () => {
-    if (!msg.trim() || committing) return;
-    setCommitting(true);
-    setErr(null);
-    try {
-      const r = await api.gitCommit(sessionId, msg.trim());
+    if (!isCommitReady) return;
+    await runAction('commit', async () => {
+      const r = await api.gitCommit(sessionId, msg.trim(), selectedFiles.map((file) => file.path));
       setMsg('');
-      setOkNotice(`已提交 ${r.sha}：${r.summary}`);
-      onCommitted();
-      void refreshPr();
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setCommitting(false);
-    }
+      setCheckedPaths(new Set());
+      return `已提交 ${selectedFiles.length} 个文件 · ${r.sha}`;
+    });
   };
 
-  const doPush = async () => {
-    if (pushing) return;
-    setPushing(true);
-    setErr(null);
-    try {
-      const r = await api.gitPush(sessionId);
-      setOkNotice(`已推送至 ${r.remote}/${r.branch}`);
-      onCommitted();
-      await refreshPr();
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setPushing(false);
-    }
+  const generateCommitMessage = async () => {
+    if (!selectedFiles.length || blockedCommit) return;
+    await runAction('message', async () => {
+      const { message } = await api.gitCommitMessage(sessionId, selectedFiles.map((file) => file.path));
+      setMsg(message);
+      return '已生成提交消息，可以编辑后提交';
+    });
   };
+
+  const doPull = () => runAction('pull', async () => {
+    const result = await api.gitPull(sessionId);
+    return result.updated ? `已从 ${result.upstream} 拉取最新代码` : `当前分支已包含 ${result.upstream} 的最新提交`;
+  });
+
+  const doPush = () => runAction('push', async () => {
+    const r = await api.gitPush(sessionId);
+    void refreshPr();
+    return `已推送至 ${r.remote}/${r.branch}`;
+  });
 
   const doCreatePr = async () => {
-    if (!prTitle.trim() || creatingPr) return;
-    setCreatingPr(true);
-    setErr(null);
-    try {
+    if (!prTitle.trim() || !branch || branch === targetBranch) return;
+    await runAction('create', async () => {
       const r = await api.gitPrCreate(sessionId, {
         title: prTitle.trim(),
         body: prBody.trim(),
-        base: prBase.trim() || undefined,
+        base: targetBranch,
         draft: prDraft,
       });
-      setOkNotice(`已创建 ${r.provider === 'gitlab' ? 'MR !' : 'PR #'}${r.number}：${r.title}`);
-      onCommitted();
+      setNewRequest(false);
       await refreshPr();
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setCreatingPr(false);
-    }
+      return `已创建 ${r.provider === 'gitlab' ? 'MR !' : 'PR #'}${r.number} · ${r.title}`;
+    });
   };
 
   const toggleCiLog = async (c: PrCheckItem, idx: number) => {
@@ -738,21 +794,14 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
 
   const doMerge = async () => {
     const pr = prOv?.pr;
-    if (!pr || merging) return;
+    if (!pr || pr.state !== 'OPEN' || actionLock.current) return;
     const prefix = prOv?.forge.provider === 'gitlab' ? '!' : '#';
-    if (!confirm(`确认以 ${mergeMethod} 方式将 ${prefix}${pr.number}（${pr.headBranch} → ${pr.baseBranch}）合并上线？`)) return;
-    setMerging(true);
-    setErr(null);
-    try {
+    if (!confirm(`确认以 ${mergeMethod} 方式合并 ${prefix}${pr.number}（${pr.headBranch} → ${pr.baseBranch}）？`)) return;
+    await runAction('merge', async () => {
       await api.gitPrMerge(sessionId, { prNumber: pr.number, method: mergeMethod, deleteRemoteBranch });
-      setOkNotice(`已合并 ${prefix}${pr.number} 到 ${pr.baseBranch}`);
-      onCommitted();
       await refreshPr();
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setMerging(false);
-    }
+      return `已将 ${prefix}${pr.number} 合并到 ${pr.baseBranch}`;
+    });
   };
 
   const pr = prOv?.pr ?? null;
@@ -762,51 +811,57 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
   const prPrefix = isGitlab ? '!' : '#';
 
   return (
-    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="dialog git-dialog" role="dialog" aria-modal="true">
-        <div className="dialog-head">
-          <div className="dialog-icon file">
-            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="4.5" cy="4" r="1.75" /><circle cx="4.5" cy="12" r="1.75" /><circle cx="11.5" cy="6" r="1.75" /><path d="M4.5 5.75v4.5M11.5 7.75c0 2.2-2 2.5-7 2.5" /></svg>
+    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !operation) onClose(); }}>
+      <div className="dialog git-dialog" role="dialog" aria-modal="true" aria-label="Git 工作台">
+        <header className="git-workbench-head">
+          <div className="dialog-icon file" aria-hidden="true">
+            <svg width="21" height="21" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><circle cx="4.5" cy="4" r="1.75" /><circle cx="4.5" cy="12" r="1.75" /><circle cx="11.5" cy="6" r="1.75" /><path d="M4.5 5.75v4.5M11.5 7.75c0 2.2-2 2.5-7 2.5" /></svg>
           </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div className="dialog-title">
-              Git 分支：<code>{git.branch ?? 'HEAD'}</code>
-              {git.isWorktree && <span className="cmd-sb" style={{ marginLeft: 8 }}>独立 Worktree</span>}
-              {forge?.repoSlug && <span className="muted small" style={{ marginLeft: 8, fontWeight: 400 }}>{forge.repoSlug}</span>}
-            </div>
-            <div className="muted small">
-              {git.clean ? '本地工作区干净' : `共 ${git.files.length} 个未提交文件`}
-              {(git.ahead > 0 || git.behind > 0) && ` · 待推送 ${git.ahead} / 待拉取 ${git.behind}`}
-              {pr && ` · 关联 ${prNoun} ${prPrefix}${pr.number} (${pr.state})`}
+          <div className="git-workbench-title">
+            <div className="dialog-title">Git 工作台</div>
+            <span className="muted small">{forge?.repoSlug ?? git.repoRoot?.split(/[\\/]/).at(-1)}</span>
+          </div>
+          <div className="git-tabs" aria-label="工作台视图">
+            <button className={`git-tab ${tab === 'local' ? 'on' : ''}`} aria-pressed={tab === 'local'} onClick={() => setTab('local')}>
+              本地变更{git.files.length > 0 ? ` · ${git.files.length}` : ''}
+            </button>
+            <button className={`git-tab ${tab === 'pr' ? 'on' : ''}`} aria-pressed={tab === 'pr'} onClick={() => setTab('pr')}>
+              {pr ? `${prNoun} ${prPrefix}${pr.number}` : `创建 ${prNoun}`}
+            </button>
+          </div>
+          <button type="button" className="git-workbench-close" aria-label="关闭 Git 工作台" disabled={!!operation} onClick={onClose}>×</button>
+        </header>
+
+        <div className="git-sync-bar">
+          <div className="git-sync-branch">
+            <div className="git-sync-branch-name"><code title={branch ?? '游离 HEAD'}>{branch ?? '游离 HEAD'}</code>{git.isWorktree && <span className="git-wt-tag">Worktree</span>}</div>
+            <div className="git-sync-meta">
+              <span title={git.upstream}>{git.upstream || (git.remote ? '尚未关联上游分支' : '尚未配置远端')}</span>
+              {git.upstream && <span className="git-sync-counts"><span title="待拉取的提交">↓ {git.behind}</span><span title="待推送的提交">↑ {git.ahead}</span></span>}
             </div>
           </div>
-          <div className="git-tabs">
-            <button className={`git-tab ${tab === 'local' ? 'on' : ''}`} onClick={() => setTab('local')}>
-              本地变更{git.files.length > 0 ? ` (${git.files.length})` : ''}
+          <div className="git-sync-actions">
+            <button className="btn-outline git-sync-action" disabled={!!operation || !branch || !git.upstream} title={!git.upstream ? '首次推送后可以拉取上游' : `拉取 ${git.upstream} 的最新提交`} onClick={() => void doPull()}>
+              <span aria-hidden="true">↓</span>{operation === 'pull' ? '正在拉取…' : '拉取最新'}
             </button>
-            <button className={`git-tab ${tab === 'pr' ? 'on' : ''}`} onClick={() => setTab('pr')}>
-              {prNoun} · CI · Review{pr ? ` (${prPrefix}${pr.number})` : ''}
+            <button className="btn-outline git-sync-action" disabled={!!operation || !branch || !git.remote} title={git.upstream ? `推送至 ${git.upstream}` : '推送当前分支并关联上游'} onClick={() => void doPush()}>
+              <span aria-hidden="true">↑</span>{operation === 'push' ? '正在推送…' : git.upstream ? '推送' : '首次推送'}
             </button>
+            <button className="btn-outline git-sync-action git-refresh" aria-label="刷新 Git 状态" title="刷新 Git 状态" disabled={!!operation} onClick={() => void runAction('refresh', async () => { if (tab === 'pr') await refreshPr(); return '已刷新仓库状态'; })}>↻</button>
           </div>
         </div>
 
-        {err && <div className="error">{err}</div>}
-        {okNotice && <div className="dsh-result"><span>{okNotice}</span></div>}
+        {err && <div className="git-feedback error" role="alert">{err}</div>}
+        {okNotice && !err && <div className="git-feedback success" role="status">{okNotice}</div>}
 
         {tab === 'local' ? (
           git.clean ? (
             <div className="git-clean-box">
-              <div className="muted">本地没有未提交的文件改动。</div>
-              <div className="git-clean-actions">
-                {(git.ahead > 0 || (prOv && !prOv.hasUpstream && git.branch && git.branch !== prOv.defaultBranch)) && (
-                  <button className="btn-outline" disabled={pushing} onClick={() => void doPush()}>
-                    {pushing ? '推送中…' : `推送分支到远端${git.ahead > 0 ? ` (${git.ahead})` : ''}`}
-                  </button>
-                )}
-                <button className="btn-primary" onClick={() => setTab('pr')}>
-                  {pr ? `查看关联 ${prNoun} ${prPrefix}${pr.number} →` : `去创建 ${prNoun} / 查看 CI →`}
-                </button>
-              </div>
+              <div className="git-clean-mark" aria-hidden="true">✓</div>
+              <strong>工作区干净</strong>
+              <button className="btn-outline" onClick={() => setTab('pr')}>
+                {pr ? `查看 ${prNoun} ${prPrefix}${pr.number}` : `创建 ${prNoun}`}
+              </button>
             </div>
           ) : (
             <div className="git-local-wrap">
@@ -825,17 +880,15 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
                       ) : null;
                     })()}
                   </div>
-                  {git.files.length > 5 && (
-                    <div className="git-fs-search">
-                      <input
-                        className="git-fs-input"
-                        placeholder="筛选文件…"
-                        value={fileFilter}
-                        onChange={(e) => setFileFilter(e.target.value)}
-                      />
-                      {fileFilter && <button type="button" className="fd-clear" onClick={() => setFileFilter('')}>×</button>}
-                    </div>
-                  )}
+                  <div className="git-fs-search">
+                    <input className="git-fs-input" aria-label="筛选变更文件" placeholder="筛选文件…" value={fileFilter} onChange={(e) => setFileFilter(e.target.value)} />
+                    {fileFilter && <button type="button" className="fd-clear" aria-label="清除筛选" onClick={() => setFileFilter('')}>×</button>}
+                  </div>
+                  <label className="git-select-all">
+                    <input ref={selectAllRef} type="checkbox" checked={allVisibleSelected} disabled={!!operation || !visibleFiles.length} onChange={(e) => toggleFiles(visibleFiles.map((file) => file.path), e.target.checked)} />
+                    <span>{query ? '选择筛选结果' : '选择全部文件'}</span>
+                    <span className="git-selected-count">{selectedFiles.length} 项已选</span>
+                  </label>
                   <div className="git-fs-list">
                     <button
                       type="button"
@@ -848,35 +901,35 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
                       <span className="git-fs-name">全部变更</span>
                       <span className="git-fs-badge-num">{git.files.length}</span>
                     </button>
-                    {git.files
-                      .filter((f) => !fileFilter.trim() || f.path.toLowerCase().includes(fileFilter.trim().toLowerCase()))
-                      .map((f) => {
+                    {visibleFiles.map((f) => {
                         const slash = f.path.lastIndexOf('/');
                         const base = slash >= 0 ? f.path.slice(slash + 1) : f.path;
                         const dir = slash >= 0 ? f.path.slice(0, slash) : '';
-                        const stKey = f.status === '?' ? 'U' : f.status;
                         return (
-                          <button
-                            key={f.path}
-                            type="button"
-                            className={`git-fs-item ${selectedPath === f.path ? 'on' : ''}`}
-                            onClick={() => setSelectedPath(f.path)}
-                            title={f.path}
-                          >
-                            <span className={`dv-badge st-${stKey === 'U' ? 'A' : stKey}`}>{f.status}</span>
-                            <span className="git-fs-text">
-                              <span className="git-fs-base">{base}</span>
-                              {dir && <span className="git-fs-dir">{dir}</span>}
-                            </span>
-                            {(f.added !== undefined || f.removed !== undefined) && (
-                              <span className="git-fs-counts">
-                                {(f.added ?? 0) > 0 && <span className="dv-stat-add">+{f.added}</span>}
-                                {(f.removed ?? 0) > 0 && <span className="dv-stat-del">−{f.removed}</span>}
+                          <div key={f.path} className={`git-file-choice ${selectedPath === f.path ? 'on' : ''}`}>
+                            <input type="checkbox" aria-label={`选择 ${f.path}`} checked={checkedPaths.has(f.path)} disabled={!!operation} onChange={(e) => toggleFiles([f.path], e.target.checked)} />
+                            <button
+                              type="button"
+                              className={`git-fs-item ${selectedPath === f.path ? 'on' : ''}`}
+                              onClick={() => setSelectedPath(f.path)}
+                              title={f.previousPath ? `${f.previousPath} → ${f.path}` : f.path}
+                            >
+                              <span className={`dv-badge st-${f.status === '?' ? 'A' : f.status}`} title={f.status === 'U' ? '冲突' : f.staged ? '已暂存' : undefined}>{f.status}</span>
+                              <span className="git-fs-text">
+                                <span className="git-fs-base">{base}</span>
+                                {dir && <span className="git-fs-dir">{dir}</span>}
                               </span>
-                            )}
-                          </button>
+                              {(f.added !== undefined || f.removed !== undefined) && (
+                                <span className="git-fs-counts">
+                                  {(f.added ?? 0) > 0 && <span className="dv-stat-add">+{f.added}</span>}
+                                  {(f.removed ?? 0) > 0 && <span className="dv-stat-del">−{f.removed}</span>}
+                                </span>
+                              )}
+                            </button>
+                          </div>
                         );
                       })}
+                    {query && !visibleFiles.length && <span className="git-search-empty muted small">没有匹配的文件</span>}
                   </div>
                 </aside>
                 <div className="git-diff-pane">
@@ -889,28 +942,20 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
                   )}
                 </div>
               </div>
-              <div className="git-commit-bar">
-                <input
-                  className="input"
-                  placeholder="输入提交说明（git add -A && git commit -m …）"
-                  value={msg}
-                  onChange={(e) => setMsg(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void doCommit(); }}
-                />
-                {onAskAgent && (
-                  <button
-                    type="button"
-                    className="btn-outline"
-                    title="让 Kaze 审查全部未提交改动并整理提交说明"
-                    onClick={() => onAskAgent('请先检查当前工作区未提交的 git diff，总结清晰的改动摘要与建议的 commit message，先交给我审查确认再提交。')}
-                  >
-                    ✨ Kaze 审查
-                  </button>
-                )}
-                <button className="btn-primary" disabled={!msg.trim() || committing} onClick={() => void doCommit()}>
-                  {committing ? '提交中…' : '提交到本地分支'}
+              <form className="git-commit-bar" onSubmit={(e) => { e.preventDefault(); if (!operation) void doCommit(); }}>
+                <div className="git-commit-text">
+                  <strong>提交变更</strong>
+                  <span className="muted small">{blockedCommit ? '请先处理冲突文件' : selectedFiles.length ? `将 ${selectedFiles.length} 个文件提交到 ${branch ?? '当前 HEAD'}` : '勾选左侧要提交的文件'}</span>
+                </div>
+                <input className="input" aria-label="提交说明" placeholder="输入提交说明" disabled={!!operation} value={msg} onChange={(e) => setMsg(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && e.nativeEvent.isComposing) e.preventDefault(); }} />
+                <button type="button" className="btn-outline git-commit-review" disabled={!!operation || !selectedFiles.length || blockedCommit} title="用后台小模型总结已勾选文件的改动" onClick={() => void generateCommitMessage()}>
+                  {operation === 'message' ? '正在生成…' : 'AI 生成提交消息'}
                 </button>
-              </div>
+                {onAskAgent && <button type="button" className="btn-outline git-commit-review" disabled={!!operation} onClick={() => onAskAgent('请审查当前工作区的未提交改动，给出改动摘要和建议的提交说明。')}>Kaze 审查</button>}
+                <button type="submit" className="btn-primary" disabled={!isCommitReady || !!operation}>
+                  {operation === 'commit' ? '正在提交…' : selectedFiles.length ? `提交 ${selectedFiles.length} 个文件` : '提交文件'}
+                </button>
+              </form>
             </div>
           )
         ) : (
@@ -928,14 +973,16 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
                   {checkedAt && !loadingPr && <span className="muted small">上次检测：{checkedAt}</span>}
                 </div>
               </div>
-            ) : !pr ? (
+            ) : !pr || newRequest ? (
               <div className="git-pr-create">
                 <div className="git-sec-head">
-                  <b>将分支 <code>{git.branch}</code> 发起 {prNoun}</b>
+                  <b>创建{isGitlab ? '合并请求' : '拉取请求'}</b>
+                  {pr && <button className="link small" disabled={!!operation} onClick={() => setNewRequest(false)}>返回 {prNoun} {prPrefix}{pr.number}</button>}
                   {onAskAgent && (
                     <button
                       className="btn-outline small"
-                      onClick={() => onAskAgent(`请检查当前分支相对于 ${prBase || prOv?.defaultBranch || 'main'} 的全部代码改动，总结清晰的标题与变更说明，并用 pr_create 工具推送分支创建 ${prNoun}。`)}
+                      disabled={!!operation || !branch || branch === targetBranch}
+                      onClick={() => onAskAgent(`请检查当前分支相对于 ${targetBranch} 的全部代码改动，总结清晰的标题与变更说明，并用 pr_create 工具推送分支创建 ${prNoun}。`)}
                     >
                       ✨ 让 Kaze 总结并提 {prNoun}
                     </button>
@@ -943,49 +990,50 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
                 </div>
                 {!git.clean && (
                   <div className="muted small" style={{ color: 'var(--warn)' }}>
-                    提示：当前还有 {git.files.length} 个本地未提交文件，建议先切回「本地变更」提交后再提 {prNoun}。
+                    还有 {git.files.length} 个未提交文件。{prNoun} 只包含已提交的改动。
                   </div>
                 )}
-                <div className="git-pr-form-row">
+                <div className="git-pr-route">
+                  <div className="git-pr-field">
+                    <span>源分支</span>
+                    <code title={branch ?? undefined}>{branch ?? '游离 HEAD'}</code>
+                  </div>
+                  <span className="git-pr-arrow" aria-hidden="true">→</span>
+                  <label className="git-pr-field">
+                    <span>目标分支</span>
+                    <input className="input" placeholder={prOv?.defaultBranch ?? 'main'} value={prBase} disabled={!!operation} onChange={(e) => setPrBase(e.target.value)} />
+                  </label>
+                </div>
+                <label className="git-pr-field">
+                  <span>{prNoun} 标题</span>
                   <input
                     className="input"
-                    style={{ flex: 1 }}
-                    placeholder={`${prNoun} 标题`}
+                    placeholder="用一句话说明改动"
                     value={prTitle}
+                    disabled={!!operation}
                     onChange={(e) => setPrTitle(e.target.value)}
                   />
-                  <span className="muted small">合并至</span>
-                  <input
-                    className="input"
-                    style={{ width: 120 }}
-                    placeholder="目标分支"
-                    value={prBase}
-                    onChange={(e) => setPrBase(e.target.value)}
-                  />
-                </div>
-                <textarea
-                  className="input git-pr-body"
-                  rows={4}
-                  placeholder="变更摘要、背景与测试验证说明（支持 Markdown，留空也可创建）…"
-                  value={prBody}
-                  onChange={(e) => setPrBody(e.target.value)}
-                />
+                </label>
+                <label className="git-pr-field">
+                  <span>变更说明</span>
+                  <textarea className="input git-pr-body" rows={4} placeholder="说明改了什么、为什么改、如何验证" value={prBody} disabled={!!operation} onChange={(e) => setPrBody(e.target.value)} />
+                </label>
                 <div className="git-pr-create-foot">
                   <label className="check small">
-                    <input type="checkbox" checked={prDraft} onChange={(e) => setPrDraft(e.target.checked)} />
+                    <input type="checkbox" checked={prDraft} disabled={!!operation} onChange={(e) => setPrDraft(e.target.checked)} />
                     创建为草稿（Draft）
                   </label>
                   <button
                     className="btn-primary"
-                    disabled={!prTitle.trim() || creatingPr || git.branch === prBase}
+                    disabled={!prTitle.trim() || !!operation || !branch || branch === targetBranch}
                     onClick={() => void doCreatePr()}
                   >
-                    {creatingPr ? '正在推送并创建…' : `推送并创建 ${prNoun}`}
+                    {operation === 'create' ? '正在推送并创建…' : `推送并创建 ${prNoun}`}
                   </button>
                 </div>
-                {git.branch === prBase && (
+                {(!branch || branch === targetBranch) && (
                   <div className="muted small" style={{ color: 'var(--warn)' }}>
-                    当前位于主干分支 <code>{prBase}</code>，请在侧栏使用「新建独立分支（Worktree）对话」或切换到功能分支后再提 {prNoun}。
+                    请选择不同的源分支和目标分支。
                   </div>
                 )}
               </div>
@@ -998,6 +1046,7 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
                       {pr.isDraft ? 'DRAFT' : pr.state}
                     </span>
                     <b className="git-pr-title">{prPrefix}{pr.number} {pr.title}</b>
+                    {pr.state !== 'OPEN' && branch && <button className="btn-outline small" disabled={!!operation} onClick={() => setNewRequest(true)}>新建 {prNoun}</button>}
                     {pr.mergeable === 'CONFLICTING' && <span className="git-pr-state st-closed">存在冲突</span>}
                   </div>
                   <div className="git-pr-banner-sub muted small">
@@ -1146,10 +1195,10 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
                     <span className="spacer" />
                     <button
                       className="btn-primary"
-                      disabled={merging || pr.mergeable === 'CONFLICTING'}
+                      disabled={!!operation || pr.mergeable === 'CONFLICTING'}
                       onClick={() => void doMerge()}
                     >
-                      {merging ? '合并中…' : `合并 ${prNoun} 上线`}
+                      {operation === 'merge' ? '合并中…' : `合并 ${prNoun} 上线`}
                     </button>
                   </div>
                 )}
@@ -1158,19 +1207,6 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
           </div>
         )}
 
-        <div className="dialog-foot">
-          <span className="muted small">
-            {git.ahead > 0 && tab === 'pr' ? `本地还有 ${git.ahead} 个已提交未推送改动` : '支持 GitHub（gh）与 GitLab（glab）双平台闭环'}
-          </span>
-          <div className="dialog-actions">
-            {git.ahead > 0 && (
-              <button className="btn-outline" disabled={pushing} onClick={() => void doPush()}>
-                {pushing ? '推送中…' : `推送新提交 (${git.ahead})`}
-              </button>
-            )}
-            <button className="btn-outline" onClick={onClose}>关闭</button>
-          </div>
-        </div>
       </div>
     </div>
   );

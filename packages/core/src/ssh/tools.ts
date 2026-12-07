@@ -1,5 +1,5 @@
 // 连着服务器的对话里，Kaze 用的工具：执行命令、读文件、改文件、写文件，在电脑和服务器之间传文件。
-// 用户电脑上的文件只碰用户点过名的（见 local.ts）：看、传上去；下载默认放到「下载」文件夹。
+// 本机文件上传都走确认。下载默认放到「下载」文件夹。
 // 每一步先过 policy.ts 的规则：只看的直接执行；会改东西的按这台服务器的权限拦下、替你批准或问你；
 // 红线要用户输入服务器名；私钥和系统密码文件不读。所有操作记进这台服务器的操作记录，输出先打码再给模型看。
 import { existsSync, mkdirSync, realpathSync, statfsSync, statSync } from 'node:fs';
@@ -40,7 +40,7 @@ export type ServerToolContext = {
    * 用户的电脑：ws 是整台电脑（存密码、密钥的地方不碰）；named：用户在这个对话里点过名的位置
    * （用「+」选过、拖进来、或在消息里写出了路径）；downloads：「下载」文件夹。不给就不能碰电脑上的文件
    */
-  local?: { ws: Workspace; named: (abs: string) => boolean; downloads: string };
+  local?: { ws: Workspace; named: (abs: string) => boolean; downloads: string; allowUnlistedUpload?: boolean };
   /** 是否注册 local_read_file（普通/项目对话已有 read_file，设为 false 避免重复） */
   includeLocalRead?: boolean;
 };
@@ -430,14 +430,15 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
       name: 'local_read_file',
       label: '读电脑上的文件',
       description:
-        `读用户电脑上的文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读。Word、PDF、Excel 会转成文字。` +
+        `读用户电脑上的文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读，超长行按末尾提示用 column 续读。Word、PDF、Excel 会转成文字。` +
         '只能读用户在这个对话里给你的文件：消息里写出了完整路径的，或者用「+」选过、拖进来的（消息末尾「引用的文件」）。',
       parameters: Type.Object({
         path: Type.String({ description: '电脑上的文件：照用户给的完整路径写（/ 开头或 ~/ 开头）' }),
         offset: Type.Optional(Type.Number({ description: '从第几行开始（从 1 数），默认 1' })),
         limit: Type.Optional(Type.Number({ description: '读多少行，默认 2000' })),
+        column: Type.Optional(Type.Integer({ minimum: 1, description: '起始行从第几列开始，默认 1' })),
       }),
-      execute: async ({ path, offset, limit }) => {
+      execute: async ({ path, offset, limit, column }) => {
         const abs = named(path);
         if (!abs) return text(NOT_NAMED(path));
         const target = local.ws.resolve(abs);
@@ -445,19 +446,21 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
           ? (existsSync(abs) ? { rel: target.rel, text: await readDocument(abs) } : null)
           : local.ws.read(abs, target);
         if (!f) throw new ServerError(`电脑上没有这个文件：${path}（可能被移动、改名或删掉了）`);
-        return text(numberLines(f, offset, limit));
+        return text(numberLines(f, offset, limit, column));
       },
     })]), tool({
       name: 'server_upload',
       label: '把电脑上的文件传到服务器',
       description:
         '把用户电脑上的一个文件原样传到服务器上：导入用的数据库备份（.sql）、安装包、压缩包、证书、配置文件都行，多大都可以。' +
-        '只能传用户在这个对话里给你的文件（或当前项目文件夹里的文件）；你看不到用户电脑上别的文件。' +
+        (local.allowUnlistedUpload
+          ? '可以上传用本机工具找到或生成的文件，使用其本机完整路径。'
+          : '只能传用户在这个对话里给你的文件（或当前项目文件夹里的文件）。') +
         '每次都会先请用户确认；传完核对内容和电脑上的一致才放到位置上。服务器上已经有同名文件时要设 overwrite: true（原来的会先备份到 ~/.kaze-backup/）。' +
         '要放的位置只有管理员能写时自动用 sudo。传文件用这个，不要读出内容再用 server_write_file 写。',
       parameters: Type.Object({
         server: SERVER_PARAM,
-        local_path: Type.String({ description: '电脑上的文件：照用户给的完整路径写（/ 开头或 ~/ 开头）' }),
+        local_path: Type.String({ description: '电脑上的文件：填写绝对路径或 ~/ 开头的路径' }),
         path: Type.String({ description: '放到服务器上的哪里：/ 开头的绝对路径或 ~/ 开头。可以写完整的文件路径，也可以写一个已有的文件夹（放进去，用原来的文件名）' }),
         reason: Type.String({ description: '为什么要传，一句话，用户确认时会看到' }),
         overwrite: Type.Optional(Type.Boolean({ description: '服务器上已经有同名文件时替换它（原来的先备份）' })),
@@ -465,7 +468,7 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
       execute: async ({ server: serverName, local_path, path: p, reason, overwrite }, signal, id, onUpdate) => {
         const s = find(serverName);
         if (typeof s === 'string') return text(s);
-        const abs = named(local_path);
+        const abs = local.allowUnlistedUpload ? local.ws.resolve(local_path).abs : named(local_path);
         if (!abs) return text(NOT_NAMED(local_path));
         if (!existsSync(abs)) throw new ServerError(`电脑上找不到 ${local_path} 了（可能被移动、改名或删掉了），请用户重新选一下`);
         const st = statSync(abs);

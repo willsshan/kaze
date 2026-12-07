@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { KafkaSasl } from '@kaze/core';
 import { CopyButton, RenameInput } from './bits.tsx';
 import { api, type Activity, type ApprovalEvent, type Database, type DbKind, type DbLog, type DbTargetInput, type Server, type ServerEnv, type ServerPerm, type SessionDatabase } from './api.ts';
 import { ENV, EnvBadge, Masked, PermPicker, PermSeg, ServerIcon, address } from './servers.tsx';
@@ -8,6 +9,8 @@ import { ENV, EnvBadge, Masked, PermPicker, PermSeg, ServerIcon, address } from 
 export const DB_KIND: Record<DbKind, { label: string; port: number }> = {
   mysql: { label: 'MySQL', port: 3306 },
   postgres: { label: 'PostgreSQL', port: 5432 },
+  redis: { label: 'Redis', port: 6379 },
+  kafka: { label: 'Kafka', port: 9092 },
 };
 
 export const DB_PERM: Record<ServerPerm, { label: string; hint: string }> = {
@@ -16,7 +19,15 @@ export const DB_PERM: Record<ServerPerm, { label: string; hint: string }> = {
   auto: { label: '替我审批', hint: '不是红线的改动 Kaze 替你批准；红线照样要你输入数据库名。只有测试库能选' },
 };
 
-export const dbAddress = (d: { user: string; host: string; port: number; database: string | null }) => `${d.user}@${d.host}:${d.port}${d.database ? `/${d.database}` : ''}`;
+const isService = (kind: DbKind) => kind === 'redis' || kind === 'kafka';
+const servicePermissions: typeof DB_PERM = {
+  read: { label: '只看', hint: '允许查询，写操作会被拦截' },
+  ask: { label: '写入需确认', hint: '写入前会显示操作内容，确认后执行' },
+  auto: { label: '替我审批', hint: '普通写操作自动执行，删除 Kafka 主题仍需确认。仅测试环境可选' },
+};
+const permissions = (kind: DbKind) => isService(kind) ? servicePermissions : DB_PERM;
+
+export const dbAddress = (d: { user: string; host: string; port: number; database: string | null }) => `${d.user ? `${d.user}@` : ''}${d.host}:${d.port}${d.database ? `/${d.database}` : ''}`;
 
 export function DbIcon({ size = 14 }: { size?: number }) {
   return (
@@ -58,7 +69,7 @@ export function DatabasesPane({ servers, onAddServer, onNewChat, onChanged, onOp
     void reload();
   };
   const remove = async (d: Database) => {
-    if (!confirm(`从 Kaze 里删掉数据库「${d.name}」？\n\n只是 Kaze 不再连它，数据库本身和里面的数据不受影响。它的操作记录会一起删掉；连着它的对话还在，但不能再查。`)) return;
+    if (!confirm(`删除 Kaze 中的连接「${d.name}」及其操作记录？`)) return;
     try {
       await api.deleteDatabase(d.id);
     } catch (e) {
@@ -81,17 +92,17 @@ export function DatabasesPane({ servers, onAddServer, onNewChat, onChanged, onOp
     <>
       <div className="page-title-row">
         <div>
-          <p className="muted">加上 MySQL、PostgreSQL 数据库，在任何对话里说「查一下订单库昨天有多少单」就行，也可以开一个连着这个数据库的对话。查询直接执行；改数据先试跑，告诉你会改几行，你同意了才执行。</p>
+          <p className="muted">连接 MySQL、PostgreSQL、Redis 或 Kafka。可开启专用会话，也可在对话中用 @ 选中已保存的连接。</p>
         </div>
-        <button className="btn-primary" onClick={() => setEditing('new')}>＋ 添加数据库</button>
+        <button className="btn-primary" onClick={() => setEditing('new')}>＋ 添加连接</button>
       </div>
       {error && <p className="error">{error}</p>}
       {list && !list.length && (
         <div className="box servers-empty">
           <DbIcon size={28} />
           <div>
-            <b>还没有数据库</b>
-            <p className="muted small">填地址、账号和密码，或者直接粘贴一条连接地址（mysql://… postgres://…）。只在服务器上连得到的数据库，可以经过「服务器」里加好的服务器连。</p>
+            <b>还没有连接</b>
+            <p className="muted small">选择连接类型并填写地址与凭据，也可以粘贴连接地址。</p>
           </div>
           <button className="btn-outline" onClick={() => setEditing('new')}>添加第一个</button>
         </div>
@@ -126,10 +137,10 @@ export function DatabasesPane({ servers, onAddServer, onNewChat, onChanged, onOp
                 </div>
                 <div className="server-ctl-row">
                   <span className="muted small">权限</span>
-                  <PermSeg small env={d.env} perm={d.perm} hints={DB_PERM} onChange={(p) => void update(d, { perm: p })} />
+                  <PermSeg small env={d.env} perm={d.perm} hints={permissions(d.kind)} onChange={(p) => void update(d, { perm: p })} />
                 </div>
               </div>
-              <div className="server-perm-hint muted small">{DB_PERM[d.perm].hint}</div>
+              <div className="server-perm-hint muted small">{permissions(d.kind)[d.perm].hint}</div>
               <div className="server-actions">
                 <button className="chip-btn" onClick={() => onNewChat(d.id)}>开一个对话</button>
                 <button className="link" onClick={() => setEditing(d)}>编辑</button>
@@ -141,13 +152,11 @@ export function DatabasesPane({ servers, onAddServer, onNewChat, onChanged, onOp
           ))}
         </div>
       )}
-      <h2>不管哪一档，这些都一样</h2>
+      <h2>连接权限和记录</h2>
       <div className="box rules">
-        <div className="rule"><b>红线操作</b><span>没有条件的 UPDATE / DELETE、删表、清空表、改表结构、改账号权限，以及生产库上一次改一千行以上：都要你输入数据库名才执行</span></div>
-        <div className="rule"><b>先试跑</b><span>改数据之前先在事务里试跑一遍，数出会改几行、给你看会改到的是哪几行，然后撤回；你同意后再正式执行，行数和试跑时对不上就不提交</span></div>
-        <div className="rule"><b>只读查询</b><span>查询放在只读事务里跑，就算看起来像查询、其实会写数据，数据库也会拒绝；一次只执行一条 SQL</span></div>
-        <div className="rule"><b>密码和密钥</b><span>数据库密码加密存在这台电脑上，不会发给 AI；查询结果里像密码、密钥、Token 的列先打码，再给 AI 看</span></div>
-        <div className="rule"><b>记录</b><span>每条 SQL、结果、谁同意的，都记在这个数据库的操作记录里，只存在你自己的电脑上</span></div>
+        <div className="rule"><b>SQL</b><span>查询在只读事务里执行，修改数据前先试跑。删表、无条件更新或删除等高风险操作需要输入连接名确认。</span></div>
+        <div className="rule"><b>Redis 和 Kafka</b><span>按连接权限执行写入。删除 Kafka 主题需要输入连接名确认。</span></div>
+        <div className="rule"><b>密码和记录</b><span>连接密码在本机加密保存。每条操作、结果和审批都可以在对应连接的操作记录里查看。</span></div>
       </div>
       {editing && (
         <DatabaseDialog db={editing === 'new' ? null : editing} servers={servers} onAddServer={onAddServer} onClose={() => setEditing(null)}
@@ -160,7 +169,9 @@ export function DatabasesPane({ servers, onAddServer, onNewChat, onChanged, onOp
 
 // ---------- 添加、编辑 ----------
 
-type Draft = { kind: DbKind; host: string; port: string; user: string; password: string; database: string; via: string };
+type Draft = { kind: DbKind; host: string; port: string; user: string; password: string; clearPassword?: boolean; database: string; via: string; tls: boolean; sasl: KafkaSasl | '' };
+const defaultUsers: Record<DbKind, string> = { mysql: 'root', postgres: 'postgres', redis: '', kafka: '' };
+const saslLabels: Record<KafkaSasl, string> = { plain: 'PLAIN', 'scram-sha-256': 'SCRAM-SHA-256', 'scram-sha-512': 'SCRAM-SHA-512' };
 
 /** 粘贴的连接地址：mysql://用户:密码@地址:端口/库、postgres://…、jdbc:mysql://… */
 export function parseDbUrl(text: string): Partial<Draft> | null {
@@ -169,10 +180,11 @@ export function parseDbUrl(text: string): Partial<Draft> | null {
   try {
     const u = new URL(t);
     const p = u.protocol.replace(/:$/, '').toLowerCase();
-    const kind: DbKind | null = /^(mysql|mariadb)/.test(p) ? 'mysql' : /^postgres/.test(p) ? 'postgres' : null;
+    const kind: DbKind | null = /^(mysql|mariadb)/.test(p) ? 'mysql' : /^postgres/.test(p) ? 'postgres' : /^rediss?$/.test(p) ? 'redis' : p === 'kafka' ? 'kafka' : null;
     if (!kind) return null;
     return {
       kind, host: u.hostname.replace(/^\[|\]$/g, ''), port: u.port || String(DB_KIND[kind].port),
+      ...(kind === 'redis' ? { tls: p === 'rediss', user: '' } : kind === 'kafka' && u.username ? { sasl: 'plain' as const } : {}),
       ...(u.username ? { user: decodeURIComponent(u.username) } : {}), ...(u.password ? { password: decodeURIComponent(u.password) } : {}),
       database: decodeURIComponent(u.pathname.replace(/^\//, '')),
     };
@@ -184,8 +196,8 @@ export function parseDbUrl(text: string): Partial<Draft> | null {
 /** 添加（db 是 null）或编辑数据库；onSaved 带回存好的数据库 */
 export function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: { db: Database | null; servers: Server[]; onClose: () => void; onSaved: (d: { id: string }) => void; onAddServer: () => void }) {
   const [d, setD] = useState<Draft>(db
-    ? { kind: db.kind, host: db.host, port: String(db.port), user: db.user, password: '', database: db.database ?? '', via: db.via ?? '' }
-    : { kind: 'mysql', host: '127.0.0.1', port: '3306', user: 'root', password: '', database: '', via: '' });
+    ? { kind: db.kind, host: db.host, port: String(db.port), user: db.user, password: '', database: db.database ?? '', via: db.via ?? '', tls: !!db.tls, sasl: db.sasl ?? '' }
+    : { kind: 'mysql', host: '127.0.0.1', port: '3306', user: 'root', password: '', database: '', via: '', tls: false, sasl: '' });
   const [url, setUrl] = useState('');
   const [name, setName] = useState(db?.name ?? '');
   const [env, setEnv] = useState<ServerEnv>(db?.env ?? 'prod');
@@ -194,25 +206,34 @@ export function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: {
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const set = (p: Partial<Draft>) => { setD((x) => ({ ...x, ...p })); setOk(null); };
-  const setKind = (k: DbKind) => set({ kind: k, ...(d.port === String(DB_KIND[d.kind].port) ? { port: String(DB_KIND[k].port) } : {}), ...(d.user === (d.kind === 'mysql' ? 'root' : 'postgres') ? { user: k === 'mysql' ? 'root' : 'postgres' } : {}) });
+  const setKind = (kind: DbKind) => {
+    if (kind === d.kind) return;
+    set({ kind, port: String(DB_KIND[kind].port), user: defaultUsers[kind], password: '', database: '', via: kind === 'kafka' ? '' : d.via, tls: false, sasl: '' });
+  };
   const paste = (text: string) => {
     setUrl(text);
     const p = parseDbUrl(text);
     if (p) {
-      set(p);
+      set({ user: defaultUsers[p.kind ?? d.kind], password: '', via: '', tls: false, sasl: '', ...p });
       if (!name.trim() && p.database) setName(p.database);
     }
   };
-  const target = (): DbTargetInput => ({ kind: d.kind, host: d.host.trim(), port: d.port.trim() || DB_KIND[d.kind].port, user: d.user.trim(), database: d.database.trim() || null, via: d.via || null });
-  const changed = !db || d.kind !== db.kind || d.host.trim() !== db.host || Number(d.port) !== db.port || d.user.trim() !== db.user || (d.database.trim() || null) !== db.database || (d.via || null) !== db.via;
+  const target = (): DbTargetInput => ({
+    kind: d.kind, host: d.host.trim(), port: d.port.trim() || DB_KIND[d.kind].port, user: d.user.trim(),
+    database: d.kind === 'kafka' ? null : d.database.trim() || null, via: d.kind === 'kafka' ? null : d.via || null,
+    ...(isService(d.kind) ? { tls: d.tls } : {}), ...(d.kind === 'kafka' ? { sasl: d.sasl || null } : {}),
+  });
+  const changed = !db || d.kind !== db.kind || d.host.trim() !== db.host || Number(d.port) !== db.port || d.user.trim() !== db.user || (d.database.trim() || null) !== db.database ||
+    (d.via || null) !== db.via || (isService(d.kind) && d.tls !== !!db.tls) || (d.sasl || null) !== (db.sasl ?? null);
   const via = servers.find((s) => s.id === d.via);
+  const password = d.clearPassword || (db?.sasl && !d.sasl) ? '' : d.password || undefined;
 
   const test = async () => {
     setError(null);
     setOk(null);
     setBusy('正在连接…');
     try {
-      const r = await api.testDatabase({ ...target(), ...(d.password ? { password: d.password } : {}), ...(db ? { id: db.id } : {}) });
+      const r = await api.testDatabase({ ...target(), password, ...(db ? { id: db.id } : {}) });
       if (r.ok) setOk(`连接正常 · ${DB_KIND[d.kind].label} ${r.version ?? ''}${r.tls ? ' · 加密连接' : ''}`);
       else setError(r.error ?? '连不上');
     } catch (e) {
@@ -222,19 +243,19 @@ export function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: {
   };
   const save = async () => {
     setError(null);
-    setBusy(changed || d.password ? '正在连接试一下…' : '正在保存…');
+    setBusy(changed || password !== undefined ? '正在连接试一下…' : '正在保存…');
     try {
       const n = name.trim() || d.database.trim() || d.host.trim();
       const p = env === 'prod' && perm === 'auto' ? 'ask' : perm;
       onSaved(db
-        ? await api.updateDatabase(db.id, { ...(n !== db.name ? { name: n } : {}), env, perm: p, ...(changed ? { target: target() } : {}), ...(d.password ? { password: d.password } : {}) })
-        : await api.addDatabase({ ...target(), name: n, env, perm: p, ...(d.password ? { password: d.password } : {}) }));
+        ? await api.updateDatabase(db.id, { ...(n !== db.name ? { name: n } : {}), env, perm: p, ...(changed ? { target: target() } : {}), password })
+        : await api.addDatabase({ ...target(), name: n, env, perm: p, password }));
     } catch (e) {
       setError((e as Error).message);
       setBusy(null);
     }
   };
-  const canSave = d.host.trim() && d.user.trim();
+  const canSave = d.host.trim() && (isService(d.kind) && !d.sasl || d.user.trim());
 
   return (
     <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
@@ -242,7 +263,7 @@ export function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: {
         <div className="dialog-head">
           <div className="dialog-icon tool"><DbIcon size={18} /></div>
           <div>
-            <div className="dialog-title" id="db-dialog-title">{db ? '编辑数据库' : '添加数据库'}</div>
+            <div className="dialog-title" id="db-dialog-title">{db ? `编辑 ${DB_KIND[db.kind].label} 连接` : '添加连接'}</div>
             <div className="muted small">{db ? '改了地址、账号或密码的，保存时会先连一下，连不上就不改' : '添加时会先连一下，连得上才加'}</div>
           </div>
         </div>
@@ -250,40 +271,46 @@ export function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: {
         <div className="field">
           <span>种类</span>
           <div className="seg-ctl" role="radiogroup" aria-label="种类">
-            {(['mysql', 'postgres'] as DbKind[]).map((k) => <button key={k} role="radio" aria-checked={d.kind === k} className={d.kind === k ? 'on' : ''} onClick={() => setKind(k)}>{DB_KIND[k].label}</button>)}
+            {(Object.keys(DB_KIND) as DbKind[]).map((k) => <button key={k} role="radio" aria-checked={d.kind === k} disabled={!!db} className={d.kind === k ? 'on' : ''} onClick={() => setKind(k)}>{DB_KIND[k].label}</button>)}
           </div>
-          <div className="muted small">MariaDB、TiDB 这类兼容 MySQL 的选 MySQL</div>
+          {d.kind === 'mysql' && <div className="muted small">MariaDB、TiDB 这类兼容 MySQL 的选 MySQL</div>}
         </div>
         {!db && (
           <label className="field">
             <span>粘贴连接地址 <span className="muted small">可以不填，粘贴了会自动填好下面</span></span>
-            <input className="mono" spellCheck={false} placeholder="mysql://root:密码@127.0.0.1:3306/shop" value={url} onChange={(e) => paste(e.target.value)} />
+            <input className="mono" spellCheck={false} placeholder={`${d.kind}://127.0.0.1:${DB_KIND[d.kind].port}`} value={url} onChange={(e) => paste(e.target.value)} />
             {url.trim() && !parseDbUrl(url) && <div className="muted small">认不出这条地址，在下面手动填</div>}
           </label>
         )}
-        <div className="field">
+        {d.kind !== 'kafka' && <div className="field">
           <span>怎么连</span>
           <select aria-label="怎么连" value={d.via} onChange={(e) => set({ via: e.target.value })}>
-            <option value="">直接连（这台电脑连得到数据库）</option>
+            <option value="">直接连接</option>
             {servers.map((s) => <option key={s.id} value={s.id}>经过服务器「{s.name}」（{address(s)}）</option>)}
             {d.via && !via && <option value={d.via}>（经过的服务器已经删掉了）</option>}
           </select>
           <div className="muted small">
-            {d.via ? <>Kaze 先登录服务器「{via?.name ?? '?'}」，再从那里连数据库。下面填的是从服务器上看的地址，数据库就装在这台服务器上一般是 127.0.0.1。</>
-              : servers.length ? '数据库只在服务器上连得到（没有对外开放）时，选经过哪台服务器连。'
-              : <>数据库只在服务器上连得到时，可以先<button className="link" onClick={onAddServer}>添加一台服务器</button>，再经过它连。</>}
+            {d.via ? <>填写从服务器「{via?.name ?? '?'}」访问的地址。服务和 SSH 在同一台机器上时，通常填 127.0.0.1。</>
+              : servers.length ? '服务只在内网可达时，可以选一台服务器转发。'
+              : <>服务只在内网可达时，可以先<button className="link" onClick={onAddServer}>添加一台服务器</button>，再通过它连接。</>}
           </div>
-        </div>
+        </div>}
         <div className="manual-grid">
-          <label className="field"><span>地址</span><input className="mono" spellCheck={false} placeholder="127.0.0.1 或 db.example.com" value={d.host} onChange={(e) => set({ host: e.target.value })} /></label>
+          <label className="field"><span>{d.kind === 'kafka' ? 'Bootstrap Broker' : '地址'}</span><input className="mono" spellCheck={false} placeholder="127.0.0.1 或 db.example.com" value={d.host} onChange={(e) => set({ host: e.target.value })} /></label>
           <label className="field"><span>端口</span><input className="mono" inputMode="numeric" value={d.port} onChange={(e) => set({ port: e.target.value.replace(/\D/g, '') })} /></label>
-          <label className="field"><span>库名</span><input className="mono" spellCheck={false} placeholder={d.kind === 'postgres' ? 'postgres' : '可以不填'} value={d.database} onChange={(e) => set({ database: e.target.value })} /></label>
+          {d.kind !== 'kafka' && <label className="field"><span>{d.kind === 'redis' ? '库编号' : '库名'}</span><input className="mono" spellCheck={false} placeholder={d.kind === 'redis' ? '0' : d.kind === 'postgres' ? 'postgres' : '可以不填'} value={d.database} onChange={(e) => set({ database: e.target.value })} /></label>}
         </div>
-        <div className="manual-grid db-login">
+        {d.kind === 'kafka' && <label className="field"><span>SASL 认证</span><select value={d.sasl} onChange={(e) => set({ sasl: e.target.value as Draft['sasl'], ...(!e.target.value ? { user: '', password: '' } : {}) })}>
+          <option value="">无</option>
+          {Object.entries(saslLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select></label>}
+        {isService(d.kind) && <label className="check"><input type="checkbox" checked={d.tls} onChange={(e) => set({ tls: e.target.checked })} />启用 TLS</label>}
+        {(d.kind !== 'kafka' || d.sasl) && <div className="manual-grid db-login">
           <label className="field"><span>用户名</span><input className="mono" spellCheck={false} autoComplete="off" value={d.user} onChange={(e) => set({ user: e.target.value })} /></label>
-          <label className="field"><span>密码</span><input type="password" autoComplete="off" placeholder={db?.hasPassword ? '已保存，不改就留空' : '没有密码就留空'} value={d.password} onChange={(e) => set({ password: e.target.value })} /></label>
-        </div>
-        <div className="muted small">建议给 Kaze 单独建一个只有查询权限的账号；要它改数据时，再用有写权限的账号。密码加密存在这台电脑上，不会发给 AI。</div>
+          <label className="field"><span>密码</span><input type="password" autoComplete="off" placeholder={db?.hasPassword ? '已保存，不改就留空' : '没有密码就留空'} value={d.password} disabled={d.clearPassword} onChange={(e) => set({ password: e.target.value })} /></label>
+        </div>}
+        {d.kind === 'redis' && db?.hasPassword && <label className="check"><input type="checkbox" checked={!!d.clearPassword} onChange={(e) => set({ clearPassword: e.target.checked, password: '' })} />清除已保存的密码</label>}
+        {d.kind === 'kafka' && <div className="muted small">本机需要能访问所有 Broker 通告的地址。</div>}
 
         <label className="field"><span>名字 <span className="muted small">对话里用这个名字指它</span></span><input value={name} maxLength={40} placeholder={d.database || d.host || '比如：订单库'} onChange={(e) => setName(e.target.value)} /></label>
         <div className="field">
@@ -294,8 +321,8 @@ export function DatabaseDialog({ db, servers, onClose, onSaved, onAddServer }: {
         </div>
         <div className="field">
           <span>权限</span>
-          <PermSeg env={env} perm={perm} hints={DB_PERM} onChange={setPerm} />
-          <div className="muted small">{DB_PERM[perm].hint}{env === 'prod' ? '。生产库没有「替我审批」' : ''}</div>
+          <PermSeg env={env} perm={perm} hints={permissions(d.kind)} onChange={setPerm} />
+          <div className="muted small">{permissions(d.kind)[perm].hint}</div>
         </div>
 
         {error && <div className="error">{error}</div>}
@@ -346,11 +373,11 @@ function DbLogDialog({ db, onClose, onOpenSession }: { db: Database; onClose: ()
           <div className="dialog-icon tool"><DbIcon size={18} /></div>
           <div>
             <div className="dialog-title" id="db-log-title">{db.name} 的操作记录 <EnvBadge env={db.env} /></div>
-            <div className="muted small">Kaze 在这个数据库上执行过的每条 SQL，被拦下的也记着。点一行看结果</div>
+            <div className="muted small">执行过和拦截的操作都在这里。点一行看结果。</div>
           </div>
         </div>
         {error && <div className="error">{error}</div>}
-        {rows && !rows.length && <div className="muted">还没有在这个数据库上执行过 SQL。</div>}
+        {rows && !rows.length && <div className="muted">这个连接还没有操作记录。</div>}
         {!!rows?.length && (
           <div className="log-table">
             {rows.map((r) => (
@@ -420,8 +447,8 @@ export function ResultTable({ t, caption }: { t: Table; caption?: string }) {
 
 /** 连着数据库的对话：输入框下面的权限选择 */
 export function DbPermPicker({ db, disabled, onChange }: { db: Extract<SessionDatabase, { name: string }>; disabled?: boolean; onChange: (p: ServerPerm) => void }) {
-  return <PermPicker name={db.name} env={db.env} perm={db.perm} base={db.dbPerm} hints={DB_PERM} disabled={disabled} onChange={onChange}
-    words={{ base: '数据库默认', prodOff: '生产库没有这一档', foot: '只对这个对话生效；数据库的默认权限在「服务器 → 数据库」里改' }} />;
+  return <PermPicker name={db.name} env={db.env} perm={db.perm} base={db.dbPerm} hints={permissions(db.kind)} disabled={disabled} onChange={onChange}
+    words={{ base: '连接默认', prodOff: '生产环境没有这一档', foot: '只对这个对话生效。默认权限在「服务器 → 数据库与中间件」里修改' }} />;
 }
 
 const SQL_STATUS: Record<Extract<Activity, { kind: 'sql' }>['status'], string> = {
@@ -434,15 +461,16 @@ export function SqlBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'sq
   const [open, setOpen] = useState(false);
   const first = a.sql.replace(/\s+/g, ' ').trim();
   const done = a.status === 'done';
+  const commandName = a.service ? DB_KIND[a.service].label : 'SQL';
   const status = done
-    ? a.readOnly ? `${a.total ?? 0}${a.truncated ? '+' : ''} 行` : a.affected != null ? `改了 ${a.affected} 行` : '完成'
+    ? a.readOnly && !a.service ? `${a.total ?? 0}${a.truncated ? '+' : ''} 行` : a.affected != null ? `改了 ${a.affected} 行` : '完成'
     : SQL_STATUS[a.status];
   const verb = a.status === 'blocked' ? '拦下了' : a.status === 'denied' || a.status === 'skipped' ? '没有执行' : a.readOnly ? '查了' : '执行了';
   return (
     <div className={`cmd sql ${a.status === 'skipped' ? 'denied' : a.status} ${open ? 'open' : ''}`}>
       <button className="cmd-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <svg className="cmd-caret" width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
-        <span className="cmd-server" title={`数据库 ${a.database}（${ENV[a.env].label}）`}><DbIcon size={12} />{a.database}</span>
+        <span className="cmd-server" title={`${commandName} · ${a.database}（${ENV[a.env].label}）`}><DbIcon size={12} />{a.database}</span>
         <span className="cmd-verb">{verb}</span>
         <code className="cmd-text">{first}</code>
         <span className={`cmd-status ${a.status === 'skipped' ? 'denied' : a.status}`}>
@@ -450,7 +478,7 @@ export function SqlBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'sq
           {a.durationMs != null && a.status !== 'denied' && a.status !== 'blocked' && <span className="cmd-time"> · {seconds(a.durationMs)}</span>}
         </span>
         {a.auto && <span className="cmd-auto" title={`Kaze 替你批准了：${a.auto}`}>已替你批准</span>}
-        {a.readOnly && <span className="cmd-ro" title="只是查询，放在只读事务里执行，没问你">只看</span>}
+        {a.readOnly && <span className="cmd-ro" title={a.service ? '读取操作' : '在只读事务里执行'}>只看</span>}
       </button>
       {(a.status === 'blocked' || a.status === 'skipped') && a.note && (
         <div className="cmd-blocked">
@@ -462,8 +490,8 @@ export function SqlBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'sq
         <div className="cmd-body">
           <div className="cmd-section">
             <div className="cmd-label">
-              <span>SQL<span className="muted">　在数据库 <code>{a.database}</code> 上</span></span>
-              <CopyButton text={a.sql} label="复制 SQL" />
+              <span>{commandName}<span className="muted">　在 <code>{a.database}</code> 上</span></span>
+              <CopyButton text={a.sql} label="复制操作" />
             </div>
             <pre className="cmd-input">{a.sql}</pre>
             {a.auto && <div className="cmd-auto-why">没有问你，Kaze 替你批准了：{a.auto}</div>}
@@ -472,7 +500,7 @@ export function SqlBlock({ a, onAllowWrite }: { a: Extract<Activity, { kind: 'sq
             <div className="cmd-section">
               {a.columns?.length ? <ResultTable t={{ columns: a.columns, rows: a.rows ?? [], total: a.total ?? 0, truncated: !!a.truncated }} caption={a.readOnly ? undefined : 'RETURNING 返回的行'} /> : null}
               {a.error && <div className="cmd-note error-text">{a.error}</div>}
-              {a.note && a.status !== 'blocked' && a.status !== 'skipped' && <div className="cmd-note">{a.note}</div>}
+              {a.note && a.status !== 'blocked' && a.status !== 'skipped' && (a.service ? <pre className="cmd-out">{a.note}</pre> : <div className="cmd-note">{a.note}</div>)}
             </div>
           )}
         </div>
@@ -496,6 +524,7 @@ export function DbApproval({ req, who = 'Kaze', error, onAnswer }: {
   const [remember, setRemember] = useState(false);
   const [typed, setTyped] = useState('');
   const red = !!req.redline;
+  const service = isService(req.dbKind);
   const ok = !red || typed.trim() === req.databaseName;
   return (
     <div className="overlay">
@@ -503,7 +532,7 @@ export function DbApproval({ req, who = 'Kaze', error, onAnswer }: {
         <div className="dialog-head">
           <div className={`dialog-icon ${red ? 'red-icon' : 'cmd-icon'}`}><DbIcon size={18} /></div>
           <div>
-            <div className="dialog-title" id="db-approval-title">{red ? '这是一条红线操作' : `${who} 想改数据库里的数据`}</div>
+            <div className="dialog-title" id="db-approval-title">{red ? '这是一条红线操作' : service ? `${who} 想在 ${DB_KIND[req.dbKind].label} 上执行写操作` : `${who} 想改数据库里的数据`}</div>
             <div className="muted small"><DbIcon size={12} /> 在 <b>{req.databaseName}</b> 上 <EnvBadge env={req.env} /> <span className="muted">{DB_KIND[req.dbKind].label}</span></div>
           </div>
         </div>
@@ -513,25 +542,28 @@ export function DbApproval({ req, who = 'Kaze', error, onAnswer }: {
             <span>{req.redline}{req.env === 'prod' ? '，而且这是生产库' : ''}</span>
           </div>
         )}
+        {service && <div className="muted small">操作预览，敏感值会打码</div>}
         <pre className="args cmd-preview">{req.sql}</pre>
         <dl className="facts">
-          <dt>会改几行</dt>
-          <dd>{req.affected != null ? <><b>{req.affected.toLocaleString('en-US')} 行</b><span className="muted">（试跑过，已经撤回，还没真的改）</span></> : <span className="muted">{req.dryRun ?? '没有试跑'}</span>}</dd>
-          <dt>做什么</dt><dd>{req.effect || <span className="muted">{who} 没有说明</span>}</dd>
-          <dt>会影响什么</dt><dd>{req.impact || <span className="muted">{who} 没有说明</span>}</dd>
+          {!service && <>
+            <dt>会改几行</dt>
+            <dd>{req.affected != null ? <><b>{req.affected.toLocaleString('en-US')} 行</b><span className="muted">（试跑过，已经撤回，还没真的改）</span></> : <span className="muted">{req.dryRun ?? '没有试跑'}</span>}</dd>
+            <dt>做什么</dt><dd>{req.effect || <span className="muted">{who} 没有说明</span>}</dd>
+            <dt>会影响什么</dt><dd>{req.impact || <span className="muted">{who} 没有说明</span>}</dd>
+          </>}
           <dt>为什么</dt><dd>{req.reason || <span className="muted">没有说明</span>}</dd>
         </dl>
         {req.sample && req.sample.columns.length > 0 && (
           <ResultTable t={req.sample} caption={`会改到的行（改之前的样子${req.affected != null && req.affected > req.sample.rows.length ? `，前 ${req.sample.rows.length} 行` : ''}）`} />
         )}
-        <div className="muted small">上面的说明是 {who} 自己写的，以 SQL 本身为准。</div>
+        {!service && <div className="muted small">上面的说明是 {who} 自己写的，以 SQL 本身为准。</div>}
         {red ? (
           <label className="field">
-            <span>确定要执行，请输入数据库名 <code>{req.databaseName}</code></span>
+            <span>确定要执行，请输入连接名 <code>{req.databaseName}</code></span>
             <input autoFocus className="mono" autoComplete="off" spellCheck={false} placeholder={req.databaseName} value={typed} onChange={(e) => setTyped(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && ok) onAnswer(true, false, typed); }} />
           </label>
-        ) : (
+        ) : !service && (
           <label className="check">
             <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
             本次对话内「{req.op}」都不再询问（照样先试跑；红线照样要你确认）

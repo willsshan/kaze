@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Workspace } from '../src/workspace/workspace.ts';
-import { fastFind, fastGrep } from '../src/workspace/search.ts';
+import { fastFind, fastGrep, findRipgrep } from '../src/workspace/search.ts';
 import { quickDiagnose } from '../src/workspace/diagnostics.ts';
 import { ProcessManager } from '../src/workspace/processes.ts';
 import { runCommand } from '../src/workspace/command.ts';
@@ -109,6 +109,18 @@ describe('2. 异步搜索 + 多层级 .gitignore + 上下文行 + filesOnly', ()
     // 无效正则自动降级为纯文本匹配
     const invalidRe = await fastGrep(ws, 'needle = [unclosed', { path: 'sub/code.ts', engine: 'js' });
     expect(invalidRe.hits).toEqual([]);
+    expect(invalidRe.literal).toBe(true);
+  });
+
+  it.skipIf(!findRipgrep())('rg 保留带数字和连字符的路径，并按正则匹配前瞻', async () => {
+    const dir = makeTempDir();
+    const file = 'handler-123-处理.ts';
+    writeFileSync(join(dir, file), 'before\nneedle!\nafter\n');
+    const ws = new Workspace(dir);
+    const result = await fastGrep(ws, 'needle', { context: 1, engine: 'rg' });
+    expect(result).toMatchObject({ engine: 'rg', files: 1, partial: false,
+      hits: [`${file}-1- before`, `${file}:2: needle!`, `${file}-3- after`] });
+    expect(await fastGrep(ws, 'needle(?=!)', { filesOnly: true, engine: 'rg' })).toMatchObject({ files: 1, hits: [file] });
   });
 });
 

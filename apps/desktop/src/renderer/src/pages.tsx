@@ -349,7 +349,7 @@ export function Usage() {
     void api.usage(14).then(setRows);
   }, []);
   const total = rows.reduce((s, r) => s + r.costUsd, 0);
-  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记', approve: '替你审批命令', route: '群聊挑人', subagent: '子代理调研/审查' };
+  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记', approve: '替你审批命令', route: '群聊挑人', subagent: '子代理调研/审查', 'commit-message': '生成提交消息' };
   return (
     <div className="page">
       <div className="drag page-drag" />

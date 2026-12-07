@@ -47,6 +47,7 @@ export type FastGrepResult = {
   more: boolean;
   partial: boolean;
   engine: 'rg' | 'js';
+  literal?: boolean;
 };
 
 async function isBinaryAsync(abs: string): Promise<boolean> {
@@ -60,7 +61,7 @@ async function isBinaryAsync(abs: string): Promise<boolean> {
   }
 }
 
-function runRg(rgBin: string, args: string[], cwd: string, signal?: AbortSignal): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runRg(rgBin: string, args: string[], cwd: string, signal?: AbortSignal): Promise<{ code: number | null; stdout: string; stderr: string; truncated: boolean }> {
   return new Promise((resolve) => {
     const child = spawn(rgBin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '';
@@ -69,9 +70,10 @@ function runRg(rgBin: string, args: string[], cwd: string, signal?: AbortSignal)
     let truncated = false;
     const onAbort = () => { try { child.kill(); } catch { /* ignore */ } };
     signal?.addEventListener('abort', onAbort, { once: true });
-    child.stdout.on('data', (d: Buffer) => {
+    if (signal?.aborted) onAbort();
+    child.stdout.setEncoding('utf8').on('data', (d: string) => {
       if (truncated) return;
-      stdout += d.toString('utf-8');
+      stdout += d;
       if (stdout.length > MAX_OUT) {
         truncated = true;
         try { child.kill(); } catch { /* ignore */ }
@@ -82,115 +84,98 @@ function runRg(rgBin: string, args: string[], cwd: string, signal?: AbortSignal)
     });
     child.on('error', (e) => {
       signal?.removeEventListener('abort', onAbort);
-      resolve({ code: -1, stdout, stderr: e.message });
+      resolve({ code: -1, stdout, stderr: e.message, truncated });
     });
     child.on('close', (code) => {
       signal?.removeEventListener('abort', onAbort);
-      resolve({ code, stdout, stderr });
+      resolve({ code, stdout, stderr, truncated });
     });
   });
 }
 
 function normalizeRel(ws: Workspace, rawPath: string): string | null {
-  const cleaned = rawPath.replace(/^\.[\\/]/, '').replace(/\\/g, '/');
   try {
-    const r = ws.resolve(cleaned);
+    const r = ws.resolve(rawPath);
     return r.rel;
   } catch {
     return null;
   }
 }
 
+type RgText = { text: string } | { bytes: string };
+type RgLine = { type: 'match' | 'context'; data: { path: RgText; lines: RgText; line_number: number } };
+const rgText = (value: RgText) => 'text' in value ? value.text : Buffer.from(value.bytes, 'base64').toString('utf8');
+const shortenLine = (line: string) => line.length > 300 ? `${line.slice(0, 300)}…` : line;
+
 /** 高速内容搜索：工作文件夹模式优先 rg，自动处理无效正则、上下文行和 filesOnly */
 export async function fastGrep(ws: Workspace, pattern: string, opts: FastGrepOptions = {}): Promise<FastGrepResult> {
   const limit = opts.limit ?? 100;
   const context = opts.filesOnly ? 0 : Math.min(Math.max(Math.floor(opts.context ?? 0), 0), 5);
+  if (opts.signal?.aborted) return { hits: [], files: 0, more: false, partial: true, engine: 'js' };
+  const target = ws.resolve(opts.path ?? '', true);
   const rgBin = opts.engine === 'js' ? null : !ws.computer ? findRipgrep() : null;
 
-  if (rgBin && opts.engine !== 'js') {
-    const target = ws.resolve(opts.path ?? '', true);
+  if (rgBin) {
     const relTarget = relative(ws.root, target.abs).split(sep).join('/') || '.';
-    const baseArgs = ['--color=never', '--no-heading', `--max-filesize=${MAX_FILE_BYTES}`];
-    if (opts.ignoreCase) baseArgs.push('-i');
-    if (opts.filesOnly) baseArgs.push('--files-with-matches');
-    else {
-      baseArgs.push('--line-number');
-      if (context > 0) baseArgs.push('-C', String(context));
-    }
-    if (opts.glob) baseArgs.push('-g', opts.glob);
-    for (const skip of SKIP_DIRS) baseArgs.push('-g', `!${skip}`);
+    const args = ['--no-config', '--json', '--engine', 'auto', `--max-filesize=${MAX_FILE_BYTES}`];
+    if (opts.ignoreCase) args.push('-i');
+    if (opts.filesOnly) args.push('-m', '1');
+    if (context > 0) args.push('-C', String(context));
+    if (opts.glob) args.push('-g', opts.glob);
+    for (const skip of SKIP_DIRS) args.push('-g', `!${skip}`);
 
-    let res = await runRg(rgBin, [...baseArgs, '--', pattern, relTarget], ws.root, opts.signal);
-    if (res.code === 2 && /regex parse error/i.test(res.stderr)) {
-      res = await runRg(rgBin, [...baseArgs, '-F', '--', pattern, relTarget], ws.root, opts.signal);
-    }
-    if (res.code === 0 || res.code === 1 || (res.code === null && res.stdout.length > 0)) {
-      const rawLines = toLf(res.stdout).split('\n').filter((l) => l.length > 0);
+    const res = await runRg(rgBin, [...args, '--', pattern, relTarget], ws.root, opts.signal);
+    if (res.code === 0 || res.code === 1 || res.stdout || opts.signal?.aborted) {
       const hits: string[] = [];
       const files = new Set<string>();
+      const paths = new Map<string, string | null>();
       let more = false;
-      const singleFile = existsSync(target.abs) && statSync(target.abs).isFile();
-
-      if (opts.filesOnly) {
-        for (const line of rawLines) {
-          const rel = normalizeRel(ws, line.trim());
-          if (!rel) continue;
-          if (hits.length >= limit) { more = true; break; }
-          files.add(rel);
-          hits.push(rel);
+      let matchCount = 0;
+      let previousFile = '';
+      let previousLine = 0;
+      const lines = res.stdout.split('\n');
+      lines.pop(); // 被截断时最后一条 JSON 记录可能还没写完
+      for (const line of lines) {
+        const event = JSON.parse(line) as RgLine;
+        if (event.type !== 'match' && event.type !== 'context') continue;
+        const rawPath = rgText(event.data.path);
+        if (!paths.has(rawPath)) paths.set(rawPath, normalizeRel(ws, rawPath));
+        const file = paths.get(rawPath);
+        if (!file) continue;
+        const lineNumber = event.data.line_number;
+        const match = event.type === 'match';
+        if (match) {
+          if (matchCount >= limit) { more = true; break; }
+          matchCount++;
+          files.add(file);
         }
-      } else {
-        let matchCount = 0;
-        for (const raw of rawLines) {
-          if (raw === '--') {
-            if (hits.length && hits[hits.length - 1] !== '--') hits.push('--');
-            continue;
-          }
-          // rg 单文件搜索默认不带文件名前缀，多文件带「path:line:text」或上下文「path-line-text」
-          let fileRel: string | null = null;
-          let lineNo = '';
-          let sepChar = ':';
-          let content = '';
-          if (singleFile) {
-            const m = /^(\d+)([:-])(.*)$/.exec(raw);
-            if (!m) continue;
-            fileRel = target.rel;
-            lineNo = m[1];
-            sepChar = m[2];
-            content = m[3];
-          } else {
-            const m = /^(.+?)([:-])(\d+)\2(.*)$/.exec(raw);
-            if (!m) continue;
-            fileRel = normalizeRel(ws, m[1]);
-            if (!fileRel) continue;
-            sepChar = m[2];
-            lineNo = m[3];
-            content = m[4];
-          }
-          if (sepChar === ':') {
-            if (matchCount >= limit) { more = true; break; }
-            matchCount++;
-            files.add(fileRel);
-          }
-          const trimmed = content.length > 300 ? `${content.slice(0, 300)}…` : content;
-          hits.push(`${fileRel}${sepChar}${lineNo}${sepChar} ${trimmed}`);
+        if (opts.filesOnly) {
+          hits.push(file);
+          continue;
         }
-        if (hits.at(-1) === '--') hits.pop();
+        if (context && previousFile && (previousFile !== file || lineNumber > previousLine + 1)) hits.push('--');
+        const delim = match ? ':' : '-';
+        const content = rgText(event.data.lines).replace(/\r?\n$/, '');
+        hits.push(`${file}${delim}${lineNumber}${delim} ${shortenLine(content)}`);
+        previousFile = file;
+        previousLine = lineNumber;
       }
-      return { hits, files: files.size, more, partial: false, engine: 'rg' };
+      const partial = res.truncated || (res.code !== 0 && res.code !== 1) || !!res.stderr || !!opts.signal?.aborted;
+      return { hits, files: files.size, more, partial, engine: 'rg' };
     }
   }
 
   // ---------- 异步非阻塞 JS 回退（支持多层级 .gitignore、上下文行与 filesOnly） ----------
   let re: RegExp;
+  let literal = false;
   try {
     re = new RegExp(pattern, opts.ignoreCase ? 'i' : '');
   } catch {
     re = new RegExp(escapeRe(pattern), opts.ignoreCase ? 'i' : '');
+    literal = true;
   }
   const globRe = opts.glob ? globToRegex(opts.glob) : null;
   const globByName = !!opts.glob && !opts.glob.includes('/');
-  const target = ws.resolve(opts.path ?? '', true);
   ws.partial = false;
 
   const isSingleFile = existsSync(target.abs) && statSync(target.abs).isFile();
@@ -198,6 +183,7 @@ export async function fastGrep(ws: Workspace, pattern: string, opts: FastGrepOpt
   const files = new Set<string>();
   let matchCount = 0;
   let checked = 0;
+  let unreadable = false;
 
   const scanFile = async (abs: string, rel: string): Promise<boolean> => {
     if (globRe && !globRe.test(globByName ? basename(abs) : ws.computer ? relative(target.abs, abs).split(sep).join('/') : rel)) return false;
@@ -224,7 +210,7 @@ export async function fastGrep(ws: Workspace, pattern: string, opts: FastGrepOpt
         for (const i of matchedIdx) {
           if (matchCount >= limit) return true;
           matchCount++;
-          const line = lines[i].length > 300 ? `${lines[i].slice(0, 300)}…` : lines[i];
+          const line = shortenLine(lines[i]);
           hits.push(`${rel}:${i + 1}: ${line}`);
         }
       } else {
@@ -246,20 +232,21 @@ export async function fastGrep(ws: Workspace, pattern: string, opts: FastGrepOpt
               if (matchCount >= limit) return true;
               matchCount++;
             }
-            const line = lines[i].length > 300 ? `${lines[i].slice(0, 300)}…` : lines[i];
+            const line = shortenLine(lines[i]);
             hits.push(`${rel}${isHit ? ':' : '-'}${i + 1}${isHit ? ':' : '-'} ${line}`);
           }
         }
       }
       return matchCount >= limit;
     } catch {
+      unreadable = true;
       return false;
     }
   };
 
   if (isSingleFile) {
     const hitCap = await scanFile(target.abs, target.rel);
-    return { hits, files: files.size, more: hitCap && matchCount >= limit, partial: false, engine: 'js' };
+    return { hits, files: files.size, more: hitCap && matchCount >= limit, partial: unreadable || !!opts.signal?.aborted, engine: 'js', literal };
   }
 
   for await (const e of ws.walkAsync(opts.path ?? '')) {
@@ -267,9 +254,9 @@ export async function fastGrep(ws: Workspace, pattern: string, opts: FastGrepOpt
     if (e.isDir || e.size > MAX_FILE_BYTES) continue;
     if (++checked % 32 === 0) await new Promise<void>((r) => setImmediate(r));
     const full = await scanFile(e.abs, e.rel);
-    if (full) return { hits, files: files.size, more: true, partial: ws.partial, engine: 'js' };
+    if (full) return { hits, files: files.size, more: true, partial: ws.partial || unreadable, engine: 'js', literal };
   }
-  return { hits, files: files.size, more: false, partial: ws.partial, engine: 'js' };
+  return { hits, files: files.size, more: false, partial: ws.partial || unreadable || !!opts.signal?.aborted, engine: 'js', literal };
 }
 
 /** 高速找文件：优先 rg --files，不可用时退回异步多层级 .gitignore 遍历 */

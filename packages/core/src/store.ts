@@ -47,7 +47,7 @@ export type GroupMessage = { seq: number; speaker: string; kind: GroupMessageKin
 
 export type UsageRecord = {
   sessionId: string | null;
-  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route' | 'vision' | 'subagent';
+  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route' | 'vision' | 'subagent' | 'commit-message';
   logicalModel: string;
   provider: string;
   model: string;
@@ -133,6 +133,7 @@ const MIGRATIONS = [
   // 独立 Git Worktree 会话归属的主项目路径与分支名
   `ALTER TABLE sessions ADD COLUMN worktree_parent TEXT;
    ALTER TABLE sessions ADD COLUMN worktree_branch TEXT;`,
+  `ALTER TABLE databases ADD COLUMN sasl TEXT;`,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */

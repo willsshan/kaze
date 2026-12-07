@@ -442,6 +442,32 @@ describe('群聊第二版：组长拆任务编排（只读规划 → 隔离执�
     expect(plan.steps.map((s) => [s.status, s.reworks])).toEqual([['passed', 1], ['failed', 1]]);
   });
 
+  it('并行工作步骤分别发送进度并结束自己的回复', async () => {
+    const plan = JSON.stringify({ goal: '同步修改两处', steps: [
+      { id: 'api', title: '更新接口', assignee: '小工', task: '接口', criteria: ['通过'] },
+      { id: 'copy', title: '更新文案', assignee: '小设', task: '文案', criteria: ['通过'] },
+    ] });
+    const env = setup({
+      小架: [plan, '两处已完成。'], 小工: ['接口已更新。'], 小设: ['文案已更新。'],
+      小审: ['{"pass":true,"summary":"通过"}', '{"pass":true,"summary":"通过"}'],
+    });
+    const { group } = env.chat.createGroup({ name: '开发小队', roles: ['lead', 'engineer', 'designer', 'reviewer'], mode: 'lead' });
+    const topic = env.store.createSession(group.id, '新话题').id;
+    const events: ChatEvent[] = [];
+    await env.chat.send(topic, '同步修改接口和文案', (event) => events.push(event));
+
+    const workers = events.filter((event) => event.type === 'turn' && event.stage === 'work');
+    expect(workers).toHaveLength(2);
+    expect(new Set(workers.map((event) => event.turnKey)).size).toBe(2);
+    for (const [title, text] of [['更新接口', '接口已更新。'], ['更新文案', '文案已更新。']]) {
+      const key = workers.find((event) => event.type === 'turn' && event.stepTitle === title)?.turnKey;
+      expect(key).toBeTruthy();
+      expect(events.filter((event) => event.turnKey === key)).toMatchObject([
+        { type: 'turn', stepTitle: title }, { type: 'delta', text }, { type: 'assistant_end' },
+      ]);
+    }
+  });
+
   it('简单问题平稳退化 + 中途停止 + 移除成员自动清理组长与验收人', async () => {
     const env = setup({
       小架: [

@@ -11,7 +11,7 @@ export type Database = DbInfo & { viaName: string | null };
 export type { DbKind };
 export type DbLog = DbLogEntry & { sessionTitle: string | null };
 /** 填的连接方式（添加、编辑、测试连接时用） */
-export type DbTargetInput = { kind: DbKind; host: string; port: number | string; user: string; database: string | null; via: string | null };
+export type DbTargetInput = { kind: DbKind; host: string; port: number | string; user: string; database: string | null; via: string | null; tls?: boolean; sasl?: import('@kaze/core').KafkaSasl | null };
 /** 第一次连接取回的身份指纹；known：和这台电脑以前连接时记下的比 */
 export type ServerScan = { scanId: string; target: SshTarget; keyType: string; fingerprint: string; known: 'match' | 'mismatch' | 'unknown' };
 /** 对话连着的服务器；perm 是这个对话现在的权限，serverPerm 是服务器本身的设置 */
@@ -171,7 +171,9 @@ export const api = {
   gitStatus: (id: string) => json<GitStatusInfo>(`/sessions/${id}/git`),
   gitDiff: (id: string, path?: string) => json<{ diff: string }>(`/sessions/${id}/git/diff${path ? `?${new URLSearchParams({ path })}` : ''}`),
   gitCommit: (id: string, message: string, paths?: string[]) => json<{ sha: string; branch: string | null; summary: string }>(`/sessions/${id}/git/commit`, { method: 'POST', body: JSON.stringify({ message, ...(paths ? { paths } : {}) }) }),
+  gitCommitMessage: (id: string, paths: string[]) => json<{ message: string }>(`/sessions/${id}/git/commit-message`, { method: 'POST', body: JSON.stringify({ paths }) }),
   gitPush: (id: string) => json<{ branch: string; remote: string; summary: string }>(`/sessions/${id}/git/push`, { method: 'POST', body: '{}' }),
+  gitPull: (id: string) => json<{ branch: string; upstream: string; updated: boolean }>(`/sessions/${id}/git/pull`, { method: 'POST', body: '{}' }),
   gitPr: (id: string, number?: number, refresh = false) => {
     const q = new URLSearchParams();
     if (number) q.set('number', String(number));

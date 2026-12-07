@@ -142,7 +142,7 @@ export class GroupChat {
     const invoke = async (
       sessionId: string,
       prompt: string,
-      opts: { readOnly?: boolean; images?: ImageContent[]; hideDelta?: boolean },
+      opts: { readOnly?: boolean; images?: ImageContent[]; hideDelta?: boolean; turnKey?: string },
     ): Promise<{ reply: DisplayMessage | null; text: string; error: string | null }> => {
       state.active.add(sessionId);
       let error: string | null = null;
@@ -155,7 +155,7 @@ export class GroupChat {
             if (e.type === 'done') return;
             if (opts.hideDelta && (e.type === 'delta' || e.type === 'thinking')) return;
             if (e.type === 'error') error = e.message;
-            emit(e);
+            emit(opts.turnKey ? { ...e, turnKey: opts.turnKey } : e);
           },
           { hidden: true, ...(opts.readOnly ? { readOnly: true } : {}), ...(opts.images?.length ? { images: opts.images } : {}) },
         );
@@ -164,6 +164,7 @@ export class GroupChat {
         emit({ type: 'error', message: error });
       } finally {
         state.active.delete(sessionId);
+        if (opts.turnKey) emit({ type: 'assistant_end', turnKey: opts.turnKey });
       }
       const turns = runtime.displayMessages(sessionId);
       const added = turns.slice(before);
@@ -182,7 +183,9 @@ export class GroupChat {
           ...(reply?.activity?.length ? { activity: reply.activity } : {}),
           ...(reply?.tools?.length ? { tools: reply.tools } : {}),
           ...(reply?.thinking ? { thinking: reply.thinking } : {}),
+          ...(reply?.parts && body === reply.text.trim() ? { parts: reply.parts } : {}),
           ...(reply?.usage ? { usage: reply.usage } : {}),
+          ...(reply?.verification ? { verification: reply.verification } : {}),
         },
       });
 
@@ -251,9 +254,10 @@ export class GroupChat {
           })
           .filter((x): x is NonNullable<typeof x> => !!x);
 
-        emit({ type: 'turn', speaker: worker.id, stage: 'work', stepTitle: step.title, ...(reviewer ? { next: reviewer.id } : {}) });
+        const workKey = parallelWave ? workerSession : undefined;
+        emit({ type: 'turn', turnKey: workKey, speaker: worker.id, stage: 'work', stepTitle: step.title, ...(reviewer ? { next: reviewer.id } : {}) });
         const workerBrief = renderWorkerBrief({ goal: plan!.goal, userText: text, step, stepIndex: stepIndexMap.get(step.id) ?? 0, totalSteps: plan!.steps.length, deps, notice });
-        const worked = await invoke(workerSession, workerBrief, { images, hideDelta: parallelWave });
+        const worked = await invoke(workerSession, workerBrief, { images, turnKey: workKey });
         if (state.stop) return;
         if (worked.error) {
           step.status = 'failed';
@@ -261,7 +265,7 @@ export class GroupChat {
           syncPlan();
           const t = `${worker.name} 执行「${step.title}」出错：${worked.error}`;
           store.appendGroupMessage(topicId, { speaker: worker.id, kind: 'notice', text: t });
-          emit({ type: 'notice', text: t });
+          emit({ type: 'notice', text: t, turnKey: workKey });
           if (isFatalApiError(worked.error)) fatal.error = worked.error;
           return;
         }
@@ -281,13 +285,14 @@ export class GroupChat {
         while (!state.stop && !fatal.error) {
           step.status = 'reviewing';
           syncPlan();
-          emit({ type: 'turn', speaker: reviewer.id, stage: 'review', stepTitle: step.title });
+          const reviewKey = parallelWave ? `${reviewSession}:${attempt}` : undefined;
+          emit({ type: 'turn', turnKey: reviewKey, speaker: reviewer.id, stage: 'review', stepTitle: step.title });
           const curOut = outputs.get(step.id) ?? { text: '', activity: '' };
           const reviewBrief = renderReviewBrief({
             goal: plan!.goal, userText: text, step, workerName: label(worker),
             workerOutput: curOut.text, activitySummary: curOut.activity, attempt,
           });
-          const reviewed = await invoke(reviewSession, reviewBrief, { readOnly: true, hideDelta: true });
+          const reviewed = await invoke(reviewSession, reviewBrief, { readOnly: true, hideDelta: true, turnKey: reviewKey });
           if (state.stop) break;
           // 只要验收调用本身出错，一律按失败处理，绝不能把「（出错了：…）」送进 parseVerdict 误判成验收通过
           if (reviewed.error || !reviewed.text) {
@@ -297,7 +302,7 @@ export class GroupChat {
             syncPlan();
             const t = `${reviewer.name} 验收「${step.title}」出错：${errMsg}`;
             store.appendGroupMessage(topicId, { speaker: reviewer.id, kind: 'notice', text: t });
-            emit({ type: 'notice', text: t });
+            emit({ type: 'notice', text: t, turnKey: reviewKey });
             if (isFatalApiError(reviewed.error)) fatal.error = reviewed.error;
             break;
           }
@@ -310,7 +315,7 @@ export class GroupChat {
             text: verdict.summary,
             meta: { planSeq, stepId: step.id, stepTitle: step.title, worker: worker.id, pass: verdict.pass, summary: verdict.summary, issues: verdict.issues, attempt },
           });
-          emit({ type: 'review', seq: reviewSeq, speaker: reviewer.id, stepId: step.id, stepTitle: step.title, worker: worker.id, pass: verdict.pass, summary: verdict.summary, issues: verdict.issues, attempt });
+          emit({ type: 'review', turnKey: reviewKey, seq: reviewSeq, speaker: reviewer.id, stepId: step.id, stepTitle: step.title, worker: worker.id, pass: verdict.pass, summary: verdict.summary, issues: verdict.issues, attempt });
 
           if (verdict.pass) {
             step.status = 'passed';
@@ -326,8 +331,9 @@ export class GroupChat {
           step.reworks = (step.reworks ?? 0) + 1;
           step.status = 'rework';
           syncPlan();
-          emit({ type: 'turn', speaker: worker.id, stage: 'rework', stepTitle: step.title, next: reviewer.id });
-          const reworked = await invoke(workerSession, renderReworkBrief({ reviewerName: label(reviewer), verdict, attempt }), { hideDelta: parallelWave });
+          const reworkKey = parallelWave ? `${workerSession}:${attempt}` : undefined;
+          emit({ type: 'turn', turnKey: reworkKey, speaker: worker.id, stage: 'rework', stepTitle: step.title, next: reviewer.id });
+          const reworked = await invoke(workerSession, renderReworkBrief({ reviewerName: label(reviewer), verdict, attempt }), { turnKey: reworkKey });
           if (state.stop) break;
           if (reworked.error) {
             step.status = 'failed';
@@ -335,7 +341,7 @@ export class GroupChat {
             syncPlan();
             const t = `${worker.name} 返工「${step.title}」出错：${reworked.error}`;
             store.appendGroupMessage(topicId, { speaker: worker.id, kind: 'notice', text: t });
-            emit({ type: 'notice', text: t });
+            emit({ type: 'notice', text: t, turnKey: reworkKey });
             if (isFatalApiError(reworked.error)) fatal.error = reworked.error;
             break;
           }
@@ -504,7 +510,9 @@ export class GroupChat {
               ...(reply.activity?.length ? { activity: reply.activity } : {}),
               ...(reply.tools?.length ? { tools: reply.tools } : {}),
               ...(reply.thinking ? { thinking: reply.thinking } : {}),
+              ...(reply.parts ? { parts: reply.parts } : {}),
               ...(reply.usage ? { usage: reply.usage } : {}),
+              ...(reply.verification ? { verification: reply.verification } : {}),
             },
           });
         }
@@ -605,6 +613,8 @@ export class GroupChat {
       const meta = m.meta as {
         relayFrom?: string; stage?: OrchestrateStage; stepTitle?: string;
         activity?: DisplayMessage['activity']; tools?: string[]; usage?: DisplayMessage['usage']; thinking?: string;
+        verification?: DisplayMessage['verification'];
+        parts?: DisplayMessage['parts'];
         queue?: { id: string }[]; count?: number; done?: string;
         plan?: TaskPlan;
         stepId?: string; worker?: string; pass?: boolean; summary?: string; issues?: string[]; attempt?: number;
@@ -616,6 +626,8 @@ export class GroupChat {
           ...(meta.relayFrom ? { relayFrom: meta.relayFrom } : {}), ...(meta.stage ? { stage: meta.stage } : {}),
           ...(meta.stepTitle ? { stepTitle: meta.stepTitle } : {}), ...(meta.activity ? { activity: meta.activity } : {}),
           ...(meta.tools ? { tools: meta.tools } : {}), ...(meta.usage ? { usage: meta.usage } : {}), ...(meta.thinking ? { thinking: meta.thinking } : {}),
+          ...(meta.verification ? { verification: meta.verification } : {}),
+          ...(meta.parts ? { parts: meta.parts } : {}),
         };
         case 'route': return { role: 'notice', kind: 'route', seq: m.seq, speaker: m.speaker, text: m.text };
         case 'pass': return { role: 'notice', kind: 'pass', seq: m.seq, speaker: m.speaker, text: '没有补充' };

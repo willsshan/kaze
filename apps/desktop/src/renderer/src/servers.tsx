@@ -81,10 +81,10 @@ export function ServersPage({ onNewDbChat, onDbChanged, ...props }: { onNewChat:
   return (
     <div className="page servers-page">
       <div className="drag page-drag" />
-      <h1>{tab === 'servers' ? '服务器' : '数据库'}</h1>
+      <h1>{tab === 'servers' ? '服务器' : '数据库与中间件'}</h1>
       <div className="tabs servers-tabs" role="tablist">
         <button role="tab" aria-selected={tab === 'servers'} className={`tab ${tab === 'servers' ? 'active' : ''}`} onClick={() => pick('servers')}><ServerIcon size={13} /> 服务器</button>
-        <button role="tab" aria-selected={tab === 'databases'} className={`tab ${tab === 'databases' ? 'active' : ''}`} onClick={() => pick('databases')}><DbIcon size={13} /> 数据库</button>
+        <button role="tab" aria-selected={tab === 'databases'} className={`tab ${tab === 'databases' ? 'active' : ''}`} onClick={() => pick('databases')}><DbIcon size={13} /> 数据库与中间件</button>
       </div>
       <div hidden={tab !== 'servers'}><ServersPane {...props} onList={setServers} /></div>
       {tab === 'databases' && <DatabasesPane servers={servers} onAddServer={() => setAdding(true)} onNewChat={onNewDbChat} onChanged={onDbChanged} onOpenSession={props.onOpenSession} />}
@@ -605,13 +605,15 @@ export function Masked({ text }: { text: string }) {
 
 export function ServerPermPicker({ server, disabled, onChange }: { server: Extract<SessionServer, { name: string }>; disabled?: boolean; onChange: (p: ServerPerm) => void }) {
   return <PermPicker name={server.name} env={server.env} perm={server.perm} base={server.serverPerm} disabled={disabled} onChange={onChange}
+    scope="服务器"
     words={{ base: '服务器默认', prodOff: '生产服务器没有这一档', foot: '只对这个对话生效；服务器的默认权限在「服务器」页改' }} />;
 }
 
 /** 输入框下面的权限选择（服务器、数据库共用）：base 是服务器 / 数据库本身的设置，hints 是每一档的说明 */
-export function PermPicker({ name, env, perm, base, disabled, onChange, hints = PERM, words }: {
+export function PermPicker({ name, env, perm, base, disabled, onChange, hints = PERM, words, scope }: {
   name: string; env: ServerEnv; perm: ServerPerm; base: ServerPerm; disabled?: boolean; onChange: (p: ServerPerm) => void;
   hints?: Record<ServerPerm, { label: string; hint: string }>; words: { base: string; prodOff: string; foot: string };
+  scope?: string;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -630,7 +632,7 @@ export function PermPicker({ name, env, perm, base, disabled, onChange, hints = 
     <div className="ap" ref={ref}>
       <button className={`ap-pill srv-${perm}`} disabled={disabled} title={`在 ${name} 上：${hints[perm].label}`} onClick={() => setOpen(!open)}>
         <PermIcon perm={perm} />
-        <span>{hints[perm].label}</span>
+        <span>{scope && `${scope} · `}{hints[perm].label}</span>
         <svg className="mp-caret" width="10" height="10" viewBox="0 0 10 10"><path d="M2 6.5 5 3.5 8 6.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </button>
       {open && (

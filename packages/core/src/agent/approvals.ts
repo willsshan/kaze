@@ -83,7 +83,7 @@ function rememberKey(req: ApprovalRequest): string | null {
     // 红线、连着好几步的命令、改服务器上的文件，每次都问
     case 'server_command': return req.redline || /[;&|<>`$\n\r]/.test(req.command) ? null : `server_command:${req.server}:${req.prefix}`;
     case 'server_file': return null;
-    case 'db_sql': return req.redline ? null : `db_sql:${req.database}:${req.op}`;
+    case 'db_sql': return req.redline || req.dbKind === 'redis' || req.dbKind === 'kafka' ? null : `db_sql:${req.database}:${req.op}`;
   }
 }
 
@@ -114,7 +114,7 @@ export function taskGrant(req: ApprovalRequest, dir: string | null = null): Omit
     case 'server_command':
     case 'server_file': return null;
     // 数据库按整条 SQL 原文记；红线不能提前允许
-    case 'db_sql': return req.redline ? null : { key: `db_sql:${req.database}\n${req.sql.trim()}`, what: '在数据库上执行', target: req.sql.trim(), where: req.databaseName };
+    case 'db_sql': return req.redline || req.dbKind === 'redis' || req.dbKind === 'kafka' ? null : { key: `db_sql:${req.database}\n${req.sql.trim()}`, what: '在数据库上执行', target: req.sql.trim(), where: req.databaseName };
   }
 }
 

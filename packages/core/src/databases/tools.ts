@@ -9,7 +9,7 @@ import { MASK, maskSecrets } from '../ssh/policy.ts';
 import type { Activity } from '../workspace/tools.ts';
 import { DbQueryError, type Conn, type DbClients, type Rows } from './client.ts';
 import type { ServerPerm } from '../ssh/servers.ts';
-import { DB_LABEL, DatabaseError, type Databases, type DbInfo, type DbLogKind } from './databases.ts';
+import { DB_LABEL, DatabaseError, isSqlDb, type Databases, type DbInfo, type DbLogKind } from './databases.ts';
 import { classifySql, SECRET_COLUMN } from './sql.ts';
 
 export type DbToolContext = {
@@ -179,21 +179,24 @@ async function describeTable(d: DbInfo, q: Q, name: string): Promise<string> {
 // ---------- 工具 ----------
 
 export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
-  const names = () => ctx.databases.list().map((d) => `「${d.name}」`).join('、');
+  const available = () => ctx.databases.list().filter((d) => isSqlDb(d.kind));
+  const names = () => available().map((d) => `「${d.name}」`).join('、');
   const find = (name?: string): DbInfo | string => {
     const want = name?.trim();
     if (ctx.only) {
       const d = ctx.databases.get(ctx.only);
       if (!d) return '这个对话连着的数据库已经从 Kaze 里删掉了，现在不能查。';
+      if (!isSqlDb(d.kind)) return '请使用该连接的 Redis 或 Kafka 工具。';
       const other = want ? ctx.databases.find(want) : undefined;
       if (other && other.id !== d.id) return `这个对话只连着数据库「${d.name}」，不能查「${other.name}」。要查别的数据库，请用户开一个普通对话，或者开一个连着那个数据库的对话。`;
       return d;
     }
     if (!want) {
-      const all = ctx.databases.list();
+      const all = available();
       return all.length === 1 ? all[0] : `要填 database：用哪个数据库。可以用的：${names() || '（还没有添加数据库）'}`;
     }
-    return ctx.databases.find(want) ?? `没有叫「${want}」的数据库。可以用的：${names() || '（还没有添加数据库）'}`;
+    const d = ctx.databases.find(want);
+    return d && isSqlDb(d.kind) ? d : `没有叫「${want}」的 SQL 数据库。可以用的：${names() || '（还没有添加数据库）'}`;
   };
 
   const log = (d: DbInfo, kind: DbLogKind, sql: string, status: string, approved: string, extra: { rows?: number | null; durationMs?: number | null; output?: string } = {}) =>

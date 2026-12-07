@@ -1,21 +1,26 @@
 // 单聊一等公民 Git 工作流：查询分支与未提交状态、生成完整 Diff、提交改动、以及创建/销毁独立分支 Worktree。
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { MAX_FILE_BYTES, toLf } from './workspace.ts';
 
-function git(cwd: string, args: string[], timeoutMs = 15_000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+function git(cwd: string, args: string[], timeoutMs = 15_000, input?: string): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolvePromise) => {
-    execFile('git', args, { cwd, encoding: 'utf-8', timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
-      resolvePromise({ ok: !err, stdout: stdout ?? '', stderr: stderr ?? (err?.message ?? '') });
+    const child = execFile('git', args, { cwd, encoding: 'utf-8', timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, windowsHide: true, env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
+      resolvePromise({ ok: !err, stdout: stdout ?? '', stderr: stderr || err?.message || '' });
     });
+    if (input !== undefined) {
+      child.stdin?.on('error', () => {}); // Git can reject the command before consuming stdin.
+      child.stdin?.end(input);
+    }
   });
 }
 
 export type GitFileStatus = {
   path: string;
-  status: 'M' | 'A' | 'D' | 'R' | '?';
+  previousPath?: string;
+  status: 'M' | 'A' | 'D' | 'R' | 'U' | '?';
   staged: boolean;
   added?: number;
   removed?: number;
@@ -32,6 +37,8 @@ export type GitStatusInfo = {
   behind: number;
   isWorktree: boolean;
   repoRoot?: string;
+  upstream?: string;
+  remote?: string;
   files: GitFileStatus[];
 };
 
@@ -52,13 +59,17 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
   const absCommonDir = safeReal(resolve(dir, commonDirRaw ?? '.git'));
   const isWorktree = normCmp(absGitDir) !== normCmp(absCommonDir);
 
-  const st = await git(repoRoot, ['status', '--porcelain=v1', '-b', '-uall', '-z']);
+  const [st, remotes] = await Promise.all([
+    git(repoRoot, ['status', '--porcelain=v1', '-b', '-uall', '-z']),
+    git(repoRoot, ['remote']),
+  ]);
   if (!st.ok) {
     return { isRepo: true, branch: null, clean: true, staged: 0, modified: 0, untracked: 0, ahead: 0, behind: 0, isWorktree, repoRoot, files: [] };
   }
 
   const tokens = st.stdout.split('\0');
   let branch: string | null = null;
+  let upstream: string | undefined;
   let ahead = 0;
   let behind = 0;
   const files: GitFileStatus[] = [];
@@ -75,7 +86,8 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
       const behindMatch = /behind (\d+)/.exec(headLine);
       if (aheadMatch) ahead = Number(aheadMatch[1]);
       if (behindMatch) behind = Number(behindMatch[1]);
-      const br = headLine.replace(/\s*\[.*\]$/, '').split('...')[0].trim();
+      const [br, tracked] = headLine.replace(/\s+\[.*\]$/, '').split('...');
+      upstream = tracked;
       branch = br.startsWith('No commits yet on ')
         ? br.slice('No commits yet on '.length)
         : br === 'HEAD (no branch)' ? 'HEAD' : br;
@@ -84,8 +96,8 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
     if (t.length < 4) continue;
     const x = t[0];
     const y = t[1];
-    const path = t.slice(3).replace(/\\/g, '/');
-    if (x === 'R' || x === 'C') i++; // 跳过重命名的原路径项
+    const path = t.slice(3);
+    const oldPath = 'RC'.includes(x) || 'RC'.includes(y) ? tokens[++i] : undefined;
     if (x === '?' && y === '?') {
       untracked++;
       files.push({ path, status: '?', staged: false });
@@ -95,10 +107,11 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
     if (isStaged) staged++;
     if (y !== ' ' && y !== '?') modified++;
     const code: GitFileStatus['status'] =
+      ['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'].includes(x + y) ? 'U' :
       x === 'D' || y === 'D' ? 'D' :
       x === 'A' ? 'A' :
-      x === 'R' ? 'R' : 'M';
-    files.push({ path, status: code, staged: isStaged });
+      x === 'R' || y === 'R' ? 'R' : 'M';
+    files.push({ path, status: code, staged: isStaged, ...(code === 'R' && oldPath ? { previousPath: oldPath } : {}) });
   }
 
   // 附带每个文件的增删行数统计（供 Diff 侧栏展示 +N -M，失败时静默降级）
@@ -123,7 +136,7 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
           i += 2;
         }
         if (p && Number.isFinite(a) && Number.isFinite(r)) {
-          statMap.set(p.replace(/\\/g, '/'), { added: a, removed: r });
+          statMap.set(p, { added: a, removed: r });
         }
       }
       for (const f of files) {
@@ -137,7 +150,7 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
     for (const f of files.filter((x) => x.status === '?').slice(0, 40)) {
       const abs = join(repoRoot, f.path);
       try {
-        const s = statSync(abs);
+        const s = lstatSync(abs);
         if (s.isFile() && s.size <= 128 * 1024) {
           const raw = readFileSync(abs);
           if (!raw.subarray(0, 4000).includes(0)) {
@@ -150,6 +163,8 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
     }
   }
 
+  const names = remotes.stdout.trim().split('\n').map((name) => name.trim()).filter(Boolean);
+  const remote = names.find((name) => upstream?.startsWith(`${name}/`)) ?? (names.includes('origin') ? 'origin' : names[0]);
   return {
     isRepo: true,
     branch,
@@ -161,7 +176,9 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
     behind,
     isWorktree,
     repoRoot,
-    files: files.slice(0, 300),
+    upstream,
+    remote,
+    files,
   };
 }
 
@@ -182,6 +199,24 @@ function formatNewFileDiff(relPath: string, body: string): string {
   return [...header, `@@ -0,0 +1,${lines.length} @@`, ...lines.map((l) => `+${l}`)].join('\n');
 }
 
+async function diffForFile(root: string, filePath: string, target: GitFileStatus | undefined, hasHead: boolean) {
+  if (target?.status === '?') {
+    const abs = join(root, filePath);
+    if (!existsSync(abs)) return '';
+    const info = lstatSync(abs);
+    if (!info.isFile() || info.size > MAX_FILE_BYTES) return '';
+    const raw = readFileSync(abs);
+    if (raw.subarray(0, 4000).includes(0)) return `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\nBinary files /dev/null and b/${filePath} differ`;
+    return formatNewFileDiff(filePath, raw.toString('utf-8'));
+  }
+  const paths = target?.previousPath ? [target.previousPath, filePath] : [filePath];
+  const args = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv'];
+  const diff = await git(root, [...args, hasHead ? 'HEAD' : '--cached', '--', ...paths]);
+  if (hasHead || !diff.ok) return toLf(diff.ok ? diff.stdout : '');
+  const unstaged = await git(root, [...args, '--', ...paths]);
+  return toLf(diff.stdout + (unstaged.ok ? unstaged.stdout : ''));
+}
+
 /** 生成工作区（或指定文件）相对于 HEAD 的完整统一 Diff（含未追踪的新文本文件预览） */
 export async function gitDiff(dir: string, filePath?: string): Promise<string> {
   const st = await gitStatus(dir);
@@ -192,24 +227,7 @@ export async function gitDiff(dir: string, filePath?: string): Promise<string> {
   const parts: string[] = [];
   if (filePath) {
     const target = st.files.find((f) => f.path === filePath);
-    if (target?.status === '?') {
-      const abs = join(root, filePath);
-      if (existsSync(abs) && statSync(abs).isFile() && statSync(abs).size <= MAX_FILE_BYTES) {
-        const raw = readFileSync(abs);
-        if (!raw.subarray(0, 4000).includes(0)) {
-          parts.push(formatNewFileDiff(filePath, raw.toString('utf-8')));
-        } else {
-          parts.push(`diff --git a/${filePath} b/${filePath}\nnew file mode 100644\nBinary files /dev/null and b/${filePath} differ`);
-        }
-      }
-    } else {
-      const d = await git(root, hasHead ? ['diff', 'HEAD', '--', filePath] : ['diff', '--cached', '--', filePath]);
-      if (d.stdout.trim()) parts.push(toLf(d.stdout));
-      else {
-        const d2 = await git(root, ['diff', '--', filePath]);
-        if (d2.stdout.trim()) parts.push(toLf(d2.stdout));
-      }
-    }
+    parts.push(await diffForFile(root, filePath, target, hasHead));
   } else {
     const d = await git(root, hasHead ? ['diff', 'HEAD'] : ['diff', '--cached']);
     if (d.stdout.trim()) parts.push(toLf(d.stdout));
@@ -236,6 +254,32 @@ export async function gitDiff(dir: string, filePath?: string): Promise<string> {
   return joined.length > MAX_DIFF_CHARS ? `${joined.slice(0, MAX_DIFF_CHARS)}\n…（Diff 过长已截断）` : joined;
 }
 
+function selectedGitFiles(status: GitStatusInfo, paths: unknown): GitFileStatus[] {
+  if (!Array.isArray(paths) || !paths.length || paths.some((path) => typeof path !== 'string')) {
+    throw new Error('请先勾选要提交的文件');
+  }
+  const changed = new Map(status.files.map((file) => [file.path, file]));
+  return [...new Set<string>(paths)].map((path) => {
+    const file = changed.get(path);
+    if (!file) throw new Error(`文件已无待提交改动，请刷新后重试：${path}`);
+    return file;
+  });
+}
+
+/** 仅检查勾选的文件，将有限的 Diff 和文件状态交给提交消息生成器。 */
+export async function gitCommitContext(dir: string, paths: unknown, diffFiles: (files: GitFileStatus[], root: string) => GitFileStatus[]) {
+  const status = await gitStatus(dir);
+  const root = status.repoRoot;
+  if (!root) throw new Error('当前目录不是 Git 仓库');
+  const files = selectedGitFiles(status, paths);
+  const hasHead = (await git(root, ['rev-parse', '--verify', 'HEAD'])).ok;
+  const patches = await Promise.all(diffFiles(files, root).slice(0, 12).map(async (file) => ({
+    path: file.path,
+    diff: await diffForFile(root, file.path, file, hasHead),
+  })));
+  return { files, patches };
+}
+
 /** 暂存并提交当前工作区改动到本地分支 */
 export async function gitCommit(dir: string, message: string, paths?: string[]): Promise<{ sha: string; branch: string | null; summary: string }> {
   const msg = message.trim();
@@ -244,12 +288,31 @@ export async function gitCommit(dir: string, message: string, paths?: string[]):
   if (!st.isRepo || !st.repoRoot) throw new Error('当前目录不是 Git 仓库');
   if (st.clean) throw new Error('当前没有未提交的改动');
 
-  const addArgs = paths?.length ? ['add', '--', ...paths] : ['add', '-A'];
-  const added = await git(st.repoRoot, addArgs);
-  if (!added.ok) throw new Error(`git add 失败：${added.stderr.trim() || added.stdout.trim()}`);
+  const root = st.repoRoot;
+  const pathOptions = ['--pathspec-from-file=-', '--pathspec-file-nul'];
+  const pathInput = (entries: string[]) => `${entries.join('\0')}\0`;
+  const selected = paths === undefined ? undefined : selectedGitFiles(st, paths);
 
-  const committed = await git(st.repoRoot, ['commit', '-m', msg]);
-  if (!committed.ok) throw new Error(`git commit 失败：${committed.stderr.trim() || committed.stdout.trim()}`);
+  const newFiles = selected?.filter((file) => file.status === '?').map((file) => file.path) ?? [];
+  const addArgs = selected ? ['--literal-pathspecs', 'add', '-N', ...pathOptions] : ['add', '-A'];
+  const added = !selected || newFiles.length ? await git(root, addArgs, 15_000, selected ? pathInput(newFiles) : undefined) : undefined;
+  const selectedPaths = selected?.flatMap((file) => file.previousPath ? [file.previousPath, file.path] : [file.path]);
+  const committed = added?.ok === false ? undefined : selectedPaths
+    ? await git(root, ['--literal-pathspecs', 'commit', '--only', '-m', msg, ...pathOptions], 60_000, pathInput(selectedPaths))
+    : await git(root, ['commit', '-m', msg], 60_000);
+  if (!committed?.ok) {
+    // 撤回为新文件写入的 intent-to-add，保留已被其他操作真正暂存的文件。
+    if (newFiles.length) {
+      const staged = await git(root, ['diff', '--cached', '--name-only', '--no-renames', '-z']);
+      if (staged.ok) {
+        const stagedPaths = new Set(staged.stdout.split('\0'));
+        const intents = newFiles.filter((path) => !stagedPaths.has(path));
+        if (intents.length) await git(root, ['--literal-pathspecs', 'reset', '--quiet', ...pathOptions], 15_000, pathInput(intents));
+      }
+    }
+    const failure = committed ?? added;
+    throw new Error(`${committed ? '提交' : '暂存'}失败：${failure?.stderr.trim() || failure?.stdout.trim() || 'Git 未返回详情'}`);
+  }
 
   const shaRes = await git(st.repoRoot, ['rev-parse', '--short', 'HEAD']);
   return {
@@ -257,6 +320,24 @@ export async function gitCommit(dir: string, message: string, paths?: string[]):
     branch: st.branch,
     summary: toLf(committed.stdout).trim().split('\n')[0] ?? msg,
   };
+}
+
+/** 拉取当前分支的上游，允许 Git 执行快进更新。 */
+export async function gitPull(dir: string): Promise<{ branch: string; upstream: string; updated: boolean }> {
+  const { repoRoot, branch, upstream } = await gitStatus(dir);
+  if (!repoRoot) throw new Error('当前目录不是 Git 仓库');
+  if (!branch || branch === 'HEAD') throw new Error('请先切换到要拉取的分支');
+  if (!upstream) throw new Error('当前分支还没有上游分支。首次推送后即可拉取。');
+  const before = await git(repoRoot, ['rev-parse', 'HEAD']);
+  const pulled = await git(repoRoot, ['pull', '--ff-only', '--no-rebase', '--no-autostash'], 90_000);
+  if (!pulled.ok) {
+    const details = (pulled.stderr || pulled.stdout).trim();
+    if (/not possible to fast-forward|cannot fast-forward/i.test(details)) throw new Error('本地和上游分支各自有新提交。请先处理分支分叉，再拉取。');
+    if (/would be overwritten/i.test(details)) throw new Error(`上游更新与本地改动重叠。请先处理列出的文件，再拉取。\n${details}`);
+    throw new Error(`拉取失败：${details}`);
+  }
+  const after = await git(repoRoot, ['rev-parse', 'HEAD']);
+  return { branch, upstream, updated: before.stdout.trim() !== after.stdout.trim() };
 }
 
 function canonicalPath(p: string): string {

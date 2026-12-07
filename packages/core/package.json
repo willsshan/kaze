@@ -15,9 +15,11 @@
     "dotenv": "^18.0.8",
     "fflate": "0.8.3",
     "hono": "4.13.13",
+    "kafkajs": "^2.2.4",
     "mysql2": "3.24.6",
     "pg": "8.23.1",
     "pg-cursor": "2.22.1",
+    "redis": "^5.12.5",
     "unpdf": "1.9.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   }

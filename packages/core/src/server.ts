@@ -31,7 +31,8 @@ import { Workspace, WorkspaceError, sensitivePaths } from './workspace/workspace
 import { sandboxInfo } from './workspace/sandbox.ts';
 import { fastFind } from './workspace/search.ts';
 import { listWorkspaceTree, previewWorkspaceFile } from './workspace/preview.ts';
-import { createSessionWorktree, gitCommit, gitDiff, gitStatus, inspectManagedWorktree, listGitBranches, removeSessionWorktree } from './workspace/git.ts';
+import { createSessionWorktree, gitCommit, gitDiff, gitPull, gitStatus, inspectManagedWorktree, listGitBranches, removeSessionWorktree } from './workspace/git.ts';
+import { draftCommitMessage } from './workspace/commit-message.ts';
 import { gitPushBranch, prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod } from './workspace/forge.ts';
 import type { Questions, QuestionAnswers } from './agent/questions.ts';
 import type { Changes } from './workspace/changes.ts';
@@ -505,11 +506,31 @@ export function createApp(deps: AppDeps) {
       return c.json({ error: (e as Error).message }, 400);
     }
   });
+  app.post('/sessions/:id/git/commit-message', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    try {
+      const { paths } = await c.req.json<{ paths?: unknown }>();
+      const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(45_000)]);
+      return c.json({ message: await draftCommitMessage(gateway, s.id, s.workspace, paths, signal, dataDir) });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
   app.post('/sessions/:id/git/push', async (c) => {
     const s = store.getSession(c.req.param('id'));
     if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
     try {
       return c.json(await gitPushBranch(s.workspace));
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+  app.post('/sessions/:id/git/pull', async (c) => {
+    const s = store.getSession(c.req.param('id'));
+    if (!s?.workspace) return c.json({ error: '未绑定工作文件夹' }, 400);
+    try {
+      return c.json(await gitPull(s.workspace));
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);
     }

@@ -25,7 +25,7 @@ export { Questions, type UserQuestion, type QuestionAnswers, type QuestionEvent 
 export type { BrowserStatus, BrowserTab } from './browser/browser.ts';
 export type { DetectedBrowser } from './browser/detect.ts';
 export type { DshImportResult, DshScanResult, DshSessionSummary } from './import/dsh.ts';
-export type { ChatEvent, DisplayMessage } from './agent/runtime.ts';
+export type { ChatEvent, DisplayMessage, TurnPart } from './agent/runtime.ts';
 export type { JournalEntry } from './vault/journal.ts';
 export type { NotesStatus } from './vault/notes.ts';
 export type { Target as MemoryTarget } from './memory/memory.ts';
@@ -46,5 +46,5 @@ export type { GroupInfo, GroupMode } from './group/groups.ts';
 export type { OrchestrateStage, StepStatus, TaskPlan, TaskStep } from './group/orchestrator.ts';
 export type { Balance } from './llm/balance.ts';
 export type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin } from './ssh/servers.ts';
-export type { DbInfo, DbKind, DbLogEntry } from './databases/databases.ts';
+export type { DbInfo, DbKind, DbLogEntry, KafkaSasl } from './databases/databases.ts';
 export type { SshTarget } from './ssh/ssh.ts';

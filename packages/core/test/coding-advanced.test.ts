@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createAssistantMessageEventStream, type AssistantMessage, type Model } from '@earendil-works/pi-ai';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,9 +10,10 @@ import { Store } from '../src/store.ts';
 import { parsePathWithRange, workspaceTools, type Activity } from '../src/workspace/tools.ts';
 import { buildTools } from '../src/agent/tools.ts';
 import { Questions } from '../src/agent/questions.ts';
-import { PLAN_MODE_TOOLS, classifyPrematureStop, isRetryableStreamError } from '../src/agent/runtime.ts';
+import { PLAN_MODE_TOOLS, Runtime, classifyPrematureStop, isRetryableStreamError, type ChatEvent, type RuntimeDeps } from '../src/agent/runtime.ts';
 import { LspManager } from '../src/workspace/lsp.ts';
-import { createSessionWorktree, gitCommit, gitDiff, gitStatus, inspectManagedWorktree, removeSessionWorktree } from '../src/workspace/git.ts';
+import { createSessionWorktree, gitCommit, gitDiff, gitPull, gitStatus, inspectManagedWorktree, removeSessionWorktree } from '../src/workspace/git.ts';
+import { gitPushBranch } from '../src/workspace/forge.ts';
 import { runPreStopHooks } from '../src/workspace/hooks.ts';
 import { createApp } from '../src/server.ts';
 
@@ -100,6 +102,12 @@ describe('2. 行号区间引用（path:start-end / #Lstart-Lend）', () => {
     expect(body).toContain('2\tline2');
     expect(body).toContain('4\tline4');
     expect(body).not.toContain('1\tline1');
+
+    writeFileSync(join(dir, 'long.ts'), `${'x'.repeat(2100)}LAST_BRANCH\nnextLine`);
+    const firstPage = (await readTool.execute('r2', { path: 'long.ts' })).content[0];
+    expect(firstPage).toMatchObject({ text: expect.stringContaining('offset: 1, column: 2001') });
+    const nextPage = (await readTool.execute('r3', { path: 'long.ts', offset: 1, column: 2001 })).content[0];
+    expect(nextPage).toMatchObject({ text: expect.stringContaining('LAST_BRANCH\n    2\tnextLine') });
     store.db.close();
   });
 });
@@ -340,6 +348,138 @@ describe('6. 单聊一等公民 Git 工作流与独立分支 Worktree', () => {
   });
 });
 
+describe('Git 工作台同步和勾选提交', () => {
+  const runGit = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const identify = (cwd: string) => {
+    runGit(cwd, 'config', 'user.name', 'Kaze Test');
+    runGit(cwd, 'config', 'user.email', 'test@kaze.local');
+  };
+
+  it('根据勾选文件生成提交消息，保留原来的 HEAD 和暂存区', async () => {
+    const repo = makeTempDir();
+    runGit(repo, 'init', '-b', 'main');
+    identify(repo);
+    writeFileSync(join(repo, 'app.ts'), 'export const limit = 1;\n');
+    await gitCommit(repo, 'initial', ['app.ts']);
+    writeFileSync(join(repo, 'app.ts'), 'export const limit = 5;\nconst token = "sk-123456789012345678901234";\n');
+    writeFileSync(join(repo, 'unselected.ts'), 'export const unselected = true;\n');
+    writeFileSync(join(repo, '.env'), 'PRIVATE_VALUE=not-for-the-model');
+    runGit(repo, 'add', 'unselected.ts');
+    const before = runGit(repo, 'status', '--short');
+    const head = runGit(repo, 'rev-parse', 'HEAD');
+    const store = new Store(':memory:');
+    try {
+      const session = store.createSession('kaze', 'fixture', repo);
+      const requests: string[] = [];
+      const usage: unknown[][] = [];
+      const app = createApp({
+        token: 'test-token', store,
+        gateway: {
+          resolve: () => ({ provider: 'fixture' }),
+          apiKey: () => 'fixture-key',
+          record: (_response: unknown, ...args: unknown[]) => usage.push(args),
+          models: {
+            completeSimple: async (_model: unknown, context: { messages: { content: string }[] }) => {
+              requests.push(context.messages[0].content);
+              return { stopReason: 'stop', content: [{ type: 'text', text: '```text\n提高应用限额\n```' }] };
+            },
+          },
+        },
+      } as unknown as Parameters<typeof createApp>[0]);
+      const draft = (paths: string[]) => app.request(`/sessions/${session.id}/git/commit-message`, {
+        method: 'POST', headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+        body: JSON.stringify({ paths }),
+      });
+      expect((await draft([])).status).toBe(400);
+      expect((await draft(['stale.ts'])).status).toBe(400);
+      const response = await draft(['app.ts', '.env']);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ message: '提高应用限额' });
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toContain('+export const limit = 5;');
+      expect(requests[0]).not.toContain('sk-123456');
+      expect(requests[0]).not.toContain('unselected.ts');
+      expect(requests[0]).not.toContain('not-for-the-model');
+      expect(usage).toEqual([['commit-message', 'kaze-small', session.id]]);
+      expect(runGit(repo, 'rev-parse', 'HEAD')).toBe(head);
+      expect(runGit(repo, 'status', '--short')).toBe(before);
+    } finally {
+      store.db.close();
+    }
+  });
+
+  it('只提交勾选的修改、重命名和新文件，保留原本的暂存及未选文件', async () => {
+    const repo = makeTempDir();
+    runGit(repo, 'init', '-b', 'main');
+    identify(repo);
+    for (const file of ['other.ts', 'original.ts', 'selected.ts']) writeFileSync(join(repo, file), `${file}\n`);
+    runGit(repo, 'add', '-A');
+    runGit(repo, 'commit', '-m', 'initial');
+    runGit(repo, 'mv', 'original.ts', '重命名.ts');
+    writeFileSync(join(repo, 'other.ts'), 'staged change\n');
+    runGit(repo, 'add', 'other.ts');
+    writeFileSync(join(repo, 'selected.ts'), 'selected change\n');
+    writeFileSync(join(repo, 'new [1].ts'), 'selected new file\n');
+    writeFileSync(join(repo, 'new 1.ts'), 'unselected new file\n');
+
+    expect((await gitStatus(repo)).files.find((file) => file.path === '重命名.ts')).toMatchObject({ previousPath: 'original.ts', status: 'R', staged: true });
+    await expect(gitCommit(repo, 'empty selection', [])).rejects.toThrow('勾选');
+    await gitCommit(repo, 'only selected files', ['selected.ts', '重命名.ts', 'new [1].ts']);
+
+    expect(runGit(repo, 'show', 'HEAD:other.ts')).toBe('other.ts');
+    expect(runGit(repo, 'diff', '--cached', '--name-only')).toBe('other.ts');
+    expect(runGit(repo, 'show', 'HEAD:selected.ts')).toBe('selected change');
+    expect(runGit(repo, 'show', 'HEAD:重命名.ts')).toBe('original.ts');
+    expect(runGit(repo, 'show', 'HEAD:new [1].ts')).toBe('selected new file');
+    expect(runGit(repo, 'ls-tree', '--name-only', 'HEAD')).not.toContain('original.ts');
+    expect(runGit(repo, 'ls-files', '--others', '--exclude-standard')).toBe('new 1.ts');
+
+    runGit(repo, 'config', 'commit.gpgsign', 'true');
+    runGit(repo, 'config', 'gpg.program', 'kaze-test-missing-gpg');
+    await expect(gitCommit(repo, 'forced signing error', ['new 1.ts'])).rejects.toThrow('提交失败');
+    expect(runGit(repo, 'diff', '--cached', '--name-only')).toBe('other.ts');
+    expect(runGit(repo, 'ls-files', '--others', '--exclude-standard')).toBe('new 1.ts');
+  });
+
+  it('对本地远端拉取快进、保留重叠文件，并向配置的上游分支推送', async () => {
+    const remote = makeTempDir();
+    const local = makeTempDir();
+    const peer = makeTempDir();
+    runGit(remote, 'init', '--bare', '-b', 'main');
+    runGit(local, 'init', '-b', 'work');
+    identify(local);
+    runGit(local, 'remote', 'add', 'team', remote);
+    await expect(gitPull(local)).rejects.toThrow('没有上游');
+    writeFileSync(join(local, 'app.ts'), 'initial');
+    await gitCommit(local, 'initial', ['app.ts']);
+    runGit(local, 'push', '-u', 'team', 'work:main');
+    runGit(peer, 'clone', remote, '.');
+    identify(peer);
+    writeFileSync(join(peer, 'app.ts'), 'remote one');
+    await gitCommit(peer, 'remote edit', ['app.ts']);
+    runGit(peer, 'push');
+
+    expect(await gitPull(local)).toEqual({ branch: 'work', upstream: 'team/main', updated: true });
+    expect(await gitPull(local)).toMatchObject({ updated: false });
+    expect(readFileSync(join(local, 'app.ts'), 'utf8')).toBe('remote one');
+
+    writeFileSync(join(local, 'app.ts'), 'local working change');
+    writeFileSync(join(peer, 'app.ts'), 'remote two');
+    await gitCommit(peer, 'remote edit again', ['app.ts']);
+    runGit(peer, 'push');
+    await expect(gitPull(local)).rejects.toThrow('重叠');
+    expect(readFileSync(join(local, 'app.ts'), 'utf8')).toBe('local working change');
+    expect((await gitStatus(local)).behind).toBe(1);
+
+    await gitCommit(local, 'local edit', ['app.ts']);
+    await expect(gitPull(local)).rejects.toThrow('分叉');
+    runGit(local, 'merge', '-s', 'ours', 'team/main');
+    expect(await gitPushBranch(local)).toMatchObject({ remote: 'team', branch: 'main' });
+    expect(runGit(remote, 'rev-parse', 'main')).toBe(runGit(local, 'rev-parse', 'HEAD'));
+    expect(runGit(local, 'rev-parse', '--abbrev-ref', '@{upstream}')).toBe('team/main');
+  });
+});
+
 describe('7. 层级化项目规范（.claude/rules + 子目录 AGENTS.md）与确定性 Hooks', () => {
   it('加载根目录 .claude/rules、按需单次注入子目录 AGENTS.md，并执行 postEdit / preStop Hooks', async () => {
     const dir = makeTempDir('kaze-rules-');
@@ -395,7 +535,8 @@ describe('7. 层级化项目规范（.claude/rules + 子目录 AGENTS.md）与�
 
     // 此时 preStop 门禁会拦截 FORBIDDEN
     const gateFail = await runPreStopHooks(ws, { confirm: async () => true });
-    expect(gateFail.ok).toBe(false);
+    expect(gateFail.status).toBe('failed');
+    expect(await runPreStopHooks(ws, { confirm: async () => false })).toEqual({ status: 'skipped', failures: [], skipped: ['node gate.mjs'] });
 
     // 紧接着第二次 edit_file 修复（验证 postEdit 没有破坏 readHashes）
     await editTool.execute('e2', {
@@ -404,8 +545,89 @@ describe('7. 层级化项目规范（.claude/rules + 子目录 AGENTS.md）与�
       new_text: 'export const color = "var(--text)";',
     });
     const gatePass = await runPreStopHooks(ws, { confirm: async () => true });
-    expect(gatePass.ok).toBe(true);
+    expect(gatePass.status).toBe('passed');
     store.db.close();
+  });
+});
+
+describe('工程会话从引用文件到交付复验', () => {
+  it.each([true, false])('首个模型请求已收到引用，第二次修复后复验（通过：%s）', async (passes) => {
+    const dir = makeTempDir();
+    mkdirSync(join(dir, '.kaze'));
+    writeFileSync(join(dir, 'input.ts'), 'const omitted = 1;\nconst selected = 2;\nconst after = 3;');
+    writeFileSync(join(dir, 'verify.mjs'), [
+      'import { appendFileSync, readFileSync } from "node:fs";',
+      'appendFileSync("checks.log", "checked\\n");',
+      'if (readFileSync("output.txt", "utf8") !== "fixed") process.exit(1);',
+    ].join('\n'));
+    writeFileSync(join(dir, '.kaze', 'hooks.json'), JSON.stringify({ preStop: [{ command: 'node verify.mjs' }] }));
+
+    const store = new Store(':memory:');
+    const model = { api: 'openai-completions', provider: 'fixture', id: 'fixture', name: 'fixture', input: ['text'], contextWindow: 128_000, maxTokens: 16_000 } as Model<'openai-completions'>;
+    const events: ChatEvent[] = [];
+    const requests: string[] = [];
+    const replies: AssistantMessage['content'][] = [
+      [{ type: 'thinking', thinking: '核对指定行段' }, { type: 'text', text: '先读取对应行。' },
+        { type: 'toolCall', id: 'read', name: 'read_file', arguments: { path: 'input.ts:2-2' } }],
+      ...['first', 'repair 1', passes ? 'fixed' : 'repair 2'].flatMap((content, i): AssistantMessage['content'][] => [
+        [{ type: 'toolCall', id: `write-${i}`, name: 'write_file', arguments: { path: 'output.txt', content } }],
+        [{ type: 'text', text: `回复 ${i}` }],
+      ]),
+    ];
+    const gateway = {
+      apiKey: () => undefined, resolveRef: () => model, clampThinking: () => 'off', record() {},
+      streamFn(_model: unknown, context: unknown) {
+        requests.push(JSON.stringify(context));
+        const content = replies.shift()!;
+        const stopReason = content.some((part) => part.type === 'toolCall') ? 'toolUse' : 'stop';
+        const message: AssistantMessage = {
+          role: 'assistant', api: model.api, provider: model.provider, model: model.id, content, stopReason,
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          timestamp: Date.now(),
+        };
+        const stream = createAssistantMessageEventStream();
+        stream.push({ type: 'start', partial: message });
+        content.forEach((part, contentIndex) => {
+          if (part.type === 'text') stream.push({ type: 'text_delta', contentIndex, delta: part.text, partial: message });
+          if (part.type === 'thinking') stream.push({ type: 'thinking_delta', contentIndex, delta: part.thinking, partial: message });
+        });
+        stream.push({ type: 'done', reason: stopReason, message });
+        return stream;
+      },
+    };
+    try {
+      const deps = {
+        store, changes: new Changes(store.db), gateway,
+        config: { get: () => ({ approval: 'full', thinking: 'off', sandbox: { enabled: false } }) },
+        notes: {}, journal: {}, approvals: { request: async () => true }, memory: { agent: 'Kaze', snapshot: () => null },
+      } as unknown as RuntimeDeps;
+      const runtime = new Runtime(deps);
+      const session = store.createSession('kaze', 'fixture', dir);
+      const userText = '读取引用并输出结果\n\n引用的文件：\n- input.ts:2-2\n- missing.ts';
+      await runtime.chat(session.id, userText, (event) => events.push(event));
+
+      expect(requests[0]).toContain('const selected = 2;');
+      expect(requests[0]).not.toContain('const omitted');
+      expect(requests[0]).not.toContain('const after');
+      expect(requests[0]).toContain('读取失败');
+      expect(readFileSync(join(dir, 'checks.log'), 'utf8')).toBe('checked\nchecked\nchecked\n');
+      const result = passes ? 'passed' : 'failed';
+      expect(events.filter((e) => e.type === 'verification').map((e) => e.state)).toEqual([
+        'checking', 'repairing', 'checking', 'repairing', 'checking', result,
+      ]);
+      expect(events.at(-1)?.type).toBe('done');
+      const history = new Runtime(deps).displayMessages(session.id);
+      expect(history.filter((m) => m.role === 'user').map((m) => m.text)).toEqual([userText]);
+      expect(history.at(-1)?.verification?.state).toBe(result);
+      expect(history.at(-1)?.text).toContain('回复 2');
+      expect(history.at(-1)?.parts?.slice(0, 4)).toMatchObject([
+        { kind: 'thinking', text: '核对指定行段' }, { kind: 'text', text: '先读取对应行。' },
+        { kind: 'tool', name: 'read_file', status: 'done', path: 'input.ts:2', detail: '第 2–2 行，共 3 行' },
+        { kind: 'tool', name: 'write_file', status: 'done' },
+      ]);
+    } finally {
+      store.db.close();
+    }
   });
 });
 
@@ -545,7 +767,7 @@ describe('9. 模型早停（仅吐少量思考/空内容）与流中途断连分
     // 典型现象：仅输出 3 字思考「The」后突然停止（无正文无工具）
     expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'The' }], stopReason: 'stop' }))?.kind).toBe('empty');
     // 思考耗尽输出上限
-    expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'Let me think...' }], stopReason: 'length' }))?.kind).toBe('empty');
+    expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'Let me think...' }], stopReason: 'length' }))?.kind).toBe('output_limit');
     // 流中途闪断错误
     expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'The' }], stopReason: 'error', errorMessage: 'Stream ended without finish_reason' }))?.kind).toBe('transient_error');
     expect(isRetryableStreamError('Anthropic stream ended before message_stop')).toBe(true);
@@ -555,5 +777,46 @@ describe('9. 模型早停（仅吐少量思考/空内容）与流中途断连分
     expect(classifyPrematureStop(mkMsg({ content: [{ type: 'toolCall', id: 'tc1', name: 'read_file', arguments: { path: 'a.ts' } }], stopReason: 'toolUse' }))).toBeNull();
     expect(classifyPrematureStop(mkMsg({ content: [{ type: 'thinking', thinking: 'The' }], stopReason: 'aborted' }))).toBeNull();
     expect(classifyPrematureStop(mkMsg({ content: [], stopReason: 'error', errorMessage: '401 invalid_api_key' }))).toBeNull();
+  });
+
+  it('思考耗尽输出后降档，保留已经完成的工具结果，下一轮恢复原档位', async () => {
+    const store = new Store(':memory:');
+    const model = { api: 'openai-completions', provider: 'fixture', id: 'fixture', name: 'fixture', reasoning: true, input: ['text'], contextWindow: 128_000, maxTokens: 16_000 } as Model<'openai-completions'>;
+    const requests: { reasoning?: string; context: string }[] = [];
+    const replies = [
+      mkMsg({ content: [{ type: 'toolCall', id: 'todo-1', name: 'todo_write', arguments: { todos: [{ text: '核对数据', status: 'pending' }] } }], stopReason: 'toolUse' }),
+      mkMsg({ content: [{ type: 'thinking', thinking: '第一次思考超限' }], stopReason: 'length' }),
+      mkMsg({ content: [{ type: 'thinking', thinking: '第二次思考超限' }], stopReason: 'length' }),
+      mkMsg({ content: [{ type: 'text', text: '已核对' }] }),
+      mkMsg({ content: [{ type: 'text', text: '下一轮' }] }),
+    ];
+    const gateway = {
+      apiKey: () => undefined, resolveRef: () => model, clampThinking: () => 'high', thinkingLevels: () => ['off', 'low', 'high'], record() {},
+      streamFn(_model: unknown, context: unknown, options?: { reasoning?: string }) {
+        requests.push({ reasoning: options?.reasoning, context: JSON.stringify(context) });
+        const message = replies.shift()! as AssistantMessage;
+        const stream = createAssistantMessageEventStream();
+        stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'done', reason: message.stopReason as 'toolUse' | 'length' | 'stop', message });
+        return stream;
+      },
+    };
+    try {
+      const session = store.createSession('kaze', 'fixture');
+      const runtime = new Runtime({
+        store, gateway, config: { get: () => ({ thinking: 'high' }) },
+        notes: {}, journal: {}, approvals: {}, memory: { agent: 'Kaze', snapshot: () => null },
+      } as unknown as RuntimeDeps);
+      const events: ChatEvent[] = [];
+      await runtime.chat(session.id, '核对数据', (event) => events.push(event), { hidden: true });
+      await runtime.chat(session.id, '下一步', () => {}, { hidden: true });
+
+      expect(requests.map((request) => request.reasoning)).toEqual(['high', 'high', 'low', undefined, 'high']);
+      expect(events.filter((event) => event.type === 'tool' && event.state === 'start')).toHaveLength(1);
+      expect(events.filter((event) => event.type === 'retry')).toHaveLength(2);
+      expect(events.some((event) => event.type === 'error')).toBe(false);
+      expect(requests[3].context).toContain('"role":"toolResult"');
+      expect(requests[3].context).not.toContain('思考超限');
+    } finally { store.db.close(); }
   });
 });
