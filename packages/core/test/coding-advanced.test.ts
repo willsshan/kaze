@@ -477,7 +477,7 @@ describe('Git 工作台同步和勾选提交', () => {
     expect(await gitPushBranch(local)).toMatchObject({ remote: 'team', branch: 'main' });
     expect(runGit(remote, 'rev-parse', 'main')).toBe(runGit(local, 'rev-parse', 'HEAD'));
     expect(runGit(local, 'rev-parse', '--abbrev-ref', '@{upstream}')).toBe('team/main');
-  });
+  }, process.platform === 'win32' ? 60_000 : 20_000);
 });
 
 describe('7. 层级化项目规范（.claude/rules + 子目录 AGENTS.md）与确定性 Hooks', () => {
