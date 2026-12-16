@@ -1,6 +1,6 @@
 # Contributing to Kaze
 
-Thanks for your interest! Issues and pull requests are welcome, in English or Chinese.
+Thanks for your interest! Issues and pull requests are welcome, in English or Chinese. By participating, you are expected to uphold our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Before you start
 
