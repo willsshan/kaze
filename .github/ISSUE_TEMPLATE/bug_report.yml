@@ -1,0 +1,39 @@
+name: Bug report
+description: Something in Kaze doesn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Thanks for reporting! Please don't paste API keys, passwords or private notes."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Kaze version
+      description: Shown in Settings → About & updates (for example 0.0.47)
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple silicon)
+        - Windows 11
+        - Windows 10
+        - Other / built from source
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or logs
+      description: Optional. Drag screenshots in here.
+    validations:
+      required: false

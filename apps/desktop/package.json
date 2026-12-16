@@ -2,6 +2,13 @@
   "name": "@kaze/desktop",
   "version": "0.0.47",
   "private": true,
+  "license": "MIT",
+  "author": "Jayton (willsshan)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/willsshan/kaze.git",
+    "directory": "apps/desktop"
+  },
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
@@ -40,6 +47,7 @@
   "build": {
     "appId": "app.kaze.desktop",
     "productName": "Kaze",
+    "copyright": "Copyright © 2026 Jayton (willsshan)",
     "directories": {
       "output": "release"
     },

@@ -147,4 +147,6 @@ The core runs in an Electron utilityProcess, listens only on `127.0.0.1` and req
 
 ## License
 
-To be decided.
+Kaze is released under the [MIT License](LICENSE) © Jayton (willsshan).
+
+The bundled skill presets are adapted from [affaan-m/ECC](https://github.com/affaan-m/ECC) (MIT); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full notice.

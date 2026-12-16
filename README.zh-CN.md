@@ -145,4 +145,6 @@ Core 跑在 Electron 的 utilityProcess 里，只监听 `127.0.0.1` 并要求令
 
 ## 许可
 
-开源协议待定。
+Kaze 以 [MIT License](LICENSE) 开源 © Jayton (willsshan)。
+
+内置技能库改编自 [affaan-m/ECC](https://github.com/affaan-m/ECC)（MIT），完整声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
