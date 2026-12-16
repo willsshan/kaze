@@ -15,8 +15,8 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "dist": "electron-vite build && electron-builder --mac dmg --arm64",
-    "dist:win": "electron-vite build && electron-builder --win nsis --x64",
+    "dist": "electron-vite build && electron-builder --mac dmg --arm64 --publish never",
+    "dist:win": "electron-vite build && electron-builder --win nsis --x64 --publish never",
     "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
