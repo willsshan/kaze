@@ -5,8 +5,10 @@ import { Diff } from './pages.tsx';
 import { Masked, ServerIcon } from './servers.tsx';
 import { SqlBlock } from './databases.tsx';
 import { BrowserCard, HtmlCard } from './rich.tsx';
-import { PatchCard, PrCard, QuestionHistoryCard } from './coding.tsx';
+import { QuestionHistoryCard } from './question-history.tsx';
+import { PatchCard, PrCard } from './coding.tsx';
 import { isMac } from './platform.ts';
+import { usePopover } from './interaction.ts';
 
 // 在文件夹里干活：审批方式选择、执行过的命令、改过的文件（能查看、撤销）、改文件和执行命令的确认弹窗。数据库上执行的 SQL 见 databases.tsx。
 
@@ -34,20 +36,11 @@ function ShieldIcon({ mode }: { mode: ApprovalMode }) {
 export function ApprovalPicker({ mode, disabled, local, onChange }: { mode: ApprovalMode; disabled?: boolean; local?: boolean; onChange: (m: ApprovalMode) => void }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
-    document.addEventListener('mousedown', outside);
-    document.addEventListener('keydown', esc);
-    return () => {
-      document.removeEventListener('mousedown', outside);
-      document.removeEventListener('keydown', esc);
-    };
-  }, [open]);
+  usePopover(open, ref, '.ap-pop', () => setOpen(false));
+  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
   return (
     <div className="ap" ref={ref}>
-      <button className={`ap-pill ${mode}`} disabled={disabled} title={`${local ? '本机审批' : '审批方式'}：${APPROVAL[mode].label}`} onClick={() => setOpen(!open)}>
+      <button className={`ap-pill ${mode}`} disabled={disabled} aria-expanded={open} aria-haspopup="dialog" title={`${local ? '本机审批' : '审批方式'}：${APPROVAL[mode].label}`} onClick={() => setOpen(!open)}>
         <ShieldIcon mode={mode} />
         <span>{local && '本机 · '}{APPROVAL[mode].label}</span>
         <svg className="mp-caret" width="10" height="10" viewBox="0 0 10 10"><path d="M2 6.5 5 3.5 8 6.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
@@ -346,7 +339,7 @@ export function ActivityList({ items, changes, onView, onRevert, onPreviewFile, 
                       : a.kind === 'patch'
                         ? <PatchCard key={a.id} a={a} changes={changes} onView={onView} onRevert={onRevert} onPreview={onPreviewFile} />
                         : a.kind === 'question'
-                          ? <QuestionHistoryCard key={a.id} a={a} />
+                          ? <QuestionHistoryCard key={a.id} items={a.items} skipped={a.skipped} />
                           : a.kind === 'pr'
                             ? <PrCard key={a.id} a={a} />
                             : <FileRow key={a.id} a={a} change={changes.get(a.changeId)} onView={() => onView(a.changeId)} onRevert={() => onRevert(a.changeId)} onPreview={onPreviewFile} />)}

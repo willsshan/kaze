@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Updater } from './updater.ts';
+import type { Ui } from '../preload/index.ts';
 
 type Connection = { port: number; token: string };
 
@@ -47,15 +48,20 @@ const THEMES = {
   celadon: { light: ['#eef2ee', '#2c3833'], dark: ['#161c1a', '#e0e8e3'] },
   indigo: { light: ['#eff1f6', '#282d3c'], dark: ['#15182a', '#e1e4f0'] },
   ink: { light: ['#f4f4f2', '#242424'], dark: ['#141414', '#e8e8e5'] },
+  sora: { light: ['#a6d8ff', '#2a2c55'], dark: ['#0b0c29', '#eceeff'] },
+  prism: { light: ['#f4f7fb', '#1d2536'], dark: ['#0e0e11', '#edeef5'] },
 } as const;
-type Ui = { theme: keyof typeof THEMES; mode: 'system' | 'light' | 'dark' };
 const uiFile = join(kazeDir, 'ui.json');
 function readUi(): Ui {
   try {
     const raw = JSON.parse(readFileSync(uiFile, 'utf-8')) as Partial<Ui>;
-    return { theme: raw.theme && raw.theme in THEMES ? raw.theme : 'paper', mode: raw.mode === 'light' || raw.mode === 'dark' ? raw.mode : 'system' };
+    return {
+      theme: raw.theme && Object.hasOwn(THEMES, raw.theme) ? raw.theme : 'paper',
+      mode: raw.mode === 'light' || raw.mode === 'dark' ? raw.mode : 'system',
+      motion: raw.motion === 'mid' || raw.motion === 'low' ? raw.motion : 'high',
+    };
   } catch {
-    return { theme: 'paper', mode: 'system' };
+    return { theme: 'paper', mode: 'system', motion: 'high' };
   }
 }
 let ui = readUi();
@@ -475,7 +481,11 @@ if (!app.requestSingleInstanceLock()) {
   // 页面一打开就要知道主题（同步取，免得先闪一下默认配色）
   ipcMain.on('ui:get', (e) => { e.returnValue = isAppUrl(e.senderFrame?.url ?? '') ? ui : null; });
   handle('ui:set', (_e, patch: Partial<Ui>) => {
-    ui = { theme: patch.theme && patch.theme in THEMES ? patch.theme : ui.theme, mode: patch.mode === 'system' || patch.mode === 'light' || patch.mode === 'dark' ? patch.mode : ui.mode };
+    ui = {
+      theme: patch.theme && Object.hasOwn(THEMES, patch.theme) ? patch.theme : ui.theme,
+      mode: patch.mode === 'system' || patch.mode === 'light' || patch.mode === 'dark' ? patch.mode : ui.mode,
+      motion: patch.motion === 'high' || patch.motion === 'mid' || patch.motion === 'low' ? patch.motion : ui.motion,
+    };
     writeFileSync(uiFile, JSON.stringify(ui, null, 2));
     nativeTheme.themeSource = ui.mode;
     applyUi();

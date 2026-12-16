@@ -76,6 +76,17 @@ declare module '@earendil-works/pi-agent-core' {
   }
 }
 
+type TurnUsage = {
+  input: number; cacheRead: number; output: number; costUsd: number;
+  /** 最近一次有效调用占用的上下文。工具往返时不能像计费用量一样累加。 */
+  lastCallTokens?: number;
+};
+
+function callUsage(u: AssistantMessage['usage']): TurnUsage {
+  const total = u.input + u.cacheRead + (u.cacheWrite ?? 0) + u.output;
+  return { input: u.input, cacheRead: u.cacheRead, output: u.output, costUsd: u.cost.total, lastCallTokens: total || undefined };
+}
+
 export type ChatEvent = { turnKey?: string } & (
   | { type: 'delta'; text: string }
   | { type: 'thinking'; text: string }
@@ -95,7 +106,7 @@ export type ChatEvent = { turnKey?: string } & (
   /** 模型输出异常中断或返回空内容时自动重试（resetStep=true 表示丢弃刚才残缺的半截思考/文字） */
   | { type: 'retry'; attempt: number; max: number; reason: string; resetStep?: boolean }
   | ({ type: 'verification' } & Verification)
-  | { type: 'usage'; input: number; cacheRead: number; output: number; costUsd: number }
+  | ({ type: 'usage' } & TurnUsage)
   /** 长对话压缩：开始 / 结束（ok=false 表示没压成，照常继续） */
   | { type: 'compact'; state: 'start' | 'end'; ok?: boolean }
   /** 当前模型看不了图：model 正在替它看 count 张图 */
@@ -148,7 +159,7 @@ export type DisplayMessage = {
   tools?: string[];
   parts?: TurnPart[];
   activity?: Activity[];
-  usage?: { input: number; cacheRead: number; output: number; costUsd: number };
+  usage?: TurnUsage;
 };
 
 /** persisted：Agent 消息里已落库的条数；dbSeq：库里下一条消息的序号。 */
@@ -656,7 +667,7 @@ export class Runtime {
       } else if (e.type === 'message_end' && e.message.role === 'assistant') {
         const m = e.message as AssistantMessage;
         this.gateway.record(m, purpose, 'kaze-main', sessionId);
-        emit({ type: 'usage', input: m.usage.input, cacheRead: m.usage.cacheRead, output: m.usage.output, costUsd: m.usage.cost.total });
+        emit({ type: 'usage', ...callUsage(m.usage) });
       }
     });
     try {
@@ -1184,7 +1195,7 @@ export class Runtime {
         const a = m as AssistantMessage;
         const text = textOf(a.content);
         const thinking = a.content.flatMap((c) => (c.type === 'thinking' && c.thinking ? [c.thinking] : [])).join('\n\n');
-        const usage = { input: a.usage.input, cacheRead: a.usage.cacheRead, output: a.usage.output, costUsd: a.usage.cost.total };
+        const usage = callUsage(a.usage);
         const parts: TurnPart[] = [];
         for (const c of a.content) {
           if (c.type === 'text' && c.text) parts.push({ kind: 'text', text: c.text });
@@ -1271,8 +1282,8 @@ function addActivity(list: Activity[] | undefined, a: Activity): Activity[] {
   return i >= 0 ? items.map((x, j) => (j === i ? a : x)) : [...items, a];
 }
 
-function sumUsage(a: NonNullable<DisplayMessage['usage']>, b: NonNullable<DisplayMessage['usage']>) {
-  return { input: a.input + b.input, cacheRead: a.cacheRead + b.cacheRead, output: a.output + b.output, costUsd: a.costUsd + b.costUsd };
+function sumUsage(a: TurnUsage, b: TurnUsage): TurnUsage {
+  return { input: a.input + b.input, cacheRead: a.cacheRead + b.cacheRead, output: a.output + b.output, costUsd: a.costUsd + b.costUsd, lastCallTokens: b.lastCallTokens ?? a.lastCallTokens };
 }
 
 /** 判断模型错误是否属于流中途网络/网关瞬时抖动（适合自动重试） */

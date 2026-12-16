@@ -24,8 +24,9 @@ function ToolRow({ part, onOpenFile }: { part: ToolPart; onOpenFile?: (path: str
   );
 }
 
-export function AssistantContent({ turn, renderText, ...activityProps }: Omit<ComponentProps<typeof ActivityList>, 'items'> & {
+export function AssistantContent({ turn, pendingQuestion, renderText, ...activityProps }: Omit<ComponentProps<typeof ActivityList>, 'items'> & {
   turn: Turn;
+  pendingQuestion?: boolean;
   renderText: (text: string) => ReactNode;
 }) {
   const activities = turn.activity ?? [];
@@ -49,6 +50,7 @@ export function AssistantContent({ turn, renderText, ...activityProps }: Omit<Co
         if (part.kind === 'tool') {
           const activity = byId.get(part.id);
           if (activity) return <ActivityList key={part.id} items={[activity]} {...activityProps} />;
+          if (pendingQuestion && part.name === 'ask_user' && part.status === 'running') return null;
           if (part.name === 'todo_write' && part.status === 'done') return null;
           return <ToolRow key={part.id} part={part} onOpenFile={activityProps.onPreviewFile} />;
         }

@@ -167,7 +167,8 @@ export const api = {
   forkSession: (id: string, beforeSeq?: number) => json<{ session: Session; draftText: string }>(`/sessions/${id}/fork`, { method: 'POST', body: JSON.stringify({ ...(beforeSeq != null ? { beforeSeq } : {}) }) }),
   workspaceFiles: (id: string, q = '', limit = 20) => json<{ files: string[] }>(`/sessions/${id}/files?${new URLSearchParams({ q, limit: String(limit) })}`),
   workspaceTree: (id: string, dir = '') => json<{ dir: string; entries: TreeEntry[] }>(`/sessions/${id}/tree${dir ? `?${new URLSearchParams({ dir })}` : ''}`),
-  workspaceFilePreview: (id: string, path: string) => json<FilePreviewResult>(`/sessions/${id}/file?${new URLSearchParams({ path })}`),
+  workspaceFilePreview: (id: string, path: string, fromMarkdown = false) =>
+    json<FilePreviewResult>(`/sessions/${id}/file?${new URLSearchParams({ path, ...(fromMarkdown ? { source: 'markdown' } : {}) })}`),
   gitStatus: (id: string) => json<GitStatusInfo>(`/sessions/${id}/git`),
   gitDiff: (id: string, path?: string) => json<{ diff: string }>(`/sessions/${id}/git/diff${path ? `?${new URLSearchParams({ path })}` : ''}`),
   gitCommit: (id: string, message: string, paths?: string[]) => json<{ sha: string; branch: string | null; summary: string }>(`/sessions/${id}/git/commit`, { method: 'POST', body: JSON.stringify({ message, ...(paths ? { paths } : {}) }) }),

@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { ChatMarkdown } from './markdown.tsx';
 import type { UpdateState } from '../../preload/index.ts';
 import { isMac } from './platform.ts';
 import { RELEASES, WhatsNew, compareVersions } from './whatsnew.tsx';
@@ -66,7 +65,7 @@ export function UpdateDialog({ s, onClose }: { s: UpdateState; onClose: () => vo
         </div>
 
         <div className="update-notes answer">
-          {info.highlights ? <Markdown remarkPlugins={[remarkGfm]}>{info.highlights}</Markdown> : <p className="muted">这个版本没有写更新说明。</p>}
+          {info.highlights ? <ChatMarkdown>{info.highlights}</ChatMarkdown> : <p className="muted">这个版本没有写更新说明。</p>}
         </div>
         <button className="link update-page" onClick={() => void window.kaze.update.openPage()}>在 GitHub 上看完整说明</button>
 

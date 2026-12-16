@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { ChatMarkdown } from './markdown.tsx';
 import { isMac } from './platform.ts';
 import { api, formatTokens, type McpServerConfig, type McpStatus, type Skill, type SkillCategory, type SkillPresetView } from './api.ts';
 
@@ -341,7 +340,7 @@ function PresetPreview({ preset, installing, onClose, onInstall, onEdit }: {
           <div className="preset-trigger"><strong>什么时候用：</strong>{preset.description}</div>
         </div>
         <div className="preset-preview-body answer">
-          <Markdown remarkPlugins={[remarkGfm]}>{preset.body}</Markdown>
+          <ChatMarkdown>{preset.body}</ChatMarkdown>
         </div>
         <div className="dialog-foot">
           <span className="muted small">常驻约 {formatTokens(preset.residentTokens)} token · 调用时读全文约 {formatTokens(preset.bodyTokens)} token</span>

@@ -90,7 +90,7 @@ export function Rail({ agents, groups, currentId, view, names, settingsTip, sett
       const t = e.target as Node;
       if (!popRef.current?.contains(t) && !allBtn.current?.contains(t)) setOpen(false);
     };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); setOpen(false); allBtn.current?.focus({ preventScroll: true }); } };
     document.addEventListener('mousedown', outside);
     document.addEventListener('keydown', esc);
     return () => {

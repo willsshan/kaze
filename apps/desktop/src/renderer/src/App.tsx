@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { parseConfirmation, QuestionHistoryCard } from './question-history.tsx';
+import { ChatMarkdown } from './markdown.tsx';
 import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
+import { usePopover } from './interaction.ts';
 import { Diff, Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
 import { Extensions } from './extensions.tsx';
@@ -19,13 +20,17 @@ import { ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderNam
 import { AssistantContent } from './turn-content.tsx';
 import { BrowserApproval } from './rich.tsx';
 import { DshImportDialog } from './dsh.tsx';
-import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionDialog, ResourcePickerButton, useFileMentions } from './coding.tsx';
+import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionCard, ResourcePickerButton, useFileMentions } from './coding.tsx';
 import { FileDrawer, SessionMenu } from './files.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
 import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
 import { DB_KIND, DatabaseDialog, DbApproval, DbIcon, DbPermPicker, dbAddress } from './databases.tsx';
 import { AgentAvatar, AgentDialog, CardExportDialog, CardImportDialog } from './agents.tsx';
+import { turnFace } from './chibi.tsx';
+import { SoraApprovalFrame, SoraCompanion } from './sora.tsx';
+import { PrismCat, PrismVial } from './prism.tsx';
+import { useUi } from './theme.tsx';
 import { Rail, type RailView } from './rail.tsx';
 import { TodosPage } from './todos.tsx';
 import { GroupAvatar, GroupDialog, GroupSettings, GroupWelcome, PlanCard, RelayCard, ReviewCard, mentionHint, nameOf, stageLabel, useMentions, withMentions } from './groups.tsx';
@@ -113,6 +118,26 @@ export function App() {
   const [, setCurrencyTick] = useState(0);
   const [modelsTick, setModelsTick] = useState(0);
   const [coreError, setCoreError] = useState<string | null>(null);
+  const [compactSidebarOpen, setCompactSidebarOpen] = useState(false);
+  const compactSidebarButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!compactSidebarOpen) return;
+    const focus = requestAnimationFrame(() => document.querySelector<HTMLElement>('#chat-sidebar .new-chat')?.focus({ preventScroll: true }));
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('.sidebar .server-menu, .sidebar .dialog')) return;
+      event.preventDefault();
+      setCompactSidebarOpen(false);
+      compactSidebarButton.current?.focus();
+    };
+    const resize = () => { if (innerWidth > 980) setCompactSidebarOpen(false); };
+    window.addEventListener('keydown', keydown);
+    window.addEventListener('resize', resize);
+    return () => {
+      cancelAnimationFrame(focus);
+      window.removeEventListener('keydown', keydown);
+      window.removeEventListener('resize', resize);
+    };
+  }, [compactSidebarOpen]);
   /** null：还在判断；true：显示首次引导 */
   const [onboarding, setOnboarding] = useState<boolean | null>(null);
   // 多个 Agent：当前是哪个（记在本机，下次打开还是它），侧栏只列它的对话
@@ -326,6 +351,8 @@ export function App() {
   const refreshDatabases = useCallback(() => { void api.databases().then(setDatabases).catch(() => {}); }, []);
   useEffect(() => { refreshDatabases(); }, [refreshDatabases]);
   const [serverMenu, setServerMenu] = useState(false);
+  const serverMenuRef = useRef<HTMLDivElement>(null);
+  usePopover(serverMenu, serverMenuRef, '.server-menu', () => setServerMenu(false));
   const [addServer, setAddServer] = useState(false);
   const [addDb, setAddDb] = useState(false);
   const [dshImport, setDshImport] = useState(false);
@@ -478,14 +505,17 @@ export function App() {
         settingsTip={coreError ? '后台未连接' : notes?.path ? `后台运行中 · 已索引 ${notes.notes} 篇笔记` : '后台运行中'}
         settingsBad={!!coreError}
         todoDue={todoDue}
-        onSwitch={(id) => void switchAgent(id)}
-        onView={(v) => { setMemoryProject(null); setView(v); }}
+        onSwitch={(id) => { setCompactSidebarOpen(false); void switchAgent(id); }}
+        onView={(v) => { setCompactSidebarOpen(false); setMemoryProject(null); setView(v); }}
         onNew={() => setAgentDialog({ agent: null })}
         onEdit={(a) => setAgentDialog({ agent: a })}
         onImport={() => void importCard()}
         onNewGroup={() => setGroupDialog(true)}
       />
-      <aside className="sidebar" style={{ width: sidebarWidth }}>
+      {compactSidebarOpen && <button className="sora-sidebar-backdrop" aria-label="关闭对话列表" onClick={() => { setCompactSidebarOpen(false); compactSidebarButton.current?.focus(); }} />}
+      <aside id="chat-sidebar" className={`sidebar ${compactSidebarOpen ? 'sora-sidebar-open' : ''}`} style={{ width: sidebarWidth }} onClick={(event) => {
+        if ((event.target as Element).closest('.session-title, .new-chat')) setCompactSidebarOpen(false);
+      }}>
         <div className="drag" />
         <div className="panel-head">
           <div className="panel-head-text">
@@ -507,12 +537,12 @@ export function App() {
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /><path d="M8 7.4v3.6M6.2 9.2h3.6" strokeLinecap="round" /></svg>
           </button>
           {!group && (
-            <div className="server-menu-wrap">
-              <button className="new-folder" title="选择已保存的连接并开启专用对话" aria-expanded={serverMenu} onClick={() => setServerMenu((v) => !v)}>
+            <div className="server-menu-wrap" ref={serverMenuRef}>
+              <button className="new-folder" title="选择已保存的连接并开启专用对话" aria-expanded={serverMenu} aria-haspopup="menu" onClick={() => setServerMenu((v) => !v)}>
                 <ServerIcon size={15} />
               </button>
               {serverMenu && (
-                <div className="server-menu" role="menu" onMouseLeave={() => setServerMenu(false)}>
+                <div className="server-menu" role="menu">
                   <div className="mp-section">{servers.length ? '在哪台服务器上开新对话' : '服务器'}</div>
                   {servers.map((x) => (
                     <button key={x.id} role="menuitem" className="server-menu-item" title={address(x)} onClick={() => { setServerMenu(false); void newChat(undefined, x.id); }}>
@@ -632,6 +662,7 @@ export function App() {
         {showUpdateCard && <UpdateCard s={update!} onOpen={() => setUpdateOpen(true)} onDismiss={() => setDismissed(update!.info!.version)} />}
         {/* 正常时后台状态是设置图标上的小绿点；连不上时在这里明说 */}
         {coreError && <div className="status"><span className="dot bad" />后台未连接</div>}
+        <SoraCompanion key={current ?? 'empty'} sessionId={current} agent={group ? agents.find((a) => a.id === group.members[0]) : agent} members={group ? agents.filter((a) => group.members.includes(a.id)) : undefined} connected={!coreError} notes={notes?.path ? notes.notes : undefined} />
         <div
           className={`sidebar-resizer ${sidebarResizing ? 'dragging' : ''}`}
           role="separator"
@@ -643,6 +674,10 @@ export function App() {
         />
       </aside>
       <main className="main">
+        <div className="sora-compact-toolbar"><button ref={compactSidebarButton} aria-controls="chat-sidebar" aria-expanded={compactSidebarOpen} onClick={() => setCompactSidebarOpen((open) => !open)}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2" /><path d="M6 2.5v11" /></svg>
+          {compactSidebarOpen ? '收起对话列表' : '对话列表'}
+        </button></div>
         {/* 切到其他页面时对话保持挂载，正在生成的回复和待确认的弹窗不会丢 */}
         <div className="view" hidden={view !== 'chat'}>
             {!hasKey && (
@@ -920,6 +955,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   // 消息、是否在回答、出错、待确认的操作放在对话页外面：切走时这一轮在后台接着跑
   const { turns, busy, error, approval, question, nextUp } = useLive(sessionId);
+  const prism = useUi().theme === 'prism';
   const { setTurns, setBusy, setError, setApproval, setQuestion, setNextUp } = useMemo(() => liveSetters(sessionId), [sessionId]);
   useEffect(() => retainLive(sessionId), [sessionId]);
   // 草稿：从上次没发出去的接着写（Chat 按对话 key，换对话会重新挂载）
@@ -970,9 +1006,13 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   const [showGit, setShowGit] = useState(false);
   /** 右侧文件浏览/预览抽屉：showFiles 控制展开，previewPath 为具体预览文件路径 */
   const [showFiles, setShowFiles] = useState(false);
-  const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const [previewPath, setPreviewPath] = useState<{ path: string; markdown?: boolean } | null>(null);
   const openFilePreview = useCallback((path: string) => {
-    setPreviewPath(path);
+    setPreviewPath({ path });
+    setShowFiles(true);
+  }, []);
+  const openMarkdownPreview = useCallback((path: string) => {
+    setPreviewPath({ path, markdown: true });
     setShowFiles(true);
   }, []);
   const [steerHint, setSteerHint] = useState<string | null>(null);
@@ -1122,11 +1162,30 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     loadChanges();
   };
 
+  // 问题较多时从第一项开始看。用户正在翻历史时不移动阅读位置。
+  const followLatest = useCallback((el: HTMLDivElement) => {
+    const card = question && el.querySelector<HTMLElement>('.question-card');
+    if (card && card.offsetHeight + 64 > el.clientHeight) {
+      el.scrollTop += card.getBoundingClientRect().top - el.getBoundingClientRect().top - 12;
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [question]);
   // 跟着往下滚：滚到真正的最底下（含底部留白）。滚到最后一个元素会差一截留白，从最底下往回挪，就被当成用户往上翻了
   useEffect(() => {
     const el = listRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [turns]);
+    if (el && stick.current) followLatest(el);
+  }, [turns, followLatest]);
+  // 图片、公式和图表会异步改变消息高度；只在用户本来跟随底部时继续跟随。
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const resize = new ResizeObserver(() => {
+      if (stick.current) followLatest(el);
+    });
+    for (const child of el.children) resize.observe(child);
+    return () => resize.disconnect();
+  }, [turns.length, loaded, followLatest]);
   const onScroll = () => {
     const el = listRef.current;
     if (!el) return;
@@ -1137,13 +1196,14 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     else if (top < lastTop.current) stick.current = false;
     else if (gap < 60) stick.current = true;
     lastTop.current = top;
-    setAway(!stick.current);
+    const card = question && el.querySelector('.question-card');
+    setAway(card ? card.getBoundingClientRect().top >= el.getBoundingClientRect().bottom - 32 : !stick.current);
   };
   // 直接跳到底，不用平滑滚动：正在生成时平滑滚动的下一帧会把位置往回拉，被当成用户往上翻
   const toBottom = () => {
     stick.current = true;
     setAway(false);
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
+    if (listRef.current) followLatest(listRef.current);
   };
 
   // 搜索结果跳过来：把命中的消息序号换成列表里的气泡（连续几条助手消息合成了一个气泡），滚过去并闪一下
@@ -1261,7 +1321,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     else if (e.type === 'usage')
       patchLast((t) => {
         const u = t.usage ?? { input: 0, cacheRead: 0, output: 0, costUsd: 0 };
-        return { ...t, usage: { input: u.input + e.input, cacheRead: u.cacheRead + e.cacheRead, output: u.output + e.output, costUsd: u.costUsd + e.costUsd } };
+        return { ...t, usage: { input: u.input + e.input, cacheRead: u.cacheRead + e.cacheRead, output: u.output + e.output, costUsd: u.costUsd + e.costUsd, lastCallTokens: e.lastCallTokens ?? u.lastCallTokens } };
       });
     else if (e.type === 'error') setError(e.message);
   };
@@ -1385,6 +1445,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   const answerQuestion = async (answers: QuestionAnswers | null) => {
     if (!question) return;
     const req = question;
+    stick.current = true;
+    setAway(false);
     setQuestion(null);
     try {
       await api.answerQuestion(req.id, answers);
@@ -1432,19 +1494,6 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
 
   const tokens = detail?.usage.tokens ?? 0;
   const activeChangedFiles = new Set(changes.filter((c) => !c.reverted).map((c) => c.path)).size;
-  const isLocalPreviewHref = (href?: string): boolean => {
-    if (!href) return false;
-    if (/^(https?:|mailto:|tel:|#)/i.test(href)) return false;
-    if (href.startsWith('file://')) return true;
-    return !!detail?.workspace && !detail.workspaceMissing;
-  };
-  const decodePreviewHref = (href: string): string => {
-    try {
-      return decodeURIComponent(href);
-    } catch {
-      return href;
-    }
-  };
   return (
     <div className="chat">
       <header className="chat-header drag">
@@ -1515,6 +1564,10 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
               </button>
             )
           )}
+          {prism && !group && <PrismVial
+            model={models.find((m) => m.ref === detail?.model)}
+            used={turns.findLast((t) => t.usage?.lastCallTokens)?.usage?.lastCallTokens}
+          />}
           <SessionMenu
             isGroup={!!group}
             tokens={tokens}
@@ -1588,7 +1641,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
             />
           ) : (
             <div key={i} ref={(el) => { rowRefs.current[i] = el; }} className={`agent-row ${flash?.row === i ? `flash f${flash.n % 2}` : ''}`}>
-            <AgentAvatar agent={group ? who(t.speaker) : agent} size={26} className={t.streaming ? 'live' : ''} />
+            <AgentAvatar agent={group ? who(t.speaker) : agent} size={26} className={t.streaming ? 'live' : ''} state={turnFace(t)} />
             <div className="agent-turn">
               {group && (
                 <div className="speaker-head">
@@ -1602,29 +1655,16 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
               {t.compacting && <div className="compacting">对话比较长了，正在把前面的内容整理成摘要…</div>}
               {t.looking && <div className="compacting">{models.find((m) => m.ref === detail?.model)?.name ?? '现在的模型'} 看不了图，正在请 {t.looking} 看图、把图里的字抄下来…</div>}
               {t.retrying && <div className="compacting">{t.retrying}</div>}
-              <AssistantContent turn={t} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview} showLocalScope={!!detail?.server}
+              <AssistantContent turn={t} pendingQuestion={!!question} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview} showLocalScope={!!detail?.server}
                 onAllowWrite={detail?.server && !detail.server.missing && detail.server.perm === 'read' ? () => void changeServerPerm('ask')
                   : detail?.database && !detail.database.missing && detail.database.perm === 'read' ? () => void changeDbPerm('ask') : undefined}
-                renderText={(text) => (
-                  <Markdown
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      a: ({ href, children }) => {
-                        if (isLocalPreviewHref(href)) {
-                          const decoded = decodePreviewHref(href!);
-                          return (
-                            <button type="button" className="md-file-link" title={`在右侧直接预览 ${decoded}`} onClick={() => openFilePreview(decoded)}>
-                              {children}
-                            </button>
-                          );
-                        }
-                        return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
-                      },
-                    }}
-                  >
+                renderText={(text) => {
+                  const confirmation = parseConfirmation(text);
+                  if (confirmation) return <QuestionHistoryCard {...confirmation} />;
+                  return <ChatMarkdown streaming={!!t.streaming} onOpenFile={openMarkdownPreview}>
                     {group ? withMentions(text, members) : text}
-                  </Markdown>
-                )} />
+                  </ChatMarkdown>;
+                }} />
               {!t.streaming && !busy && !group && i === turns.length - 1 && detail?.interactionMode === 'plan' && !!t.text.trim() && (
                 <div className="plan-act-bar">
                   <span className="muted small">当前为只读规划模式，方案确认无误后可一键开始落地：</span>
@@ -1652,6 +1692,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
             </div>
           ),
         )}
+        {question && <QuestionCard key={question.id} req={question} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a) => void answerQuestion(a)} />}
         {error && <div className="error">出错了：{error}</div>}
         {/* 和上面隔开一点留白 */}
         <div />
@@ -1660,7 +1701,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         {away && (
           <button className="to-bottom" onClick={toBottom}>
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" /></svg>
-            {busy ? '回到最新' : '回到底部'}
+            {question ? '回到待确认项' : busy ? '回到最新' : '回到底部'}
           </button>
         )}
         {group && <div className="to-hint">{mentionHint(input, group, members)}</div>}
@@ -1685,6 +1726,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
             } else if (!pics.length) setError(group ? '群聊里只能拖图片进来' : '拖进来的文件找不到位置，用左下角的「+」选');
           }}
         >
+          {prism && <PrismCat state={error ? 'oops' : approval || question ? 'wait' : busy ? turnFace(turns.at(-1)) : input ? 'typing' : 'idle'} />}
           {dragging && <div className="drop-hint">{group ? '松手，把图片放进来' : '松手，把文件放进来'}</div>}
           <ImageStrip images={images} onRemove={(id) => setImages((l) => l.filter((x) => x.id !== id))} />
           <ResourceChips resources={resources} envOf={resourceEnvOf} onRemove={toggleResource} />
@@ -1811,8 +1853,10 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
           sessionId={sessionId}
           workspace={detail?.workspaceMissing ? null : detail?.workspace}
           changes={changes}
-          activePath={previewPath}
-          onSelectPath={setPreviewPath}
+          activePath={previewPath?.path ?? null}
+          fromMarkdown={previewPath?.markdown}
+          onSelectPath={(path) => setPreviewPath(path ? { path } : null)}
+          onMarkdownPath={openMarkdownPreview}
           onAttachRef={!group ? (absPath) => {
             setRefs((r) => (r.includes(absPath) ? r : [...r, absPath]));
             inputRef.current?.focus();
@@ -1822,7 +1866,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         />
       )}
       </div>
-      {approval && (approval.kind === 'server_command' || approval.kind === 'server_file'
+      {approval && <SoraApprovalFrame key={approval.id} agent={group ? who(speaking) : agent} danger={'redline' in approval && !!approval.redline} onDeny={() => void answer(false, false)}>
+        {approval.kind === 'server_command' || approval.kind === 'server_file'
         ? <ServerApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
         : approval.kind === 'db_sql'
         ? <DbApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
@@ -1830,7 +1875,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         ? <BrowserApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />
         : approval.kind === 'file_write' || approval.kind === 'command'
         ? <WorkspaceApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} folder={detail?.workspace ? folderName(detail.worktreeParent || detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
-        : <ApprovalDialog req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />)}
+        : <ApprovalDialog req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />}
+      </SoraApprovalFrame>}
       {group && showSettings && (
         <GroupSettings
           group={group}
@@ -1851,7 +1897,6 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
           }}
         />
       )}
-      {question && <QuestionDialog key={question.id} req={question} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a) => void answerQuestion(a)} />}
       {showGit && git?.isRepo && (
         <GitDialog
           sessionId={sessionId}
@@ -1889,12 +1934,13 @@ function UserTurn({ text, images, seenBy, rowRef, className, onOpenRef, envOf, o
   onOpenRef?: (path: string) => void; envOf?: (r: ResourceRef) => 'prod' | 'test' | undefined; onRewind?: () => void; onFork?: () => void;
 }) {
   const { text: body, refs, resources } = splitAttachments(text);
+  const confirmation = parseConfirmation(body);
   return (
     <div ref={rowRef} className={`user-row ${className}`}>
       <div className="user-col">
         {!!images?.length && <MessageImages urls={images} seenBy={seenBy} />}
         {(body || refs.length > 0 || resources.length > 0) && <div className="bubble find-scope">
-          {body}
+          {confirmation ? <QuestionHistoryCard {...confirmation} /> : body}
           {resources.length > 0 && <ResourceChips resources={resources} envOf={envOf} />}
           {refs.length > 0 && <RefChips refs={refs} onOpen={onOpenRef} />}
         </div>}

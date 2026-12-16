@@ -1,3 +1,4 @@
+import { Vault } from '../src/vault/vault.ts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -113,4 +114,27 @@ describe('工作区文件树浏览与直接预览（preview.ts & HTTP 路由）'
     expect(encodedBody.path).toBe('docs/工单通知 WebSocket对接文档.md');
     store.db.close();
   });
+});
+
+it('对话里的 Inbox 草稿按笔记库预览，文件树中的同名文件仍按项目预览', async () => {
+  const dir = makeTempDir();
+  const vault = Vault.init(join(dir, 'notes'));
+  const project = join(dir, 'project');
+  const path = 'Kaze/Inbox/后端开发规范-代码库总结-20261215.md';
+  mkdirSync(join(project, 'Kaze/Inbox'), { recursive: true });
+  writeFileSync(join(vault.root, path), '# 草稿');
+  writeFileSync(join(project, path), '# 项目');
+  const store = new Store(':memory:');
+  try {
+    const app = createApp({ token: 'tok', store, notes: { vault } } as never);
+    const request = (id: string, file: string, source = 'markdown') =>
+      app.request(`/sessions/${id}/file?${new URLSearchParams({ path: file, source })}`, { headers: { authorization: 'Bearer tok' } });
+    const chat = store.createSession('kaze', '普通对话');
+    const work = store.createSession('kaze', '项目对话', project);
+    for (const id of [chat.id, work.id]) {
+      expect(await (await request(id, path)).json()).toMatchObject({ kind: 'text', path, content: '# 草稿' });
+    }
+    expect(await (await request(work.id, path, '')).json()).toMatchObject({ content: '# 项目' });
+    expect((await request(chat.id, 'Kaze/Inbox/../secret.md')).status).toBe(400);
+  } finally { store.db.close(); }
 });

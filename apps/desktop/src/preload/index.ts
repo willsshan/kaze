@@ -2,8 +2,9 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { UpdateState } from '../main/updater.ts';
 
 export type CoreConnection = { port: number; token: string };
-export type Theme = 'paper' | 'celadon' | 'indigo' | 'ink';
-export type Ui = { theme: Theme; mode: 'system' | 'light' | 'dark' };
+export type Theme = 'paper' | 'celadon' | 'indigo' | 'ink' | 'sora' | 'prism';
+export type Motion = 'high' | 'mid' | 'low';
+export type Ui = { theme: Theme; mode: 'system' | 'light' | 'dark'; motion: Motion };
 
 const api = {
   core: (): Promise<CoreConnection> => ipcRenderer.invoke('core:connection'),

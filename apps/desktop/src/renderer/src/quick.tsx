@@ -1,8 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { ChatMarkdown } from './markdown.tsx';
 import { api, type ApprovalEvent, type ParsedSchedule } from './api.ts';
-import { KazeMark } from './brand.tsx';
+import { AgentAvatar } from './agents.tsx';
 import { ENTER, mod, modDown } from './platform.ts';
 
 /** 主窗口里当前选的 Agent（同一个应用共用本机存储）；找不到时 Core 当作 Kaze */
@@ -153,7 +152,7 @@ export function Quick() {
     <div className="quick-wrap">
       <div className="quick" ref={cardRef}>
         <div className="quick-input">
-          <KazeMark size={30} className={busy ? 'live' : ''} />
+          <AgentAvatar agent={null} size={30} className={busy ? 'live' : ''} state={busy ? 'think' : 'idle'} />
           <input
             ref={inputRef}
             value={input}
@@ -204,7 +203,7 @@ export function Quick() {
             )}
             <div className="answer">
               {state.text
-                ? <Markdown remarkPlugins={[remarkGfm]} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a> }}>{state.text}</Markdown>
+                ? <ChatMarkdown streaming={busy}>{state.text}</ChatMarkdown>
                 : busy && <span className="typing"><i /><i /><i /></span>}
             </div>
             {state.error && <div className="error">{state.error}</div>}

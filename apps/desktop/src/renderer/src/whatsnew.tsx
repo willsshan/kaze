@@ -1,5 +1,4 @@
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { ChatMarkdown } from './markdown.tsx';
 import changelog from '../../../../../CHANGELOG.md?raw';
 
 // 更新说明：更新后第一次打开 Kaze，弹出「这次更新了什么」（跳过了几个版本就把中间的也列出来）；
@@ -78,7 +77,7 @@ export function WhatsNew({ releases, current, all, onClose }: { releases: Releas
           {releases.map((r) => (
             <section key={r.version} className="whats-new-release">
               {(all || releases.length > 1) && <h3>{r.version}{r.version === current ? <span className="ap-tag">现在的版本</span> : null}</h3>}
-              <div className="answer"><Markdown remarkPlugins={[remarkGfm]}>{r.notes}</Markdown></div>
+              <div className="answer"><ChatMarkdown>{r.notes}</ChatMarkdown></div>
             </section>
           ))}
           {!releases.length && <p className="muted">还没有更新记录。</p>}

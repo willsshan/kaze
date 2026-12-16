@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { formatCost, type ModelInfo, type Thinking } from './api.ts';
+import { usePopover } from './interaction.ts';
 
 // 输入框左下角的模型和思考强度选择，参考 Codex：一个胶囊按钮，点开向上弹出面板，
 // 上面选模型，下面拖动滑杆调思考强度。强度越高，颜色越暖、流光越快。
@@ -57,6 +58,7 @@ export function ModelPicker({ models, model, thinking, disabled, onOpen, onChang
   const [closing, setClosing] = useState(false);
   const [flash, setFlash] = useState(0); // 每次改动让胶囊扫过一道光
   const ref = useRef<HTMLDivElement>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const current = models.find((m) => m.ref === model);
   const levels = levelsOf(current);
   const level = Math.max(0, levels.findIndex((l) => l.value === clampTo(levels, thinking)));
@@ -87,20 +89,12 @@ export function ModelPicker({ models, model, thinking, disabled, onOpen, onChang
   const multiProvider = grouped.length > 1;
 
   const close = () => {
+    if (closeTimer.current) return;
     setClosing(true);
-    setTimeout(() => { setOpen(false); setClosing(false); }, 140);
+    closeTimer.current = setTimeout(() => { setOpen(false); setClosing(false); closeTimer.current = null; }, 140);
   };
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) close(); };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
-    document.addEventListener('mousedown', outside);
-    document.addEventListener('keydown', esc);
-    return () => {
-      document.removeEventListener('mousedown', outside);
-      document.removeEventListener('keydown', esc);
-    };
-  }, [open]);
+  usePopover(open, ref, '.mp-pop', close);
+  useEffect(() => () => { if (closeTimer.current) clearTimeout(closeTimer.current); }, []);
   useEffect(() => { if (disabled && open) close(); }, [disabled, open]);
 
   const change = (m: string, t: Thinking) => {
@@ -124,6 +118,8 @@ export function ModelPicker({ models, model, thinking, disabled, onOpen, onChang
       <button
         className={`mp-pill lv${tone} ${open && !closing ? 'open' : ''}`}
         disabled={disabled}
+        aria-expanded={open && !closing}
+        aria-haspopup="dialog"
         onClick={() => {
           if (open) close();
           else {

@@ -1,12 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useDialogFocus } from './interaction.ts';
 import { KazeMark } from './brand.tsx';
+import { PrismMark } from './prism.tsx';
+import { Chibi, type ChibiState } from './chibi.tsx';
+import { useUi } from './theme.tsx';
 import { api, type Agent, type AgentTemplate, type CardPreview, type Skill } from './api.ts';
 
 // 多个 Agent：头像、新建和编辑的弹窗。切换在最左边的窄栏里（rail.tsx）。
 
 /** Kaze 自己用风纹头像；别的 Agent 是一个 emoji 放在淡色圆里 */
-export function AgentAvatar({ agent, size = 28, className = '' }: { agent: Pick<Agent, 'avatar' | 'color' | 'name'> | null | undefined; size?: number; className?: string }) {
-  if (!agent?.avatar) return <KazeMark size={size} className={className} />;
+export function AgentAvatar({ agent, size = 28, className = '', state = 'idle' }: { agent: Pick<Agent, 'avatar' | 'color' | 'name'> | null | undefined; size?: number; className?: string; state?: ChibiState }) {
+  const ui = useUi();
+  if (ui.theme === 'sora') return <Chibi agent={agent} size={size} className={className} state={state} />;
+  if (!agent?.avatar) {
+    const Mark = ui.theme === 'prism' ? PrismMark : KazeMark;
+    return <Mark size={size} className={className} />;
+  }
   const color = agent.color || 'var(--accent)';
   return (
     <span
@@ -44,6 +53,8 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
   const [allSkills, setAllSkills] = useState<Skill[]>([]);
   const [skills, setSkills] = useState<string[]>(agent?.skills ?? []);
   const [busy, setBusy] = useState(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialog, onClose, busy);
   const [error, setError] = useState<string | null>(null);
   const isKaze = !!agent?.isDefault;
 
@@ -77,8 +88,8 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
   };
 
   return (
-    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="dialog agent-dialog" role="dialog" aria-modal="true" aria-label={creating ? '新建 Agent' : `编辑「${agent.name}」`}>
+    <div className="overlay" onMouseDown={(e) => { if (!busy && e.target === e.currentTarget) onClose(); }}>
+      <div ref={dialog} className="dialog agent-dialog" role="dialog" aria-modal="true" aria-label={creating ? '新建 Agent' : `编辑「${agent.name}」`}>
         <div className="dialog-head">
           <AgentAvatar agent={isKaze ? agent : { avatar: avatar || '🙂', color, name }} size={40} />
           <div>
@@ -152,7 +163,7 @@ export function AgentDialog({ agent, templates, onSave, onDelete, onEditPersona,
             <button className="btn-danger-link" disabled={busy} onClick={() => void onDelete()}>删除这个 Agent</button>
           ) : <span />}
           <div className="dialog-actions">
-            <button className="btn-outline" onClick={onClose}>取消</button>
+            <button className="btn-outline" disabled={busy} onClick={onClose}>取消</button>
             <button className="btn-primary" disabled={busy || !name.trim()} onClick={() => void save()}>{creating ? '创建' : '保存'}</button>
           </div>
         </div>
@@ -169,11 +180,13 @@ const hasItems = (md: string) => /^\s*-\s+\S/m.test(md);
  * 「关于我」是用户自己的信息，日记是用户的生活，这两样不导出。
  */
 export function CardExportDialog({ agent, onClose }: { agent: Agent; onClose: () => void }) {
+  const dialog = useRef<HTMLDivElement>(null);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [picked, setPicked] = useState<Set<string>>(() => new Set(agent.skills ?? []));
   const [memory, setMemory] = useState<string | null>(null);
   const [withMemory, setWithMemory] = useState(false);
   const [busy, setBusy] = useState(false);
+  useDialogFocus(dialog, onClose, busy);
   const [saved, setSaved] = useState<{ path: string; skipped: string[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -205,8 +218,8 @@ export function CardExportDialog({ agent, onClose }: { agent: Agent; onClose: ()
   };
 
   return (
-    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="dialog agent-dialog" role="dialog" aria-modal="true" aria-label={`导出「${agent.name}」的角色卡`}>
+    <div className="overlay" onMouseDown={(e) => { if (!busy && e.target === e.currentTarget) onClose(); }}>
+      <div ref={dialog} className="dialog agent-dialog" role="dialog" aria-modal="true" aria-label={`导出「${agent.name}」的角色卡`}>
         <div className="dialog-head">
           <AgentAvatar agent={agent} size={40} />
           <div>
@@ -263,7 +276,7 @@ export function CardExportDialog({ agent, onClose }: { agent: Agent; onClose: ()
             <div className="dialog-foot">
               <span />
               <div className="dialog-actions">
-                <button className="btn-outline" onClick={onClose}>取消</button>
+                <button className="btn-outline" disabled={busy} onClick={onClose}>取消</button>
                 <button className="btn-primary" disabled={busy} onClick={() => void save()}>导出…</button>
               </div>
             </div>
@@ -283,6 +296,8 @@ export function CardImportDialog({ text, preview, onDone, onClose }: {
   const [picked, setPicked] = useState<Set<string>>(() => new Set(preview.skills.filter((s) => !s.exists && !s.warning).map((s) => s.name)));
   const [withMemory, setWithMemory] = useState(true);
   const [busy, setBusy] = useState(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialog, onClose, busy);
   const [error, setError] = useState<string | null>(null);
   const renamed = preview.suggestedName !== preview.name;
   const toggle = (n: string) => {
@@ -304,8 +319,8 @@ export function CardImportDialog({ text, preview, onDone, onClose }: {
   };
 
   return (
-    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="dialog agent-dialog" role="dialog" aria-modal="true" aria-label="导入角色卡">
+    <div className="overlay" onMouseDown={(e) => { if (!busy && e.target === e.currentTarget) onClose(); }}>
+      <div ref={dialog} className="dialog agent-dialog" role="dialog" aria-modal="true" aria-label="导入角色卡">
         <div className="dialog-head">
           <AgentAvatar agent={{ avatar: preview.avatar, color: preview.color, name }} size={40} />
           <div>
@@ -352,7 +367,7 @@ export function CardImportDialog({ text, preview, onDone, onClose }: {
         <div className="dialog-foot">
           <span />
           <div className="dialog-actions">
-            <button className="btn-outline" onClick={onClose}>取消</button>
+            <button className="btn-outline" disabled={busy} onClick={onClose}>取消</button>
             <button className="btn-primary" disabled={busy || !name.trim()} onClick={() => void save()}>导入</button>
           </div>
         </div>

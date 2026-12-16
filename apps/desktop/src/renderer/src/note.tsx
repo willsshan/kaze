@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { ChatMarkdown } from './markdown.tsx';
 import { api, type NoteDraft, type NoteInfo, type NoteKind } from './api.ts';
 
 // 「整理成笔记」：一点就开始写，边写边显示；写完可以换类型重写、补充要求、直接改，
@@ -169,9 +168,9 @@ export function NoteDialog({ sessionId, onClose, onSaved }: { sessionId: string;
                     <div className="note-wait"><span className="typing"><i /><i /><i /></span>正在读这次对话，理一理思路…</div>
                   )}
                   <div className="answer">
-                    <Markdown remarkPlugins={[remarkGfm]}>
+                    <ChatMarkdown streaming={writing}>
                       {phase.kind === 'ready' ? stripFront(content) : phase.kind === 'error' ? phase.text : phase.kind === 'writing' ? phase.text.replace(/^(标签|tags)\s*[:：].*$/im, '') : ''}
-                    </Markdown>
+                    </ChatMarkdown>
                     {writing && phase.text && <span className="note-caret" />}
                   </div>
                 </div>

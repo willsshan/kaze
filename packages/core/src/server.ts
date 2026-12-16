@@ -41,7 +41,7 @@ import { GroupError, isGroupId, noticePath, type GroupInfo, type GroupMode, type
 import type { GroupChat } from './group/chat.ts';
 import { BALANCE_SOURCES, fetchBalance } from './llm/balance.ts';
 import { buildCard, cardFileName, importCard, parseCard, previewCard } from './agent/card.ts';
-import { KAZE_AREA } from './vault/vault.ts';
+import { INBOX, KAZE_AREA } from './vault/vault.ts';
 import type { Servers, ServerPerm } from './ssh/servers.ts';
 import { SERVER_PERMS } from './ssh/servers.ts';
 import type { Ssh } from './ssh/ssh.ts';
@@ -436,6 +436,19 @@ export function createApp(deps: AppDeps) {
     if (!filePath) return c.json({ error: '缺少 path 参数' }, 400);
     const deny = sensitivePaths(homedir(), dataDir ? [dataDir] : []);
     try {
+      // 助手给出的 Inbox 草稿相对笔记库，即使对话绑定了另一个项目。
+      const note = filePath.replaceAll('\\', '/').replace(/^\.\//, '');
+      if (c.req.query('source') === 'markdown' && /^Kaze\/Inbox\/.+\.md$/i.test(note)) {
+        const vault = notes?.vault;
+        if (vault) {
+          const rel = INBOX + note.slice(INBOX.length);
+          if (rel.split('/').some((part) => part.startsWith('.'))) throw new VaultError('无效的收件箱笔记路径');
+          const { abs } = vault.resolve(rel);
+          if (!existsSync(abs)) throw new VaultError('笔记不存在：' + rel);
+          return c.json(await previewWorkspaceFile(vault.root, rel, deny));
+        }
+        if (!s.workspace) throw new VaultError('请先在设置中连接笔记文件夹');
+      }
       return c.json(await previewWorkspaceFile(s.workspace, filePath, deny));
     } catch (e) {
       return c.json({ error: (e as Error).message }, 400);

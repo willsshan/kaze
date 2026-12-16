@@ -35,8 +35,8 @@ export function ModeToggle({ mode, disabled, onChange }: {
   );
 }
 
-/** 结构化提问弹窗（ask_user）：支持单选/多选 + 自定义补充说明 */
-export function QuestionDialog({ req, who = 'Kaze', onAnswer }: {
+/** 对话内的结构化提问卡片（ask_user）：支持单选/多选 + 自定义补充说明 */
+export function QuestionCard({ req, who = 'Kaze', onAnswer }: {
   req: QuestionEvent;
   who?: string;
   onAnswer: (answers: QuestionAnswers | null) => void;
@@ -67,88 +67,64 @@ export function QuestionDialog({ req, who = 'Kaze', onAnswer }: {
   };
 
   return (
-    <div className="overlay">
-      <div className="dialog question-dialog" role="dialog" aria-modal="true">
-        <div className="dialog-head">
-          <div className="dialog-icon tool">
-            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="8" cy="8" r="6.2" /><path d="M6.5 6.2a1.6 1.6 0 1 1 2.2 1.48c-.45.2-.7.55-.7 1.02v.2M8 11.3v.05" /></svg>
-          </div>
-          <div>
-            <div className="dialog-title">{who} 想先和你确认几个关键选择</div>
-            <div className="muted small">确认后即按你的偏好继续推进；也可以点「跳过」由 {who} 按推荐项决定</div>
-          </div>
-        </div>
-
-        <div className="q-list">
-          {req.questions.map((q, idx) => {
-            const cur = selected[q.question] ?? [];
-            const customVal = custom[q.question] ?? '';
-            return (
-              <div key={idx} className="q-block">
-                <div className="q-title">
-                  <span>{req.questions.length > 1 ? `${idx + 1}. ` : ''}{q.question}</span>
-                  {q.multiSelect && <span className="muted small">（可多选）</span>}
-                </div>
-                <div className="q-options">
-                  {q.options.map((opt) => {
-                    const on = !customVal.trim() || q.multiSelect ? cur.includes(opt) : false;
-                    return (
-                      <button
-                        key={opt}
-                        type="button"
-                        className={`q-opt ${on ? 'on' : ''}`}
-                        onClick={() => {
-                          if (!q.multiSelect) setCustom((c) => ({ ...c, [q.question]: '' }));
-                          toggle(q.question, opt, q.multiSelect);
-                        }}
-                      >
-                        <span className="q-check">{on ? '✓' : ''}</span>
-                        <span>{opt}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-                <input
-                  className="q-custom"
-                  placeholder="其他想法或补充说明（可选）…"
-                  value={customVal}
-                  onChange={(e) => setCustom((c) => ({ ...c, [q.question]: e.target.value }))}
-                />
+    <section className="question-card" aria-label="待确认的方案">
+      <div className="q-history-head" role="status">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
+          <circle cx="8" cy="8" r="6.2" /><path d="M6.5 6.2a1.6 1.6 0 1 1 2.2 1.48c-.45.2-.7.55-.7 1.02v.2M8 11.3v.05" />
+        </svg>
+        {who} 正在等你确认
+        <span>{req.questions.length} 项选择</span>
+      </div>
+      <div className="q-list">
+        {req.questions.map((q, idx) => {
+          const cur = selected[q.question] ?? [];
+          const customVal = custom[q.question] ?? '';
+          return (
+            <div key={idx} className="q-block">
+              <div className="q-title">
+                <span>{req.questions.length > 1 ? `${idx + 1}. ` : ''}{q.question}</span>
+                {q.multiSelect && <span className="muted small">（可多选）</span>}
               </div>
-            );
-          })}
-        </div>
+              <div className="q-options">
+                {q.options.map((opt) => {
+                  const on = !customVal.trim() || q.multiSelect ? cur.includes(opt) : false;
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      aria-pressed={on}
+                      className={`q-opt ${on ? 'on' : ''}`}
+                      onClick={() => {
+                        if (!q.multiSelect) setCustom((c) => ({ ...c, [q.question]: '' }));
+                        toggle(q.question, opt, q.multiSelect);
+                      }}
+                    >
+                      <span className="q-check" aria-hidden="true">{on ? '✓' : ''}</span>
+                      <span>{opt}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                className="q-custom"
+                aria-label={`${q.question} 补充说明`}
+                placeholder="其他想法或补充说明（可选）…"
+                value={customVal}
+                onChange={(e) => setCustom((c) => ({ ...c, [q.question]: e.target.value }))}
+              />
+            </div>
+          );
+        })}
+      </div>
 
-        <div className="dialog-foot">
-          <span className="muted small">提交后将记录在本次对话中</span>
-          <div className="dialog-actions">
-            <button className="btn-outline" onClick={() => onAnswer(null)}>跳过</button>
-            <button className="btn-primary" autoFocus onClick={submit}>确认继续</button>
-          </div>
+      <div className="q-footer">
+        <span className="muted small">跳过后由 {who} 按推荐方案继续</span>
+        <div className="q-actions">
+          <button type="button" className="btn-outline small" onClick={() => onAnswer(null)}>跳过</button>
+          <button type="button" className="btn-primary small" onClick={submit}>确认继续</button>
         </div>
       </div>
-    </div>
-  );
-}
-
-/** 对话流中保留的结构化问答记录卡片 */
-export function QuestionHistoryCard({ a }: { a: Extract<Activity, { kind: 'question' }> }) {
-  return (
-    <div className="todo-card q-history">
-      <div className="todo-head">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><circle cx="8" cy="8" r="6.2" /><path d="m5.5 8.2 1.7 1.7 3.3-3.5" /></svg>
-        <b>方案确认</b>
-        {a.skipped && <span>已跳过</span>}
-      </div>
-      <ul className="todo-list">
-        {a.items.map((it, i) => (
-          <li key={i} className="completed">
-            <span className="q-hist-q muted">{it.question}：</span>
-            <span className="q-hist-a">{it.answer}</span>
-          </li>
-        ))}
-      </ul>
-    </div>
+    </section>
   );
 }
 

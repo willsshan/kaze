@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { usePopover } from './interaction.ts';
 import { CopyButton, RenameInput, formatBytes } from './bits.tsx';
 import { api, type ApprovalEvent, type Server, type ServerEnv, type ServerLog, type ServerLogin, type ServerPerm, type ServerScan, type SessionServer, type SshTarget } from './api.ts';
 import { Diff } from './pages.tsx';
@@ -617,20 +618,11 @@ export function PermPicker({ name, env, perm, base, disabled, onChange, hints = 
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
-    document.addEventListener('mousedown', outside);
-    document.addEventListener('keydown', esc);
-    return () => {
-      document.removeEventListener('mousedown', outside);
-      document.removeEventListener('keydown', esc);
-    };
-  }, [open]);
+  usePopover(open, ref, '.ap-pop', () => setOpen(false));
+  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
   return (
     <div className="ap" ref={ref}>
-      <button className={`ap-pill srv-${perm}`} disabled={disabled} title={`在 ${name} 上：${hints[perm].label}`} onClick={() => setOpen(!open)}>
+      <button className={`ap-pill srv-${perm}`} disabled={disabled} aria-expanded={open} aria-haspopup="dialog" title={`在 ${name} 上：${hints[perm].label}`} onClick={() => setOpen(!open)}>
         <PermIcon perm={perm} />
         <span>{scope && `${scope} · `}{hints[perm].label}</span>
         <svg className="mp-caret" width="10" height="10" viewBox="0 0 10 10"><path d="M2 6.5 5 3.5 8 6.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>

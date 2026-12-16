@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { FilePane } from './file-pane.tsx';
+import { ChatMarkdown } from './markdown.tsx';
 import { api, formatCost, formatTokens, type ChangeSummary, type FilePreviewResult, type TreeEntry } from './api.ts';
 import { CopyButton, formatBytes } from './bits.tsx';
 import { isMac } from './platform.ts';
+import { usePopover } from './interaction.ts';
 
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
@@ -42,21 +43,7 @@ export function SessionMenu({
   const [open, setOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!boxRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    window.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
+  usePopover(open, boxRef, '.session-menu', () => setOpen(false));
 
   return (
     <div className="session-menu-wrap" ref={boxRef}>
@@ -65,6 +52,7 @@ export function SessionMenu({
         title="更多会话操作与用量信息"
         aria-label="更多会话操作"
         aria-expanded={open}
+        aria-haspopup="menu"
         onClick={() => setOpen((v) => !v)}
       >
         <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
@@ -135,7 +123,7 @@ export function FileDrawer({
   sessionId,
   workspace,
   changes,
-  activePath,
+  activePath, fromMarkdown = false, onMarkdownPath,
   onSelectPath,
   onAttachRef,
   onViewDiff,
@@ -146,6 +134,8 @@ export function FileDrawer({
   changes: ChangeSummary[];
   /** 当前要直接预览的文件路径（可带 :start-end / #Lstart-Lend）；null 表示展示目录浏览视图 */
   activePath: string | null;
+  fromMarkdown?: boolean;
+  onMarkdownPath: (path: string) => void;
   onSelectPath: (path: string | null) => void;
   onAttachRef?: (absPath: string) => void;
   onViewDiff?: (changeId: number) => void;
@@ -205,12 +195,12 @@ export function FileDrawer({
     setLoadingFile(true);
     setFileErr(null);
     setMdRendered(true);
-    void api.workspaceFilePreview(sessionId, activePath)
+    void api.workspaceFilePreview(sessionId, activePath, fromMarkdown)
       .then((res) => { if (!cancelled) setPreview(res); })
       .catch((e: Error) => { if (!cancelled) { setPreview(null); setFileErr(e.message); } })
       .finally(() => { if (!cancelled) setLoadingFile(false); });
     return () => { cancelled = true; };
-  }, [sessionId, activePath]);
+  }, [sessionId, activePath, fromMarkdown]);
 
   // 文本文件若带行号高亮区间，自动滚动定位到起始行
   useEffect(() => {
@@ -271,7 +261,7 @@ export function FileDrawer({
   const isMarkdown = preview?.kind === 'text' && (preview.ext === '.md' || preview.ext === '.mdx');
 
   return (
-    <aside className="file-drawer" aria-label="文件浏览与预览">
+    <FilePane>
       {activePath ? (
         <>
           <div className="fd-head">
@@ -344,9 +334,9 @@ export function FileDrawer({
               </div>
             ) : isMarkdown && mdRendered ? (
               <div className="fd-md answer">
-                <Markdown remarkPlugins={[remarkGfm]} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a> }}>
+                <ChatMarkdown onOpenFile={onMarkdownPath}>
                   {preview.content}
-                </Markdown>
+                </ChatMarkdown>
                 {preview.truncated && <div className="muted small" style={{ marginTop: 12 }}>（文件较长，已截断显示前段内容）</div>}
               </div>
             ) : (
@@ -449,6 +439,6 @@ export function FileDrawer({
           )}
         </>
       )}
-    </aside>
+    </FilePane>
   );
 }

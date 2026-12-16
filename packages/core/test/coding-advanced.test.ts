@@ -582,7 +582,7 @@ describe('工程会话从引用文件到交付复验', () => {
         const stopReason = content.some((part) => part.type === 'toolCall') ? 'toolUse' : 'stop';
         const message: AssistantMessage = {
           role: 'assistant', api: model.api, provider: model.provider, model: model.id, content, stopReason,
-          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          usage: { input: requests.length, output: 1, cacheRead: 2, cacheWrite: 3, totalTokens: requests.length + 6, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
           timestamp: Date.now(),
         };
         const stream = createAssistantMessageEventStream();
@@ -617,6 +617,10 @@ describe('工程会话从引用文件到交付复验', () => {
       ]);
       expect(events.at(-1)?.type).toBe('done');
       const history = new Runtime(deps).displayMessages(session.id);
+      // 工具往返合并成一轮，窗口用量只取最后一次调用，含缓存读写。
+      expect(events.filter((e) => e.type === 'usage').at(-1)?.lastCallTokens).toBe(requests.length + 6);
+      expect(history.at(-1)?.usage?.lastCallTokens).toBe(requests.length + 6);
+      expect(history.at(-1)?.usage?.output).toBe(requests.length);
       expect(history.filter((m) => m.role === 'user').map((m) => m.text)).toEqual([userText]);
       expect(history.at(-1)?.verification?.state).toBe(result);
       expect(history.at(-1)?.text).toContain('回复 2');

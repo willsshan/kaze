@@ -1,0 +1,250 @@
+/* 棱镜 · 参考 Obsidian Prism 的 Daylight Crystal / Obsidian Dark。
+   令牌也供设置小样使用，窗口样式限于根元素，避免染到其他主题。 */
+[data-theme="prism"] {
+  --bg: #f4f7fb;
+  --surface: #e8eef6;
+  --card: #fff;
+  --text: #1d2536;
+  --muted: #586780;
+  --border: #34477924;
+  --border-strong: #30467745;
+  --accent: #5346c4;
+  --accent-hover: #4034ac;
+  --accent-soft: #6855e51a;
+  --on-accent: white;
+  --sage: #19866b;
+  --danger: #b32d50;
+  --warn: #94500c;
+  --warn-soft: #fff0d9;
+  --add-bg: #def6ec;
+  --del-bg: #ffe5eb;
+  --user-bg: #e8e9ff;
+  --mark-a: #159acb;
+  --mark-b: #7343d4;
+  --lv1: #047590;
+  --lv2: #4e56c6;
+  --lv3: #a02d99;
+  --shade: #23335d;
+  --grain: none;
+  --prism-rim: linear-gradient(112deg, #40bce8, #7784eb 31%, #ab80ec 62%, #ec96ca 88%, #ffc492);
+  --prism-edge: #fff;
+  --prism-glow: #7068dc21;
+  --prism-pane: linear-gradient(122deg, #ffffff, #f7faff 66%, #f4f1ff);
+  --prism-ray: .66;
+  --prism-spring: cubic-bezier(.23, 1.38, .38, 1);
+  --sans: -apple-system, 'Segoe UI Variable Text', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --serif: var(--sans);
+}
+@media (prefers-color-scheme: dark) {
+  [data-theme="prism"] {
+    --bg: #0e0e11;
+    --surface: #09090b;
+    --card: #19191f;
+    --text: #edeef5;
+    --muted: #a0a3b2;
+    --border: #ced7ff20;
+    --border-strong: #d2d8ff3a;
+    --accent: #b7adff;
+    --accent-hover: #d0caff;
+    --accent-soft: #a398ff22;
+    --on-accent: #14102c;
+    --sage: #58d6ac;
+    --danger: #ff859e;
+    --warn: #ffc17a;
+    --warn-soft: #38281e;
+    --add-bg: #16362f;
+    --del-bg: #42212c;
+    --user-bg: #26243a;
+    --mark-a: #63def9;
+    --mark-b: #b596ff;
+    --lv1: #62e0f2;
+    --lv2: #b2aeff;
+    --lv3: #efa0e1;
+    --shade: #000;
+    --prism-edge: #ffffff1c;
+    --prism-glow: #9072ff26;
+    --prism-pane: linear-gradient(122deg, #202129, #19191f 60%, #211e29);
+    --prism-ray: .88;
+  }
+}
+
+.theme-preview[data-theme="prism"] .tp-composer,
+:root[data-theme="prism"] :is(.composer, .quick) {
+  border: 1px solid transparent;
+  background: var(--prism-pane) padding-box, var(--prism-rim) border-box;
+}
+.theme-preview[data-theme="prism"] .tp-main {
+  background: radial-gradient(ellipse at 75% 85%, var(--prism-glow), transparent 75%);
+}
+.theme-preview[data-theme="prism"] .tp-send { background: var(--prism-rim); }
+.prism-mark { display: block; flex-shrink: 0; overflow: visible; }
+
+:root[data-theme="prism"] {
+  font-family: var(--sans);
+  & body::before { display: none; }
+  & :focus-visible:not(textarea, input) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  & .rail { background: var(--surface); }
+  & .sidebar { background: linear-gradient(165deg, var(--accent-soft) -60%, transparent 48%), var(--surface); }
+  & .rail-agent.on::before { background: var(--prism-rim); }
+  & :is(.rail-nav.active, .session.active, .new-chat, .box, .dialog, .mp-model.on) {
+    box-shadow: inset 0 1px var(--prism-edge), var(--shadow);
+  }
+  & .session.active {
+    background: linear-gradient(110deg, var(--accent-soft), transparent 140%), var(--card);
+    color: var(--text);
+    box-shadow: inset 2px 0 var(--accent), inset 0 0 0 1px var(--border);
+  }
+  & .new-row { gap: 4px; }
+  & .new-folder { width: 30px; padding-inline: 0; }
+  & .new-chat {
+    background: var(--prism-pane); color: var(--accent);
+    padding-inline: 3px; gap: 4px; white-space: nowrap;
+  }
+  & .agent-name { font-size: 19px; letter-spacing: -.02em; }
+  & .agent-kanji { margin-left: 6px; font-size: 13px; }
+  & .chat-header { background: color-mix(in srgb, var(--surface) 40%, var(--bg)); }
+  & .chat-title { font-size: 14px; }
+  & .chat-pane {
+    background: radial-gradient(ellipse 63% 32% at 53% 106%, var(--prism-glow), transparent);
+  }
+  & .welcome-mark { position: relative; animation: none; }
+  & .welcome-mark::before {
+    content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: min(1000px, 100cqi); aspect-ratio: 1000 / 380; pointer-events: none;
+    background: url('./prism-light.svg') center / contain no-repeat;
+    opacity: var(--prism-ray);
+  }
+  & .welcome { width: 100%; max-width: 780px; container-type: inline-size; }
+  & .welcome-mark > * { position: relative; }
+  & .welcome-mark .prism-mark { width: 88px; height: 88px; filter: drop-shadow(0 9px 18px #6f62fd44); }
+  & .welcome-title { font-size: clamp(21px, 4.2cqi, 30px); letter-spacing: -.025em; }
+  & .welcome-sub { max-width: 36em; }
+  & .suggestions { max-width: 100%; gap: 10px; }
+  @container (min-width: 485px) {
+    & .suggestions { display: grid; grid-template-columns: auto auto; }
+    & .suggestion { text-align: center; }
+  }
+  & .suggestion {
+    border-radius: 12px; padding: 10px 14px; background: var(--prism-pane);
+    box-shadow: inset 0 1px var(--prism-edge), 0 3px 9px color-mix(in srgb, var(--shade) 4%, transparent);
+  }
+  & .suggestion:hover { border-color: var(--mark-b); color: var(--accent); }
+  & .bubble {
+    border: 1px solid var(--border);
+    background: linear-gradient(118deg, color-mix(in srgb, var(--mark-a) 9%, var(--card)), var(--user-bg) 60%, color-mix(in srgb, var(--mark-b) 15%, var(--card)));
+    box-shadow: inset 0 1px var(--prism-edge), var(--shadow);
+  }
+  & .turn-thinking summary { color: var(--accent); }
+  & .thinking-text { background: var(--accent-soft); border-radius: 0 10px 10px 0; }
+  & :is(.md-code-card, .md-table-card) { box-shadow: inset 0 1px var(--prism-edge); }
+  & .composer-wrap { padding-top: 30px; }
+  & .composer {
+    border-radius: 21px;
+    box-shadow: inset 0 1px var(--prism-edge), var(--shadow), 0 5px 22px -5px var(--prism-glow);
+  }
+  & .composer:focus-within {
+    box-shadow: inset 0 1px var(--prism-edge), var(--shadow), 0 0 0 3px var(--accent-soft), 0 4px 38px var(--prism-glow);
+  }
+  & .composer.dropping { outline: 2px dashed var(--accent); outline-offset: 3px; }
+  & .composer textarea { caret-color: var(--accent); }
+  & .composer-bar { container-type: inline-size; flex-wrap: wrap; row-gap: 9px; }
+  & .send:not(.stop) {
+    background: linear-gradient(132deg, var(--mark-a) -40%, var(--accent) 74%, var(--mark-b));
+    box-shadow: inset 0 1px #ffffff70, 0 2px 10px var(--prism-glow);
+  }
+  & .send:disabled { opacity: .54; }
+  & .mp-pill { border-radius: 10px; box-shadow: inset 0 1px var(--prism-edge); animation: none; }
+  & .mp-pop { max-height: calc(100dvh - 150px); overflow: auto; max-width: max(235px, 100cqi - 76px); }
+  & .mp-fill {
+    background: radial-gradient(circle at 4px 2px, #fff 0 .8px, transparent 1.2px) 0 0 / 17px 7px,
+      radial-gradient(circle at 9px 4px, #fff 0 .5px, transparent 1px) 0 0 / 11px 6px, var(--lv-grad);
+  }
+  & .mp-thumb { background: linear-gradient(140deg, #fff 38%, #e3dfff 45%, #acbaff 76%, white); }
+  & :is(.rail-nav, .new-chat, .suggestion, .send) { transition: transform .32s var(--prism-spring), color .18s, background-color .18s, border-color .18s; }
+  & :is(.rail-nav, .new-chat, .send):enabled:hover { transform: translateY(-1px) scale(1.04); }
+  & :is(.rail-nav, .new-chat, .suggestion, .send):enabled:active { transform: scale(.94); }
+}
+
+/* 脱离标题栏的拖拽区，保留原生窗口的拖动与按钮行为。 */
+.prism-meter { position: relative; -webkit-app-region: no-drag; }
+.prism-trigger {
+  display: flex; align-items: center; gap: 7px; padding: 6px; border-radius: 8px;
+  color: var(--muted); font: 11px var(--mono); font-variant-numeric: tabular-nums;
+}
+.prism-trigger:is(:hover, [aria-expanded="true"]) { background: var(--accent-soft); color: var(--text); }
+.prism-vial {
+  position: relative; width: 58px; height: 12px; overflow: hidden; padding: 1px; border-radius: 12px;
+  border: 1px solid var(--border-strong); background: var(--surface);
+  box-shadow: inset 0 1px 3px #14143747, 0 1px var(--prism-edge);
+}
+.prism-liquid {
+  display: block; height: 100%; border-radius: inherit; background: linear-gradient(95deg, #4b96fa, #79ebff 38%, #a07dfa);
+  transition: width .65s cubic-bezier(.24, .84, .4, 1);
+}
+.prism-liquid[data-full="true"] { background: linear-gradient(95deg, #ffa04b, #fa6279); }
+.prism-vial::after {
+  content: ''; position: absolute; inset: 1px 2px; border-radius: inherit;
+  background: linear-gradient(#ffffff85, transparent 48%, #07092620), repeating-linear-gradient(90deg, transparent 0 9px, var(--border-strong) 9px 10px);
+}
+.prism-details {
+  position: absolute; top: calc(100% + 9px); right: 0; z-index: 24; width: 260px; padding: 16px;
+  background: var(--prism-pane); border: 1px solid var(--border-strong); box-shadow: var(--shadow-lg);
+  border-radius: 15px; font-size: 13px; line-height: 1.65;
+}
+.prism-details div { display: flex; justify-content: space-between; color: var(--muted); margin-top: 6px; }
+.prism-details b { font-variant-numeric: tabular-nums; color: var(--text); }
+.prism-details small { display: block; border-top: 1px solid var(--border); padding-top: 8px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+
+.prism-cat {
+  position: absolute; pointer-events: none; bottom: 100%; right: 24px; width: 54px;
+  filter: drop-shadow(0 0 6px var(--prism-glow));
+}
+.prism-cat .pc-tail { transform-origin: 23px 18px; }
+.prism-cat .pc-eyes { transform-origin: 50% 14px; }
+.prism-cat[data-state="idle"] .pc-signal { display: none; }
+.prism-cat[data-state="typing"] .pc-eyes { transform: translateY(1px); }
+.prism-cat[data-state="oops"] .pc-eyes { fill: #9c1951; }
+:root[data-theme="prism"][data-motion="high"] {
+  & .welcome-mark > .prism-mark { animation: prism-hover 6s ease-in-out infinite; }
+  & .pc-tail { animation: prism-tail 4s steps(4) infinite; }
+  & .pc-eyes { animation: prism-blink 5s steps(1) infinite; }
+  & .prism-mark.live { animation: prism-hover 1.8s ease-in-out infinite; }
+  & .prism-liquid { background-size: 170% 100%; animation: prism-flow 4s ease-in-out infinite alternate; }
+}
+:root[data-theme="prism"]:not([data-motion="low"]) {
+  & .prism-cat:is([data-state="work"], [data-state="typing"]) .pc-paws { animation: prism-tap .45s steps(2) infinite; }
+  & .pc-signal { animation: prism-ping 1.2s steps(3) infinite; }
+  & .prism-details { transform-origin: top right; animation: mp-open .25s var(--prism-spring); }
+}
+:root[data-theme="prism"]:not([data-motion="high"]) .mp-fill::after { animation: none; }
+:root[data-theme="prism"][data-motion="low"] {
+  & :is(.suggestion, .welcome-title, .welcome-sub, .memory-toggle, .mp-pop, .mp-pop *, .mp-pill *, .agent-row, .user-row, .quick, .prism-liquid, .rail-nav, .new-chat, .send, .composer) {
+    animation: none; transition: none;
+  }
+  & .mp-check path { stroke-dashoffset: 0; }
+  & .mp-sweep, & .mp-ripple { display: none; }
+}
+@keyframes prism-hover { 50% { transform: translateY(-5%); } }
+@keyframes prism-tail { 50% { transform: rotate(16deg); } }
+@keyframes prism-blink { 92% { transform: scaleY(.25); } 95% { transform: scaleY(1); } }
+@keyframes prism-tap { 50% { transform: translateY(-2px); } }
+@keyframes prism-ping { 50% { transform: translateY(-1px); opacity: .65; } }
+@keyframes prism-flow { to { background-position: 100% 0; } }
+
+@media (max-width: 980px) {
+  :root[data-theme="prism"] {
+    & .chat-header { padding-left: 14px; }
+    &:not(.win) .chat-header { padding-right: 14px; }
+    & :is(.messages, .composer-wrap) { padding-inline: 14px; }
+    & .prism-vial { width: 32px; }
+    & .mp-name { max-width: 105px; }
+    & .page { padding-inline: 20px; }
+  }
+}
+@media (max-height: 650px) {
+  :root[data-theme="prism"] {
+    & .welcome { gap: 6px; padding-top: 0; }
+    & .welcome-mark .prism-mark { width: 54px; height: 54px; }
+    & .suggestions { margin-top: 4px; }
+  }
+}

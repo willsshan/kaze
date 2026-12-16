@@ -1,5 +1,5 @@
 /*
- * 视觉：颜色全在这里。四套主题，每套都有浅色和深色：
+ * 基础主题，每套都有浅色和深色。晴风和棱镜分别在 sora.css 和 prism.css 中。
  *   暖纸（默认）暖纸底色 + 柿色；青瓷 灰绿底 + 青瓷绿；靛蓝 冷灰底 + 靛蓝；墨色 中性灰 + 墨黑
  * 浅色还是深色由主进程的 nativeTheme.themeSource 决定（跟随系统 / 浅色 / 深色），这里只看 prefers-color-scheme。
  * 主题写在 [data-theme] 上：根元素决定整个窗口，设置页的预览卡片也各自套一个 data-theme 显示别的主题。
@@ -1525,7 +1525,10 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .member-cell { display: inline-flex; align-items: center; gap: 10px; }
 
 /* 设置 · 外观：主题卡片，小样用各自主题的颜色画 */
-.theme-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 16px 18px; border-bottom: 1px solid var(--border); }
+.appearance { container-type: inline-size; }
+.theme-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 16px 18px; border-bottom: 1px solid var(--border); }
+@container (min-width: 990px) { .theme-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+@container (max-width: 485px) { .theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .theme-card { display: flex; flex-direction: column; gap: 3px; padding: 8px 8px 10px; border-radius: 12px; border: 1.5px solid var(--border); background: var(--bg); transition: border-color .15s, box-shadow .15s, transform .15s; min-width: 0; }
 .theme-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
 .theme-card.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
@@ -1915,9 +1918,18 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .steer-hint { color: var(--accent); }
 .plan-act-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 10px; padding: 9px 12px; border-radius: 10px; background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); }
 
-.question-dialog { width: min(560px, calc(100vw - 40px)); max-height: 86vh; overflow-y: auto; }
-.q-list { display: flex; flex-direction: column; gap: 14px; }
-.q-block { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
+.question-card {
+  flex: none; min-width: 0; border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: var(--card); border-radius: 14px; overflow-wrap: anywhere; margin-top: -12px;
+}
+.question-card .q-history-head { color: var(--accent); }
+.q-footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 0 16px 14px; }
+.q-actions { display: flex; gap: 8px; margin-left: auto; }
+.q-actions button { min-height: 32px; font-size: 13px; }
+.q-list { padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+.q-block { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.q-block + .q-block { border-top: 1px solid var(--border); padding-top: 14px; }
+.q-title .small { flex-shrink: 0; }
 .q-title { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 6px; }
 .q-options { display: flex; flex-direction: column; gap: 5px; }
 .q-opt { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); font-size: 13px; transition: border-color .15s, background .15s; }
@@ -1925,9 +1937,32 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .q-opt.on { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--accent-soft); }
 .q-check { width: 16px; height: 16px; border-radius: 4px; border: 1px solid var(--border-strong); display: inline-grid; place-items: center; font-size: 11px; color: var(--accent); flex-shrink: 0; }
 .q-opt.on .q-check { border-color: var(--accent); background: var(--card); }
-.q-custom { width: 100%; font: inherit; font-size: 12.5px; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); outline: none; }
+.q-custom { min-width: 0; width: 100%; font: inherit; font-size: 12.5px; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); outline: none; }
 .q-custom:focus { border-color: var(--accent); }
-.q-history .q-hist-a { font-weight: 500; color: var(--text); }
+/* 确认记录独立于待办列表，避免两套列表的间距、边框和完成态互相覆盖。 */
+.q-history {
+  max-width: 100%; min-width: 0; border-radius: 14px; border: 1px solid var(--border);
+  background: var(--card); color: var(--text); font: 14px/1.6 var(--sans, system-ui, sans-serif);
+  overflow-wrap: anywhere; white-space: normal; text-align: left;
+}
+.bubble.find-scope:has(> .q-history) { padding: 0; background: transparent; border: none; }
+.q-history-head {
+  display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 13px 13px 0 0;
+  border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--accent) 5%, transparent);
+  font-size: 13px; font-weight: 600;
+}
+.q-history-head svg { color: var(--accent); }
+.q-history-head span { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 400; }
+.q-history dl { margin: 0; padding: 0 16px; }
+.q-history-item { padding: 12px 0 14px; }
+.q-history-item + .q-history-item { border-top: 1px solid var(--border); }
+.q-history dt { color: color-mix(in srgb, var(--muted) 72%, var(--text)); font-size: 13px; }
+.q-history dt span { display: inline-block; margin-right: 9px; padding-right: 9px; border-right: 1px solid var(--border-strong); font-size: 12px; line-height: 1.1; }
+.q-history dd { display: flex; align-items: flex-start; gap: 7px; margin: 6px 0 0; font-weight: 600; }
+.q-history dd svg { flex: none; margin-top: 4px; color: color-mix(in srgb, var(--sage) 80%, var(--text)); }
+.q-history dd span { min-width: 0; white-space: pre-wrap; }
+.q-history dd small { flex: none; margin-top: 2px; padding: 0 7px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 11px; line-height: 19px; font-weight: 500; }
+.q-history dd.unselected { color: var(--muted); font-weight: 400; }
 
 .file-mention-pop { width: 340px; max-height: 300px; overflow-y: auto; }
 .mention-section { padding: 4px 8px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
@@ -2119,8 +2154,18 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .md-file-link { display: inline; padding: 0; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; font: inherit; }
 .md-file-link:hover { opacity: .8; }
 
-.file-drawer { width: min(480px, 46%); min-width: 300px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--border); background: var(--surface); }
-.fd-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--card); min-height: 46px; }
+.chat-main:has(.file-drawer) { position: relative; }
+.chat-main:has(.file-drawer) .composer-bar { flex-wrap: wrap; }
+.file-drawer { position: relative; min-width: 0; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--border); background: var(--surface); }
+.file-drawer.compact { position: absolute; inset: 0 0 0 auto; z-index: 16; box-shadow: var(--shadow-lg); }
+.fd-resizer { position: absolute; inset: 0 auto 0 -6px; width: 11px; z-index: 2; cursor: col-resize; touch-action: none; user-select: none; -webkit-app-region: no-drag; }
+.fd-resizer::before, .fd-resizer::after { content: ''; position: absolute; border-radius: 3px; }
+.fd-resizer::before { inset: 0 4px; transition: background .15s; }
+.fd-resizer::after { top: 50%; left: 3px; width: 5px; height: 36px; transform: translateY(-50%); background: color-mix(in srgb, var(--muted) 50%, var(--card)); }
+.fd-resizer:is(:hover, :focus-visible, .dragging)::before { background: var(--accent-soft); }
+.fd-resizer:is(:hover, :focus-visible, .dragging)::after { background: var(--accent); }
+.chat-main:has(.fd-resizer.dragging) { user-select: none; cursor: col-resize; }
+.fd-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--card); min-height: 46px; }
 .fd-title-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .fd-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fd-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
