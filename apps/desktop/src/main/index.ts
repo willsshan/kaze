@@ -471,6 +471,16 @@ if (!app.requestSingleInstanceLock()) {
   // 只打开笔记文件（.md / .txt），交给系统默认应用（比如 Obsidian、Typora）
   handle('shell:openNote', (_e, path: string) => (/\.(md|markdown|txt)$/i.test(path) ? shell.openPath(path) : '只能打开笔记文件'));
   handle('shell:openFolder', (_e, path: string) => (existsSync(path) && statSync(path).isDirectory() ? shell.openPath(path) : '只能打开文件夹'));
+  // 打开 macOS 系统设置的隐私权限页（电脑控制的辅助功能 / 屏幕录制）
+  handle('shell:openPrivacy', (_e, pane: unknown) => {
+    if (!isMac) return;
+    const urls: Record<string, string> = {
+      accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+      screen: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+    };
+    const url = typeof pane === 'string' ? urls[pane] : undefined;
+    if (url) void shell.openExternal(url);
+  });
   // 开机自动启动：提醒要 Kaze 在后台开着才能按时弹出
   handle('app:loginItem', (_e, on?: boolean) => {
     // Windows 靠启动参数区分「开机自启」和「用户自己打开」

@@ -1,7 +1,7 @@
 // 看文件、改文件、跨文件补丁、删移文件、语义类型诊断、执行命令与管理后台进程的工具：
 // 对话绑定了工作文件夹时限定在文件夹里，没绑定时用整台电脑。
 // 改文件和执行命令先过审批（由审批方式决定问不问），改过/删除/移动的文件全部记进 workspace_changes，可以一键撤销或按轮次回退。
-import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
+import { Type, type Static, type TSchema } from 'typebox';
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import { sha256, unifiedDiff } from '../vault/journal.ts';
 import type { ApprovalRequest } from '../agent/approvals.ts';
@@ -44,6 +44,9 @@ export type Activity =
       affected?: number | null; durationMs?: number }
   | { kind: 'html'; id: string; title: string; html: string; height?: number }
   | { kind: 'browser'; id: string; action: string; url: string; title?: string;
+      status: 'done' | 'failed' | 'denied'; steps?: string[]; note?: string;
+      screenshot?: string; durationMs?: number }
+  | { kind: 'computer'; id: string; action: string; backend?: 'native' | 'dsh';
       status: 'done' | 'failed' | 'denied'; steps?: string[]; note?: string;
       screenshot?: string; durationMs?: number }
   | { kind: 'process'; id: string; procId: string; command: string; cwd?: string;
@@ -97,7 +100,7 @@ function tool<P extends TSchema>(def: {
   executionMode?: 'parallel' | 'sequential';
   execute: (params: Static<P>, signal: AbortSignal | undefined, id: string, onUpdate?: AgentToolUpdateCallback<unknown>) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
-  return { ...def, executionMode: def.executionMode ?? 'sequential', execute: (id, params, signal, onUpdate) => def.execute(params, signal, id, onUpdate) };
+  return { ...def, executionMode: def.executionMode ?? 'sequential', execute: (id, params, signal, onUpdate) => def.execute(params as Static<P>, signal, id, onUpdate) };
 }
 
 /** 解析路径末尾附带的行号区间，例如 src/app.ts:20-50、src/app.ts:20 或 src/app.ts#L20-L50（避开 Windows 盘符 C:\） */

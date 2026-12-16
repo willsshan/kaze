@@ -5,7 +5,7 @@
 import { existsSync, mkdirSync, realpathSync, statfsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
+import { Type, type Static, type TSchema } from 'typebox';
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import type { ApprovalRequest } from '../agent/approvals.ts';
 import type { Verdict } from '../agent/reviewer.ts';
@@ -57,7 +57,7 @@ function tool<P extends TSchema>(def: {
   name: string; label: string; description: string; parameters: P;
   execute: (params: Static<P>, signal: AbortSignal | undefined, id: string, onUpdate?: AgentToolUpdateCallback<unknown>) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
-  return { ...def, executionMode: 'sequential', execute: (id, params, signal, onUpdate) => def.execute(params, signal, id, onUpdate) };
+  return { ...def, executionMode: 'sequential', execute: (id, params, signal, onUpdate) => def.execute(params as Static<P>, signal, id, onUpdate) };
 }
 
 const GONE = '这台服务器已经从 Kaze 里删掉了，不能再操作。告诉用户可以在「服务器」里重新添加。';

@@ -2,7 +2,7 @@
 // - browser_open：打开网页、切换/新建/关闭标签页、查看状态（打开后自动返回精简快照）
 // - browser_inspect：纯只读查看当前页面（结构树快照 / 正文文字 / 截图）
 // - browser_act：单步或多步批量交互（点击、输入、下拉、按键、滚动、等待、后退/前进/刷新、脚本），按审批档位与敏感操作分级确认
-import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
+import { Type, type Static, type TSchema } from 'typebox';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ApprovalRequest } from '../agent/approvals.ts';
 import type { Activity } from '../workspace/tools.ts';
@@ -22,7 +22,7 @@ function tool<P extends TSchema>(def: {
   name: string; label: string; description: string; parameters: P;
   execute: (params: Static<P>, signal: AbortSignal | undefined, id: string) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
-  return { ...def, executionMode: 'sequential', execute: (id, params, signal) => def.execute(params, signal, id) };
+  return { ...def, executionMode: 'sequential', execute: (id, params, signal) => def.execute(params as Static<P>, signal, id) };
 }
 
 function hostOf(url: string): string {

@@ -258,26 +258,33 @@ export class McpManager {
 }
 
 type CallResult = {
-  content?: ({ type: 'text'; text: string } | { type: 'image'; mimeType: string } | { type: 'resource'; resource: { uri: string; text?: string } } | { type: string; [k: string]: unknown })[];
+  content?: ({ type: 'text'; text: string } | { type: 'image'; data?: string; mimeType?: string } | { type: 'resource'; resource: { uri: string; text?: string } } | { type: string; [k: string]: unknown })[];
   structuredContent?: unknown;
   isError?: boolean;
 };
 
 function toResult(res: CallResult): AgentToolResult<unknown> {
   const parts: string[] = [];
+  const images: { data: string; mimeType: string }[] = [];
   for (const c of res.content ?? []) {
     if (c.type === 'text') parts.push(String((c as { text: string }).text));
-    else if (c.type === 'image') parts.push('[返回了一张图片，当前模型看不了图片]');
+    else if (c.type === 'image') {
+      const img = c as { data?: string; mimeType?: string };
+      if (img.data) images.push({ data: img.data, mimeType: img.mimeType || 'image/png' });
+      else parts.push('[返回了一张空图片]');
+    }
     else if (c.type === 'resource') {
       const r = (c as { resource: { uri: string; text?: string } }).resource;
       parts.push(r.text ? `${r.uri}\n${r.text}` : `[资源] ${r.uri}`);
     } else if (c.type === 'resource_link') parts.push(`[链接] ${String((c as { uri?: string }).uri ?? '')}`);
   }
-  if (!parts.length && res.structuredContent !== undefined) parts.push(JSON.stringify(res.structuredContent, null, 2));
-  let text = parts.join('\n\n') || '（没有返回内容）';
+  if (!parts.length && !images.length && res.structuredContent !== undefined) parts.push(JSON.stringify(res.structuredContent, null, 2));
+  let text = parts.join('\n\n');
+  if (!text && images.length) text = `返回了 ${images.length} 张图片。`;
+  if (!text) text = '（没有返回内容）';
   if (text.length > RESULT_LIMIT) text = `${text.slice(0, RESULT_LIMIT)}\n\n…（内容太长，只保留了前 ${RESULT_LIMIT} 字）`;
   if (res.isError) throw new Error(text);
-  return { content: [{ type: 'text', text }], details: null };
+  return { content: [{ type: 'text', text }, ...images.map((i) => ({ type: 'image' as const, data: i.data, mimeType: i.mimeType }))], details: null };
 }
 
 /** 模型只接受 ^[a-zA-Z0-9_-]{1,64}$ 的工具名 */

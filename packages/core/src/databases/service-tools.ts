@@ -1,4 +1,4 @@
-import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
+import { Type, type Static, type TSchema } from 'typebox';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { MASK, maskSecrets } from '../ssh/policy.ts';
 import type { Activity } from '../workspace/tools.ts';

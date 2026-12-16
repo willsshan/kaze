@@ -5,6 +5,7 @@ import { Diff } from './pages.tsx';
 import { Masked, ServerIcon } from './servers.tsx';
 import { SqlBlock } from './databases.tsx';
 import { BrowserCard, HtmlCard } from './rich.tsx';
+import { ComputerCard } from './computer.tsx';
 import { QuestionHistoryCard } from './question-history.tsx';
 import { PatchCard, PrCard } from './coding.tsx';
 import { isMac } from './platform.ts';
@@ -332,6 +333,8 @@ export function ActivityList({ items, changes, onView, onRevert, onPreviewFile, 
                 ? <HtmlCard key={a.id} a={a} />
                 : a.kind === 'browser'
                   ? <BrowserCard key={a.id} a={a} />
+                  : a.kind === 'computer'
+                    ? <ComputerCard key={a.id} a={a} />
                   : a.kind === 'process'
                     ? <ProcessCard key={a.id} a={a} />
                     : a.kind === 'subagent'

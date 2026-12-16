@@ -70,6 +70,23 @@ export const DEFAULT_SANDBOX_CONFIG: SandboxConfig = {
   enabled: true,
 };
 
+/** 电脑控制（Computer Use）后端：native 是 Kaze 自带驱动，dsh 是通过 DSH MCP 连接 */
+export type ComputerBackend = 'native' | 'dsh';
+
+export type ComputerConfig = {
+  /** 是否开启电脑控制工具（操作桌面 GUI；网页仍优先用浏览器工具） */
+  enabled: boolean;
+  backend: ComputerBackend;
+  /** DSH 可执行文件路径或命令；null 表示用 PATH 里的 dsh */
+  dshCommand: string | null;
+};
+
+export const DEFAULT_COMPUTER_CONFIG: ComputerConfig = {
+  enabled: false,
+  backend: 'native',
+  dshCommand: null,
+};
+
 export type Config = {
   models: Record<LogicalModel, ModelRef>;
   /** 笔记文件夹的绝对路径；null 表示还没连接 */
@@ -92,6 +109,8 @@ export type Config = {
   browser: BrowserConfig;
   /** OS 级命令沙箱配置 */
   sandbox: SandboxConfig;
+  /** 电脑控制（Computer Use）配置 */
+  computer: ComputerConfig;
 };
 
 export const DEFAULT_CONFIG: Config = {
@@ -110,6 +129,7 @@ export const DEFAULT_CONFIG: Config = {
   approval: 'auto',
   browser: { ...DEFAULT_BROWSER_CONFIG },
   sandbox: { ...DEFAULT_SANDBOX_CONFIG },
+  computer: { ...DEFAULT_COMPUTER_CONFIG },
 };
 
 export class ConfigStore {
@@ -125,6 +145,7 @@ export class ConfigStore {
       models: { ...DEFAULT_CONFIG.models, ...saved.models },
       browser: { ...DEFAULT_BROWSER_CONFIG, ...saved.browser },
       sandbox: { ...DEFAULT_SANDBOX_CONFIG, ...saved.sandbox },
+      computer: { ...DEFAULT_COMPUTER_CONFIG, ...saved.computer },
     };
     this.value.mcp = this.value.mcp.map((m) => mapSecrets(m, (v) => this.open(v)));
     if (existsSync(this.file)) {
@@ -145,6 +166,7 @@ export class ConfigStore {
       models: { ...this.value.models, ...patch.models },
       browser: { ...this.value.browser, ...patch.browser },
       sandbox: { ...this.value.sandbox, ...patch.sandbox },
+      computer: { ...this.value.computer, ...patch.computer },
     };
     this.save();
     return this.get();

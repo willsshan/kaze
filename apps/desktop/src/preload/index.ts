@@ -23,6 +23,8 @@ const api = {
   openCard: (): Promise<string | null> => ipcRenderer.invoke('card:open'),
   showFile: (path: string): Promise<void> => ipcRenderer.invoke('shell:showFile', path),
   openNote: (path: string): Promise<string> => ipcRenderer.invoke('shell:openNote', path),
+  /** 打开 macOS 系统设置的隐私权限页：accessibility（辅助功能）/ screen（屏幕录制） */
+  openPrivacy: (pane: 'accessibility' | 'screen'): Promise<void> => ipcRenderer.invoke('shell:openPrivacy', pane),
   openFolder: (path: string): Promise<string> => ipcRenderer.invoke('shell:openFolder', path),
   loginItem: (on?: boolean): Promise<boolean> => ipcRenderer.invoke('app:loginItem', on),
   testNotify: (): Promise<void> => ipcRenderer.invoke('app:testNotify'),

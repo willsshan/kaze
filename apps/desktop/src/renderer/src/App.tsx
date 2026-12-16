@@ -19,6 +19,7 @@ import { CopyButton, RefChips, RenameInput, ResourceChips, loadDraft, loadSent, 
 import { ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
 import { AssistantContent } from './turn-content.tsx';
 import { BrowserApproval } from './rich.tsx';
+import { ComputerApproval } from './computer.tsx';
 import { DshImportDialog } from './dsh.tsx';
 import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionCard, ResourcePickerButton, useFileMentions } from './coding.tsx';
 import { FileDrawer, SessionMenu } from './files.tsx';
@@ -1873,6 +1874,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         ? <DbApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
         : approval.kind === 'browser_action'
         ? <BrowserApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />
+        : approval.kind === 'computer_action'
+        ? <ComputerApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />
         : approval.kind === 'file_write' || approval.kind === 'command'
         ? <WorkspaceApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} folder={detail?.workspace ? folderName(detail.worktreeParent || detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
         : <ApprovalDialog req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />}

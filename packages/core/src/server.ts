@@ -50,6 +50,7 @@ import { databaseRoutes } from './databases/routes.ts';
 import type { Databases } from './databases/databases.ts';
 import type { DbClients } from './databases/client.ts';
 import type { BrowserManager } from './browser/browser.ts';
+import type { ComputerUseManager } from './computer/manager.ts';
 import { PREVIEW_CSP, PreviewStore, type ThemeVars } from './rich/preview.ts';
 import { importDshSessions, scanDshSessions } from './import/dsh.ts';
 import { TodoError, viewOf, ymd, type TodoInput, type TodoPatch, type TodoRef, type Todos } from './todos/todos.ts';
@@ -61,13 +62,14 @@ export type AppDeps = {
   servers: Servers; ssh: Ssh;
   databases: Databases; dbClients: DbClients;
   browser?: BrowserManager;
+  computer?: ComputerUseManager;
   preview?: PreviewStore;
   questions?: Questions;
   dataDir?: string;
 };
 
 export function createApp(deps: AppDeps) {
-  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients, browser, questions, dataDir } = deps;
+  const { token, store, runtime, config, notes, journal, approvals, memory, background, gateway, skills, mcp, scheduler, todos, changes, agents, groups, groupChat, servers, ssh, databases, dbClients, browser, computer, questions, dataDir } = deps;
   const preview = deps.preview ?? new PreviewStore();
   /** 工作区文件列表 5 秒短缓存，保证输入框敲 @ 模糊补全在毫秒级返回 */
   const fileIndexCache = new Map<string, { at: number; files: string[] }>();
@@ -123,6 +125,21 @@ export function createApp(deps: AppDeps) {
   app.post('/browser/close', async (c) => {
     await browser?.close();
     return c.json({ ok: true });
+  });
+
+  app.get('/computer/status', async (c) => {
+    if (!computer) {
+      return c.json({
+        enabled: false, backend: 'native', ready: false, platform: process.platform,
+        native: { supported: false, accessibility: null, screen: null, note: '电脑控制模块未初始化' },
+        dsh: { state: 'off', command: null, tools: [] },
+      });
+    }
+    return c.json(await computer.status());
+  });
+  app.post('/computer/test', async (c) => {
+    if (!computer) return c.json({ ok: false, detail: '电脑控制模块未初始化' });
+    return c.json(await computer.test());
   });
 
   // ---------- 一键导入 DSH（DeepSeek Harness）会话 ----------
@@ -784,6 +801,10 @@ export function createApp(deps: AppDeps) {
     const updated = config.update(nextPatch);
     if (patch.browser !== undefined) {
       await browser?.close();
+      runtime.invalidate();
+    }
+    if (patch.computer !== undefined) {
+      void computer?.refresh();
       runtime.invalidate();
     }
     if (patch.sandbox !== undefined || patch.models !== undefined || patch.thinking !== undefined) {

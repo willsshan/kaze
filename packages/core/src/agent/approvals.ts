@@ -44,7 +44,12 @@ export type ApprovalRequest =
    * redline：红线的原因，要用户输入数据库名才执行
    */
   | { kind: 'db_sql'; database: string; databaseName: string; env: ServerEnv; dbKind: DbKind; sql: string; op: string; reason: string; effect?: string; impact?: string;
-      affected: number | null; sample?: { columns: string[]; rows: (string | null)[][]; total: number; truncated: boolean }; dryRun?: string; redline?: string };
+      affected: number | null; sample?: { columns: string[]; rows: (string | null)[][]; total: number; truncated: boolean }; dryRun?: string; redline?: string }
+  /**
+   * 在电脑桌面上操作鼠标键盘（点击、输入、按键、切换窗口）。
+   * sensitive 为 true（输入文字、按键）时，即使「替我审批」也要问用户且不记住。
+   */
+  | { kind: 'computer_action'; action: string; detail: string; path: string; sensitive?: boolean; why?: string; backend?: 'native' | 'dsh' };
 
 /**
  * 审批方式：ask 每次问我（只有读不问）；
@@ -67,6 +72,7 @@ export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean
     case 'command': return mode === 'ask' || !isSafeCommand(req.command);
     case 'fetch_url': return true;
     case 'browser_action': return mode === 'ask' || !!req.sensitive;
+    case 'computer_action': return mode === 'ask' || !!req.sensitive;
   }
   return true;
 }
@@ -78,6 +84,7 @@ function rememberKey(req: ApprovalRequest): string | null {
     case 'mcp_tool':
     case 'fetch_url': return `${req.kind}:${req.path}`;
     case 'browser_action': return req.sensitive ? null : `${req.kind}:${req.path}`;
+    case 'computer_action': return req.sensitive ? null : `${req.kind}:${req.path}`;
     case 'file_write': return req.outside ? `file_write:${req.path}` : 'file_write:*';
     case 'command': return /[;&|<>`$\n\r]/.test(req.command) ? null : `command:${commandPrefix(req.command)}`;
     // 红线、连着好几步的命令、改服务器上的文件，每次都问
@@ -112,7 +119,8 @@ export function taskGrant(req: ApprovalRequest, dir: string | null = null): Omit
     case 'edit_note': return { key: rememberKey(req)!, what: '改笔记', target: req.path };
     case 'file_write': return { key: rememberKey(req)!, what: '改文件', target: req.outside ? req.path : '工作文件夹里的文件' };
     case 'server_command':
-    case 'server_file': return null;
+    case 'server_file':
+    case 'computer_action': return null;
     // 数据库按整条 SQL 原文记；红线不能提前允许
     case 'db_sql': return req.redline || req.dbKind === 'redis' || req.dbKind === 'kafka' ? null : { key: `db_sql:${req.database}\n${req.sql.trim()}`, what: '在数据库上执行', target: req.sql.trim(), where: req.databaseName };
   }

@@ -2,7 +2,7 @@
 // 每条 SQL 先过 sql.ts 的规则：只看的直接执行（放在只读事务里）；会改数据的按这个数据库的权限拦下、替你批准或问你，
 // 问之前先试跑，告诉用户会改几行、改到的是哪几行；红线要用户输入数据库名。
 // 所有操作记进这个数据库的操作记录；结果里像密码、密钥的内容先打码再给模型看。
-import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
+import { Type, type Static, type TSchema } from 'typebox';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ApprovalRequest } from '../agent/approvals.ts';
 import { MASK, maskSecrets } from '../ssh/policy.ts';
@@ -47,7 +47,7 @@ function tool<P extends TSchema>(def: {
   name: string; label: string; description: string; parameters: P;
   execute: (params: Static<P>, signal: AbortSignal | undefined, id: string) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
-  return { ...def, executionMode: 'sequential', execute: (id, params, signal) => def.execute(params, signal, id) };
+  return { ...def, executionMode: 'sequential', execute: (id, params, signal) => def.execute(params as Static<P>, signal, id) };
 }
 
 const DENIED = '用户没有同意，这条 SQL 没有执行。停下来告诉用户你本来打算做什么，不要换别的写法绕过去。';

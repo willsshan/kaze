@@ -43,6 +43,8 @@ import { databaseTools, type DbToolContext } from '../databases/tools.ts';
 import { serviceTools } from '../databases/service-tools.ts';
 import type { BrowserManager } from '../browser/browser.ts';
 import { browserTools } from '../browser/tools.ts';
+import type { ComputerUseManager } from '../computer/manager.ts';
+import { pruneOldComputerScreenshots } from '../computer/prune.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
 
 /** 只读模式保留的查询/阅读工具（群聊组长规划、独立验收与单会话只读子 Agent 用，物理隔绝写文件和改状态操作） */
@@ -234,6 +236,8 @@ export type RuntimeDeps = {
   databases?: Databases; dbClients?: DbClients;
   /** 轻量浏览器（Browser Use） */
   browser?: BrowserManager;
+  /** 电脑控制（Computer Use）：原生驱动或 DSH MCP */
+  computer?: ComputerUseManager;
   /** 后台常驻进程管理器 */
   processes?: ProcessManager;
   /** 跨文件语义类型诊断管理器 */
@@ -364,6 +368,7 @@ export class Runtime {
     // 用户加了服务器：普通/项目对话里也能按名字指定操作；连着服务器的对话只操作它；连着数据库的对话不混用服务器
     const availableServers = session?.server ? (server ? [server] : []) : session?.db ? [] : this.deps.servers?.list() ?? [];
     const browserOn = !!(this.deps.browser && this.deps.config.get().browser.enabled);
+    const computerToolList = this.deps.computer ? this.deps.computer.tools({ confirm }) : [];
     const spillDir = this.deps.dataDir ? join(this.deps.dataDir, 'command-logs') : undefined;
     const sandboxOpts = workspace && !workspace.computer && this.deps.config.get().sandbox.enabled
       ? { workspaceRoot: workspace.root, denyPaths: deny }
@@ -465,12 +470,16 @@ export class Runtime {
         unattended: () => live.unattended,
       }) : [])
       .concat(browserOn && this.deps.browser ? browserTools({ browser: this.deps.browser, confirm }) : [])
+      .concat(computerToolList)
       .concat(this.deps.mcp?.agentTools(confirm) ?? []);
+    const computerToolNames = new Set(computerToolList.map((t) => t.name));
+    const computerReadOnly = this.deps.computer?.readOnlyToolNames() ?? new Set<string>();
     const activeTools = readOnly
-      ? tools.filter((t) => READ_ONLY_TOOLS.has(t.name))
+      ? tools.filter((t) => READ_ONLY_TOOLS.has(t.name) || computerReadOnly.has(t.name))
       : planMode
-        ? tools.filter((t) => PLAN_MODE_TOOLS.has(t.name))
+        ? tools.filter((t) => PLAN_MODE_TOOLS.has(t.name) || computerReadOnly.has(t.name))
         : tools;
+    const computerUseOn = activeTools.some((t) => computerToolNames.has(t.name));
     const agent = new Agent({
       initialState: {
         messages: history,
@@ -478,6 +487,7 @@ export class Runtime {
           vaultConnected: !!this.deps.notes.vault,
           webSearch: !!webSearchKey(),
           browser: browserOn,
+          computerUse: computerUseOn,
           subagent: !readOnly,
           skills: orderedSkills,
           mcp: readOnly || planMode ? undefined : this.deps.mcp?.connectedNames(),
@@ -533,8 +543,9 @@ export class Runtime {
         }));
         const model = live.agent.state.model;
         const vision = this.deps.vision;
-        if (!vision || canSeeImages(model) || !base.some((m) => Array.isArray(m.content) && m.content.some((c) => c.type === 'image'))) return base;
-        return vision.replaceImages(base, model, sessionId, live.turn?.signal, (state, by, count) => live.emit({ type: 'vision', state, model: by, count }));
+        const pruned = pruneOldComputerScreenshots(base);
+        if (!vision || canSeeImages(model) || !pruned.some((m) => Array.isArray(m.content) && m.content.some((c) => c.type === 'image'))) return pruned;
+        return vision.replaceImages(pruned, model, sessionId, live.turn?.signal, (state, by, count) => live.emit({ type: 'vision', state, model: by, count }));
       },
       getApiKey: (provider) => this.gateway.apiKey(provider),
       sessionId,
@@ -1023,7 +1034,7 @@ export class Runtime {
         if (remote) return remote;
       }
     }
-    return this.deps.mcp?.describe(name) ?? describeTool(name, args);
+    return this.deps.computer?.describe(name, args) ?? this.deps.mcp?.describe(name) ?? describeTool(name, args);
   }
 
   private connectionTools(databases: DbInfo[], context: DbToolContext) {

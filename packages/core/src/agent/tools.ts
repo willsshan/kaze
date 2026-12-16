@@ -1,7 +1,7 @@
 // Kaze 给模型用的工具。权限按架构文档的三级划分：
 // 放行：读笔记、检索、网页搜索与抓取、写 Kaze 自己的区域；确认：改用户的笔记、地址里夹带大段内容的网页；
 // 禁止：笔记文件夹以外，以及用 write_note / edit_note 改常驻记忆和技能（每次对话都会读进提示词，只能走 memory / skill 工具）。
-import { Type, type Static, type TSchema } from '@earendil-works/pi-ai';
+import { Type, type Static, type TSchema } from 'typebox';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { NoteIndex } from '../search/note-index.ts';
 import { sha256, unifiedDiff, type Journal } from '../vault/journal.ts';
@@ -16,6 +16,7 @@ import { describeWorkspaceTool, type TodoItem } from '../workspace/tools.ts';
 import { describeServerTool } from '../ssh/tools.ts';
 import { describeDbTool } from '../databases/tools.ts';
 import { describeBrowserTool } from '../browser/tools.ts';
+import { describeComputerTool } from '../computer/tools.ts';
 import { MAX_HTML_BYTES } from '../rich/preview.ts';
 import { DEFAULT_GROUP, TodoError, dueLabel, listForModel, ymd, type TodoFilter, type TodoRepeat, type Todos } from '../todos/todos.ts';
 
@@ -60,7 +61,7 @@ function tool<P extends TSchema>(def: {
   executionMode?: 'parallel' | 'sequential';
   execute: (params: Static<P>, signal: AbortSignal | undefined, id: string) => Promise<AgentToolResult<unknown>>;
 }): AgentTool<P> {
-  return { ...def, executionMode: def.executionMode ?? 'sequential', execute: (id, params, signal) => def.execute(params, signal, id) };
+  return { ...def, executionMode: def.executionMode ?? 'sequential', execute: (id, params, signal) => def.execute(params as Static<P>, signal, id) };
 }
 
 /** 检查模型写的步骤清单：每条有内容、不重复，同一时间只有一条在做 */
@@ -772,7 +773,7 @@ export function describeTool(name: string, args: Record<string, unknown>): strin
     case 'ask_user': return '请用户确认方案选项';
     case 'spawn_subagent': return `${args?.mode === 'review' ? '子代理独立审查' : '子代理调研'}「${a('task').slice(0, 40)}」`;
     default: {
-      const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args) ?? describeDbTool(name, args) ?? describeBrowserTool(name, args);
+      const w = describeWorkspaceTool(name, args) ?? describeServerTool(name, args) ?? describeDbTool(name, args) ?? describeBrowserTool(name, args) ?? describeComputerTool(name, args);
       if (w) return w;
       const m = /^mcp__(.+?)__(.+)$/.exec(name);
       return m ? `调用 ${m[1]} 的 ${m[2]}` : name;
