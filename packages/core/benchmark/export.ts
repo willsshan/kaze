@@ -1,7 +1,6 @@
 // 导出只包含题面、初始文件、检查用例及空记录表。不会调用模型，也不加载被测产品的配置。
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { devNull } from 'node:os';
 import { execFileSync } from 'node:child_process';
 
 import { tasks, config, handler, timeout } from './catalog.ts';
@@ -21,8 +20,11 @@ const jobs = selected.map((t) => {
   const remote = join(dir, 'bare.git');
   mkdirSync(root, { recursive: true });
   writeFiles(root, initial(t));
+  // 每题独立的空配置文件，兼容 Git for Windows，且不进入被测工作树。
+  const gitConfig = join(dir, 'empty.gitconfig');
+  writeFileSync(gitConfig, '');
   const gitEnv = {
-    GIT_CEILING_DIRECTORIES: dir, GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull,
+    GIT_CEILING_DIRECTORIES: dir, GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitConfig,
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
     GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
   };

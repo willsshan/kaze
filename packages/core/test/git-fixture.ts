@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { devNull, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { onTestFinished, vi } from 'vitest';
 
@@ -12,7 +12,10 @@ export function localGit() {
   onTestFinished(() => { vi.unstubAllEnvs(); rmSync(tmp, { recursive: true, force: true }); });
   // 防止外层 git hook 的 GIT_DIR、GIT_INDEX_FILE 等将测试指向用户的仓库。
   for (const key of Object.keys(process.env)) if (/^GIT_/i.test(key)) vi.stubEnv(key, undefined);
-  vi.stubEnv('GIT_CONFIG_GLOBAL', devNull);
+  // Git for Windows 不接受 Node 的空设备路径。用工作树外的独立空文件隔离用户配置。
+  const config = join(tmp, 'empty.gitconfig');
+  writeFileSync(config, '');
+  vi.stubEnv('GIT_CONFIG_GLOBAL', config);
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
   vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
   for (const role of ['AUTHOR', 'COMMITTER']) {
