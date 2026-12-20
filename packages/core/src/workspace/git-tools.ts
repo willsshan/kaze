@@ -79,7 +79,9 @@ export function gitTools(ctx: Context): AgentTool[] {
       };
       const repo = async () => {
         const top = await run(['rev-parse', '--show-toplevel']);
-        if (top.ok) check(realpathSync(top.stdout.trim()) === realpathSync(root), '工作文件夹是其他仓库的子目录，请绑定仓库根目录。');
+        // Windows 临时目录可能使用 RUNNER~1 这样的短路径，Git 返回的则是长路径。
+        // 两端都由系统解析为最终路径，仍要求绑定的目录就是仓库根目录。
+        if (top.ok) check(realpathSync.native(top.stdout.trim()) === realpathSync.native(root), '工作文件夹是其他仓库的子目录，请绑定仓库根目录。');
         else check(!existsSync(join(root, '.git')) && /not a git repository/i.test(top.stderr), '无法确认仓库状态。');
         return top.ok;
       };
