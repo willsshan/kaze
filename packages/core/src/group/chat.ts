@@ -153,11 +153,11 @@ export class GroupChat {
           prompt,
           (e) => {
             if (e.type === 'done') return;
-            if (opts.hideDelta && (e.type === 'delta' || e.type === 'thinking')) return;
+            if (opts.hideDelta && (e.type === 'correction' || e.type === 'delta' || e.type === 'thinking')) return;
             if (e.type === 'error') error = e.message;
             emit(opts.turnKey ? { ...e, turnKey: opts.turnKey } : e);
           },
-          { hidden: true, ...(opts.readOnly ? { readOnly: true } : {}), ...(opts.images?.length ? { images: opts.images } : {}) },
+          { hidden: true, userRequest: text, ...(opts.readOnly ? { readOnly: true } : {}), ...(opts.images?.length ? { images: opts.images } : {}) },
         );
       } catch (e) {
         error = (e as Error).message;
@@ -465,6 +465,7 @@ export class GroupChat {
     this.running.set(topicId, state);
     const members = this.members(group);
     const topic = store.getSession(topicId)!;
+    const userRequest = store.loadGroupMessages(topicId).findLast((m) => m.kind === 'user')?.text ?? '';
     let relays = 0;
     try {
       while (queue.length && !state.stop) {
@@ -484,7 +485,7 @@ export class GroupChat {
             if (e.type === 'done') return;
             if (e.type === 'error') error = e.message;
             emit(e);
-          }, { hidden: true, ...(images.length ? { images } : {}) });
+          }, { hidden: true, userRequest, ...(images.length ? { images } : {}) });
         } catch (e) {
           error = (e as Error).message;
           emit({ type: 'error', message: error });

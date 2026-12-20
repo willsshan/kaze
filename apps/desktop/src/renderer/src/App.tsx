@@ -21,6 +21,7 @@ import { AssistantContent } from './turn-content.tsx';
 import { BrowserApproval } from './rich.tsx';
 import { ComputerApproval } from './computer.tsx';
 import { DshImportDialog } from './dsh.tsx';
+import { prCache } from './pr-cache.ts';
 import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionCard, ResourcePickerButton, useFileMentions } from './coding.tsx';
 import { FileDrawer, SessionMenu } from './files.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
@@ -1049,8 +1050,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     if (group || !(ws ?? detail?.workspace)) { setGit(null); setPrOv(null); return; }
     void api.gitStatus(sessionId).then((st) => {
       setGit(st);
-      if (st.isRepo) void api.gitPr(sessionId).then(setPrOv).catch(() => {});
-      else setPrOv(null);
+      setPrOv((prior) => st.isRepo && prior?.branch === st.branch ? prior : null);
     }).catch(() => {});
   }, [sessionId, group, detail?.workspace]);
 
@@ -1287,14 +1287,22 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
       const reviewing = ts.findLastIndex((t) => t.stage === 'review' && (e.turnKey ? t.turnKey === e.turnKey : t.streaming));
       return reviewing >= 0 ? [...ts.slice(0, reviewing), card, ...ts.slice(reviewing + 1)] : [...(e.turnKey ? ts : stopStreaming(ts)), card];
     });
+    else if (e.type === 'resume') setTurns((ts) => {
+      const i = ts.findLastIndex((t) => t.streaming);
+      return i < 0 ? ts : [...ts.slice(0, i), { role: 'notice', text: e.text }, ...ts.slice(i)];
+    });
     else if (e.type === 'assistant_end') patchLast(endTurnStream);
     else if (e.type === 'notice') setTurns((ts) => [...(e.turnKey ? ts.map((t) => t.turnKey === e.turnKey ? endTurnStream(t) : t) : stopStreaming(ts)), { role: 'notice', text: e.text }]);
     else if (e.type === 'verification') patchLast((t) => ({
       ...t,
       verification: { state: e.state, text: e.text },
     }));
-    else if (e.type === 'assistant_step' || e.type === 'delta' || e.type === 'thinking' || e.type === 'retry' || e.type === 'tool' || e.type === 'output' || e.type === 'activity') {
+    else if (e.type === 'assistant_step' || e.type === 'correction' || e.type === 'delta' || e.type === 'thinking' || e.type === 'retry' || e.type === 'tool' || e.type === 'output' || e.type === 'activity') {
       patchLast((t) => updateTurnContent(t, e));
+      if (e.type === 'tool' && e.state === 'end' && e.name.startsWith('git_') && e.name !== 'git_status') {
+        prCache.invalidate();
+        setPrOv(null);
+      }
       if (e.type === 'tool' && e.state === 'end' && (e.activity?.kind === 'file' || e.activity?.kind === 'patch')) {
         loadChanges();
         loadGit();
@@ -1904,11 +1912,12 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         <GitDialog
           sessionId={sessionId}
           git={git}
-          initialPr={prOv}
+          key={sessionId + git.branch}
+          onOverview={setPrOv}
           onCommitted={(status) => {
             if (status) {
               setGit(status);
-              void api.gitPr(sessionId).then(setPrOv).catch(() => {});
+              if (status.branch !== git.branch || status.ahead !== git.ahead) setPrOv(null);
             } else loadGit();
             loadChanges();
           }}

@@ -62,6 +62,11 @@ const kafkaWrite = Type.Object({
 
 export function serviceTools(ctx: DbToolContext, kinds: ReadonlySet<DbInfo['kind']>): AgentTool<any>[] {
   function resolveTarget(kind: 'redis' | 'kafka', requested?: string) {
+    if (ctx.scopedDatabase) {
+      const db = ctx.scopedDatabase(kind + '_read', requested);
+      if (!db || db.kind !== kind) throw new DatabaseError('指定连接不在本轮范围内或已变更，请重新指定。');
+      return db;
+    }
     const explicit = requested?.trim();
     const target = ctx.only ? ctx.databases.get(ctx.only)
       : explicit ? ctx.databases.find(explicit)

@@ -78,6 +78,10 @@ export class Databases {
 
   constructor(private readonly db: DB) {}
 
+  directory(): Pick<DbInfo, 'id' | 'name' | 'kind'>[] {
+    return this.db.prepare('SELECT id, name, kind FROM databases ORDER BY added_at').all() as Pick<DbInfo, 'id' | 'name' | 'kind'>[];
+  }
+
   list(): DbInfo[] {
     return (this.db.prepare('SELECT * FROM databases ORDER BY added_at').all() as Record<string, never>[]).map(toDb);
   }

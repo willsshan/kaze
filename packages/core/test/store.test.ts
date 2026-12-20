@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { newMetrics } from '../src/agent/metrics.ts';
+import { createApp } from '../src/server.ts';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -19,12 +21,13 @@ describe('Store', () => {
     expect(s.loadMessages(a.id).map((m) => (m as { content: string }).content)).toEqual(['hi', 'again']);
     expect(s.loadMessages(b.id)).toEqual([]);
 
-    const base = { sessionId: a.id, logicalModel: 'kaze-main', provider: 'deepseek', model: 'm', cacheWrite: 0, reasoning: 0 };
+    const base = { sessionId: a.id, logicalModel: 'kaze-main', provider: 'deepseek', model: 'm', cacheWrite: 10, reasoning: 0 };
     s.recordUsage({ ...base, purpose: 'chat', input: 100, cacheRead: 900, output: 50, costUsd: 0.001 });
     s.recordUsage({ ...base, purpose: 'title', input: 30, cacheRead: 0, output: 5, costUsd: 0.0001 });
     const rows = Object.fromEntries(s.usageSince(0).map((r) => [r.purpose, r]));
     expect(rows.chat.cacheRead).toBe(900);
-    expect(s.sessionUsage(a.id).tokens).toBe(100 + 900 + 50 + 30 + 5);
+    expect(rows.chat.cacheWrite).toBe(10);
+    expect(s.sessionUsage(a.id).tokens).toBe(100 + 900 + 50 + 30 + 5 + 20);
   });
 
   it('listSessions 默认返回全部会话，不再截断为 50 条，传入 limit 时仍按上限截取', () => {
@@ -75,4 +78,33 @@ describe('prompt', () => {
     expect(t.startsWith('你好\n\n（当前时间：')).toBe(true);
     expect(stripTime(t)).toBe('你好');
   });
+});
+
+it('行为统计跨重启保存，按本地日期汇总。接口只返回聚合值，删除会话同步清理', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kaze-metrics-'));
+  const file = join(dir, 'store.db');
+  let store = new Store(file);
+  try {
+    const a = store.createSession(), b = store.createSession();
+    store.recordMetrics(a.id, { ...newMetrics(), requests: 1 });
+    store.db.prepare('UPDATE turn_metrics SET created_at = 1').run();
+    store.recordMetrics(a.id, { ...newMetrics(), requests: 2, calls: 3, blocked: 2, ineffective: 2 });
+    store.recordMetrics(b.id, { ...newMetrics(), requests: 1, stopped: 1 });
+    store.db.close();
+    store = new Store(file);
+    expect(store.behaviorSince(0)).toHaveLength(2);
+    expect(store.behaviorSince(0)[0].direct).toBe(1);
+    const app = createApp({ token: 'tok', store } as never);
+    const request = (days: string) => app.request('/usage/behavior?days=' + days, { headers: { authorization: 'Bearer tok' } });
+    for (const days of ['0', 'NaN', '1.5', '366']) expect((await request(days)).status).toBe(400);
+    const data = await (await request('14')).json();
+    expect(data).toEqual([{ ...newMetrics(), day: expect.any(String), direct: 0, turns: 2, requests: 3, calls: 3, blocked: 2, ineffective: 2, stopped: 1 }]);
+    store.deleteSession(a.id);
+    expect(store.behaviorSince(0)).toMatchObject([{ turns: 1, calls: 0, stopped: 1 }]);
+    store.deleteSession(b.id);
+    expect(store.behaviorSince(0)).toEqual([]);
+  } finally {
+    store.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

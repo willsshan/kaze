@@ -117,7 +117,8 @@ describe('定时任务真跑一遍', () => {
     script();
     const first = await runtime.runTask(scheduler.get(task.id)!);
     expect(first.blocked).toEqual([{ key: `command:${homedir()}\n${command}`, what: '运行命令', target: command, where: undefined }]);
-    expect(result).toContain('用户没有同意执行这条命令');
+    expect(result).toContain('当前审批策略未授权此命令');
+    expect(result).not.toContain('用户没有同意执行这条命令');
     expect(scheduler.recordBlocked(task.id, first.blocked)).toHaveLength(1);
 
     scheduler.setGrant(task.id, first.blocked[0].key, 'allowed');

@@ -463,3 +463,27 @@ export function dangerousCommand(command: string): string | null {
   }
   return null;
 }
+
+/** 仅用于绑定项目、已启用 OS 沙箱的自动审批。管道各段逐个验证，不据此确认测试通过。 */
+export function isReadSequence(command: string): boolean {
+  if (command.length > 1024 || /[^\x20-\x7e]|[<>$\x60\\(){}!#*?~]/.test(command) || SENSITIVE.test(command)) return false;
+  const parts = command.split(/&&|;|\|/);
+  if (parts.length < 2 || parts.length > 8) return false;
+  const flags: Record<string, RegExp> = {
+    ls: /^-[alAFh1]+$/, cat: /^-[AbensTtvE]+$/, wc: /^-[clmw]+$/,
+    head: /^-(?:[cn]?\d+|[cn])$/, tail: /^-(?:[cn]?\d+|[cn])$/,
+    od: /^-[cxb]+$/, xxd: /^-[pg]$/, pwd: /^-[LP]$/,
+  };
+  return parts.every(raw => {
+    const cmd = raw.trim();
+    if (/^echo +(["']?)[A-Za-z0-9 _.-]+\1$/.test(cmd)) return true;
+    if (!/^[\w. /-]+$/.test(cmd)) return false;
+    const [name, ...args] = cmd.split(/ +/);
+    if (!Object.hasOwn(flags, name)) return false;
+    if (args.some(arg => arg.startsWith('-') ? !flags[name].test(arg) :
+      arg.startsWith('/') || arg.split('/').some(seg => !seg || seg === '..' || seg === '.git'))) return false;
+    // xxd 的第二个位置参数是输出文件。
+    // 文件名后的 -p 等也可能被当成输出文件，保守地只接受前置选项。
+    return name !== 'xxd' || /^xxd(?: -p)*(?: -g \d+)?(?: [\w./][\w./-]*)?$/.test(cmd);
+  });
+}

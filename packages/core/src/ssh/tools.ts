@@ -23,6 +23,8 @@ export type ServerToolContext = {
   sessionId: string;
   /** 连着服务器的对话：只能操作这台（服务器 id），server 参数可不填；不填表示普通/项目对话，按名字指定任意已添加的服务器 */
   serverId?: string;
+  /** 运行时按本轮目标解析，未命中绝不回退到全局清单。 */
+  scopedServer?: (name?: string) => ServerInfo | undefined;
   servers: Servers;
   ssh: Ssh;
   changes: Changes;
@@ -131,6 +133,7 @@ export function remoteFiles(servers: Servers, ssh: Ssh): RemoteFiles {
 export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
   const names = () => ctx.servers.list().map((s) => `「${s.name}」`).join('、');
   const find = (name?: string): ServerInfo | string => {
+    if (ctx.scopedServer) return ctx.scopedServer(name) ?? '指定服务器不在本轮范围内或已变更，请重新指定。';
     const want = name?.trim();
     if (ctx.serverId) {
       const s = ctx.servers.get(ctx.serverId);

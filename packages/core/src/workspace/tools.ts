@@ -1,3 +1,4 @@
+import { withSuccessMarker } from './checks.ts';
 // 看文件、改文件、跨文件补丁、删移文件、语义类型诊断、执行命令与管理后台进程的工具：
 // 对话绑定了工作文件夹时限定在文件夹里，没绑定时用整台电脑。
 // 改文件和执行命令先过审批（由审批方式决定问不问），改过/删除/移动的文件全部记进 workspace_changes，可以一键撤销或按轮次回退。
@@ -5,20 +6,20 @@ import { Type, type Static, type TSchema } from 'typebox';
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import { sha256, unifiedDiff } from '../vault/journal.ts';
 import type { ApprovalRequest } from '../agent/approvals.ts';
-import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import { WorkspaceError, type Workspace } from './workspace.ts';
 import { DOCUMENT_EXT, readDocument } from './documents.ts';
 import { countDiff, type Changes } from './changes.ts';
 import { commandPrefix, runCommand, shellFor } from './command.ts';
-import { fastFind, fastGrep } from './search.ts';
+import { concurrentSearch, fastFind, fastGrep } from './search.ts';
 import { quickDiagnose } from './diagnostics.ts';
 import { sandboxInfo, type SandboxOptions } from './sandbox.ts';
 import type { ProcessManager } from './processes.ts';
 import type { LspManager } from './lsp.ts';
-import { parseCodexPatch, planPatchOperations, type PatchOperation } from './patch.ts';
+import { parseCodexPatch, planPatchOperations, type PatchOperation, type PlannedFileWrite } from './patch.ts';
 import { discoverSubdirRules } from './rules.ts';
 import { runPostEditHooks } from './hooks.ts';
-import { prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod } from './forge.ts';
+import { prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod, type PushedBranch } from './forge.ts';
 
 /** 界面上显示的一步：执行的命令、后台进程、改过的文件、多文件补丁、只读子 Agent、结构化问答等 */
 export type Activity =
@@ -60,6 +61,8 @@ export type Activity =
 
 export type TodoItem = { content: string; status: 'pending' | 'in_progress' | 'completed' };
 
+export type FileDelta = Pick<PlannedFileWrite, 'abs' | 'rel' | 'before' | 'after'>;
+
 export type WorkspaceToolContext = {
   sessionId: string;
   workspace: Workspace;
@@ -77,12 +80,16 @@ export type WorkspaceToolContext = {
   processes?: ProcessManager;
   /** 跨文件语义类型诊断管理器 */
   lsp?: LspManager;
+  traceCode?: () => boolean;
   /** 本会话已读文件的内容哈希（用于 edit_file 防止覆盖外部修改） */
   readHashes?: Map<string, string>;
   /** 本会话已注入过子目录规范（AGENTS.md / CLAUDE.md）的目录集合 */
   seenRuleDirs?: Set<string>;
   /** 本轮有文件被修改/新建/删除时触发（供 preStop Hook 判断是否需要跑门禁） */
-  onFilesMutated?: () => void;
+  onFilesMutated?: (files: FileDelta[]) => void;
+  allowRewrite?: () => boolean;
+  restrictDeletion?: () => boolean;
+  priorPush?: () => PushedBranch | undefined;
 };
 
 const READ_LINES = 2_000;
@@ -213,13 +220,17 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
   const DIR = pc ? '目录：~/…、绝对路径，或相对主目录的路径；不填是主目录（范围很大，尽量指定）' : '相对工作文件夹的子目录，不填是根目录';
   const readHashes = ctx.readHashes ?? new Map<string, string>();
   const seenRuleDirs = ctx.seenRuleDirs ?? new Set<string>();
+  const findOnce = concurrentSearch<Awaited<ReturnType<typeof fastFind>>>();
+  const grepOnce = concurrentSearch<Awaited<ReturnType<typeof fastGrep>>>();
   const sbAvailable = !!(ctx.sandbox && sandboxInfo().available);
 
   /** 对刚写入的文件运行 postEdit Hooks + 语法检查 + 语义类型诊断 */
-  const postWriteChecks = async (written: { rel: string; abs: string }[], signal?: AbortSignal): Promise<string> => {
+  const postWriteChecks = async (written: { rel: string; abs: string; after: string }[], signal?: AbortSignal): Promise<string> => {
     if (!written.length) return '';
     const notes: string[] = [];
+    const formatted = new Set<string>();
     const hookRes = await runPostEditHooks(ws, written.map((w) => w.rel), {
+      onSuccess: rel => formatted.add(rel),
       confirm: ctx.confirm,
       sandbox: ctx.sandbox,
       spillDir: ctx.spillDir,
@@ -231,8 +242,14 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     for (const w of written) {
       if (!existsSync(w.abs)) continue;
       try {
-        const disk = readFileSync(w.abs, 'utf-8');
-        readHashes.set(w.abs, sha256(disk));
+        const target = ws.resolve(w.rel);
+        if (target.abs !== w.abs) continue;
+        const disk = ws.read(w.rel, target)?.raw;
+        if (disk === undefined) continue;
+        if (disk !== w.after && formatted.has(w.rel)) {
+          readHashes.set(w.abs, sha256(disk));
+          ctx.onFilesMutated?.([{ ...w, before: w.after, after: disk }]);
+        }
         latestFiles.push({ rel: w.rel, abs: w.abs, content: disk });
       } catch { /* ignore */ }
     }
@@ -258,23 +275,51 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
     return notes.length ? `\n${notes.join('\n')}\n请立即检查并修复。` : '';
   };
 
+  // 审批前检查已有读快照；审批后重新解析路径并核对原文，批量修改先全部复核再落盘。
+  const inspect = (files: FileDelta[]) => {
+    for (const f of files) {
+      const previous = readHashes.get(f.abs);
+      if (previous && (f.before === null || previous !== sha256(f.before)))
+        throw new WorkspaceError(f.rel + ' 在上次读取后已变化，请重新读取，再做局部修改。');
+      if (f.after === null && ctx.restrictDeletion?.()) throw new WorkspaceError('本轮仅允许局部修改，不允许删除或移动文件。');
+      if (f.before === null || f.after === null) continue;
+      const lines = f.before.split('\n').length;
+      if (lines < 60 && f.before.length < 4096) continue;
+      const removed = countDiff(unifiedDiff(f.rel, f.before, f.after)).removed;
+      if (removed < lines * 0.65 && f.after.length >= f.before.length * 0.35) continue;
+      if (!previous || !ctx.allowRewrite?.())
+        throw new WorkspaceError(f.rel + ' 这次会替换大部分原文。请先读文件并改用局部编辑，只有用户明确要求重写时才整体替换。');
+    }
+  };
+  const recheck = (files: FileDelta[], signal?: AbortSignal) => {
+    if (signal?.aborted) throw new WorkspaceError('操作已停止。');
+    for (const {abs, rel, before} of files) {
+      const current = ws.resolve(rel);
+      if (current.abs !== abs || (ws.read(rel,current)?.raw ?? null)!==before)
+        throw new WorkspaceError(rel + ' 在审批期间已变化，本次没有写入，请重新读取。');
+    }
+  };
+
   /** 改/写单文件的公共部分：审批 → 写入 → 记改动 → Hooks & 诊断 */
   const save = async (
     id: string, rel: string, abs: string, before: string | null, after: string, summary: string, signal?: AbortSignal, extraNote?: string,
   ): Promise<AgentToolResult<unknown>> => {
     const blocked = ctx.protect?.(abs);
-    if (blocked) return text(blocked);
+    if (blocked) return text(blocked, {approved:false});
     if (before === after) return text(`${rel} 的内容没有变化，没有写入。`);
+    const files = [{abs,rel,before,after}];
+    inspect(files);
     const diff = unifiedDiff(rel, before, after);
     const ok = await ctx.confirm({ kind: 'file_write', path: rel, summary, diff, isNew: before === null, outside: pc }, signal);
     if (!ok) return text(`用户没有同意修改 ${rel}，这次没有改。停下来告诉用户你本来打算怎么改，不要换别的办法绕过去。`, { approved: false });
+    recheck(files, signal);
     ws.writeRaw(abs, after);
     readHashes.set(abs, sha256(after));
-    ctx.onFilesMutated?.();
+    ctx.onFilesMutated?.(files);
     const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: rel, before, after });
     const { added, removed } = countDiff(diff);
     const activity: Activity = { kind: 'file', id, path: rel, changeId, added, removed, isNew: before === null };
-    const warn = await postWriteChecks([{ rel, abs }], signal);
+    const warn = await postWriteChecks([{ rel, abs, after }], signal);
     return text(`已${before === null ? '新建' : '修改'} ${rel}（+${added} −${removed}）。${extraNote ?? ''}用户可以在界面上撤销这次改动。${warn}`, { activity });
   };
 
@@ -307,7 +352,8 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         dir: Type.Optional(Type.String({ description: pc ? `只在这个目录里找。${DIR}` : '只在这个子目录里找' })),
       }),
       execute: async ({ pattern, dir }, signal) => {
-        const { files, more, partial } = await fastFind(ws, pattern, dir ?? '', 200, { signal });
+        const { files, more, partial } = await findOnce([pattern, dir ?? ''], signal,
+          () => fastFind(ws, pattern, dir ?? '', 200, { signal }));
         const note = partial ? '\n…范围太大，只看了一部分。指定一个更具体的目录再找' : '';
         if (!files.length) return text(`没有找到匹配 ${pattern} 的文件。${note}`);
         return text(files.join('\n') + (more ? `\n…还有 ${more} 个，换个更具体的模式` : '') + note);
@@ -323,13 +369,14 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         path: Type.Optional(Type.String({ description: pc ? `只搜这个目录或文件。${DIR}` : '只搜这个子目录或文件' })),
         glob: Type.Optional(Type.String({ description: '只搜匹配的文件，比如 *.py' })),
         ignore_case: Type.Optional(Type.Boolean({ description: '不区分大小写' })),
-        context: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: '匹配行前后各带几行上下文（0-5，默认 0）' })),
+        context: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: '匹配行前后的上下文行数（0-5，追踪代码时默认 2，其他默认 0）' })),
         files_only: Type.Optional(Type.Boolean({ description: '只返回命中文件路径，不输出具体匹配行' })),
       }),
       execute: async ({ pattern, path, glob, ignore_case, context, files_only }, signal) => {
-        const { hits, files, more, partial, literal } = await fastGrep(ws, pattern, {
-          path, glob, ignoreCase: ignore_case, context, filesOnly: files_only, signal,
-        });
+        const lines = context ?? (!pc && ctx.traceCode?.() && !files_only ? 2 : 0);
+        const { hits, files, more, partial, literal } = await grepOnce(
+          [pattern, path ?? '', glob ?? '', !!ignore_case, lines, !!files_only], signal,
+          () => fastGrep(ws, pattern, { path, glob, ignoreCase: ignore_case, context: lines, filesOnly: files_only, signal }));
         const note = `${partial ? '\n…搜索未完成，只返回已扫描部分的结果。可缩小目录或文件范围重试。' : ''}${literal ? '\n此表达式不受支持，已按字面文本搜索。' : ''}`;
         if (!hits.length) return text(`${partial ? '已扫描部分未找到' : '没有搜到'} ${pattern}。${note}`);
         const header = files_only
@@ -343,7 +390,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       label: '读文件',
       executionMode: 'parallel',
       description:
-        `读${PLACE}的文件，每行前面带行号（行号不是文件内容）。支持在路径末尾带 :起始-结束（如 src/a.ts:20-60），也支持用 offset / limit 分段读，一次最多 ${READ_LINES} 行。输出截断时按末尾给出的行列续读。` +
+        `读${PLACE}的文件，每行前面带行号（行号不是文件内容）。文本附字节数、换行和末尾换行信息，不必再用命令核对格式。支持在路径末尾带 :起始-结束（如 src/a.ts:20-60），也支持用 offset / limit 分段读，一次最多 ${READ_LINES} 行。输出截断时按末尾给出的行列续读。` +
         'Word（.docx）、PDF、Excel（.xlsx / .xls / .ods）也能读，会转成文字，只能读、不能改。',
       parameters: Type.Object({
         path: Type.String({ description: `${PATH}（可选带 :20-60 行段）` }),
@@ -376,7 +423,15 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         if (!f) throw new WorkspaceError(`没有这个文件：${cleanPath}`);
         if (f.abs && f.raw !== undefined) readHashes.set(f.abs, sha256(f.raw));
         const subRules = discoverSubdirRules(ws, f.rel, seenRuleDirs, false);
-        return text(numberLines(f, effOffset, effLimit, column, max_chars) + subRules);
+        let format = '';
+        if (f.raw !== undefined) {
+          const crlf = f.raw.includes('\r\n');
+          const lf = /(?<!\r)\n/.test(f.raw);
+          const eol = crlf && lf ? '混合换行' : crlf ? 'CRLF' : lf ? 'LF' : '无 LF';
+          format = '\n[文件格式：' + Buffer.byteLength(f.raw) + ' 字节，' + eol + '，末尾' +
+            (f.raw.endsWith('\n') ? '有' : '无') + '换行' + (f.raw.startsWith('\uFEFF') ? '，含 BOM' : '') + ']';
+        }
+        return text(numberLines(f, effOffset, effLimit, column, max_chars) + format + subRules);
       },
     }),
     tool({
@@ -462,13 +517,16 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         const f = ws.read(path);
         if (!f) throw new WorkspaceError(`没有这个文件：${path}`);
         const blocked = ctx.protect?.(f.abs);
-        if (blocked) return text(blocked);
+        if (blocked) return text(blocked, {approved:false});
+        const files = [{abs:f.abs,rel:f.rel,before:f.raw,after:null}];
+        inspect(files);
         const diff = unifiedDiff(f.rel, f.raw, null);
         const ok = await ctx.confirm({ kind: 'file_write', path: f.rel, summary: `删除 ${f.rel}`, diff, isNew: false, outside: pc }, signal);
         if (!ok) return text(`用户没有同意删除 ${f.rel}。停下来说明原因，不要用命令绕过。`, { approved: false });
+        recheck(files, signal);
         unlinkSync(f.abs);
         readHashes.delete(f.abs);
-        ctx.onFilesMutated?.();
+        ctx.onFilesMutated?.(files);
         const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: f.rel, before: f.raw, after: null });
         const { removed } = countDiff(diff);
         const activity: Activity = { kind: 'file', id, path: f.rel, changeId, added: 0, removed, isNew: false, isDeleted: true };
@@ -485,6 +543,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       }),
       execute: async ({ from_path, to_path }, signal, id) => {
         const planned = planPatchOperations(ws, [{ action: 'move', path: from_path, to_path }], ctx.protect);
+        inspect(planned);
         const combinedDiff = planned.map((p) => `# ${p.rel}\n${unifiedDiff(p.rel, p.before, p.after)}`).join('\n\n');
         const ok = await ctx.confirm({
           kind: 'file_write',
@@ -496,8 +555,9 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         }, signal);
         if (!ok) return text(`用户没有同意移动 ${from_path}。`, { approved: false });
 
+        recheck(planned, signal);
         const patchFiles: Extract<Activity, { kind: 'patch' }>['files'] = [];
-        const written: { rel: string; abs: string }[] = [];
+        const written: { rel: string; abs: string; after: string }[] = [];
         for (const p of planned) {
           if (p.after === null) {
             if (existsSync(p.abs)) unlinkSync(p.abs);
@@ -505,13 +565,13 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
           } else {
             ws.writeRaw(p.abs, p.after);
             readHashes.set(p.abs, sha256(p.after));
-            written.push({ rel: p.rel, abs: p.abs });
+            written.push({ rel: p.rel, abs: p.abs, after: p.after });
           }
           const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: p.rel, before: p.before, after: p.after });
           const { added, removed } = countDiff(unifiedDiff(p.rel, p.before, p.after));
           patchFiles.push({ path: p.rel, changeId, action: p.action, added, removed });
         }
-        ctx.onFilesMutated?.();
+        ctx.onFilesMutated?.(planned);
         const warn = await postWriteChecks(written, signal);
         return text(`已将 ${from_path} 移动到 ${to_path}（可在界面上撤销）。${warn}`, {
           activity: { kind: 'patch', id, files: patchFiles },
@@ -550,6 +610,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         if (!ops.length) throw new WorkspaceError('apply_patch 需要提供 operations 数组或 patch 文本');
 
         const planned = planPatchOperations(ws, ops, ctx.protect);
+        inspect(planned);
         const combinedDiff = planned.map((p) => `--- ${p.rel} (${p.action})\n${unifiedDiff(p.rel, p.before, p.after)}`).join('\n\n');
         const labelPaths = planned.length <= 2 ? planned.map((p) => p.rel).join('、') : `${planned[0].rel} 等 ${planned.length} 个文件`;
         const ok = await ctx.confirm({
@@ -562,8 +623,9 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         }, signal);
         if (!ok) return text('用户没有同意应用这批补丁，未写入任何文件。', { approved: false });
 
+        recheck(planned, signal);
         const patchFiles: Extract<Activity, { kind: 'patch' }>['files'] = [];
-        const written: { rel: string; abs: string }[] = [];
+        const written: { rel: string; abs: string; after: string }[] = [];
         for (const p of planned) {
           if (p.after === null) {
             if (existsSync(p.abs)) unlinkSync(p.abs);
@@ -571,13 +633,13 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
           } else {
             ws.writeRaw(p.abs, p.after);
             readHashes.set(p.abs, sha256(p.after));
-            written.push({ rel: p.rel, abs: p.abs });
+            written.push({ rel: p.rel, abs: p.abs, after: p.after });
           }
           const changeId = ctx.changes.record({ sessionId: ctx.sessionId, root: ws.root, path: p.rel, before: p.before, after: p.after });
           const { added, removed } = countDiff(unifiedDiff(p.rel, p.before, p.after));
           patchFiles.push({ path: p.rel, changeId, action: p.action, added, removed });
         }
-        ctx.onFilesMutated?.();
+        ctx.onFilesMutated?.(planned);
         const warn = await postWriteChecks(written, signal);
         const summary = patchFiles.map((f) => `${f.action === 'add' ? '新建' : f.action === 'delete' ? '删除' : '修改'} ${f.path} (+${f.added} −${f.removed})`).join('；');
         return text(`已原子应用补丁（共 ${patchFiles.length} 个文件：${summary}）。${warn}`, {
@@ -590,7 +652,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       label: '执行命令',
       description:
         `${pc ? '在电脑上' : '在工作文件夹里'}执行一条命令（${shellFor('').name}），返回输出和退出码。没有输入（不能交互），默认 ${DEFAULT_TIMEOUT} 秒超时，最长 ${MAX_TIMEOUT} 秒。` +
-        '适合跑测试、构建、git 查看、执行脚本；需要启动开发服务器等常驻服务请改用 start_background。超长输出会自动保存到日志文件，可用 read_file 查阅。',
+        '测试请单独运行原始检查命令，无需拼接 echo 或文件查看命令。适合跑测试、构建、git 查看、执行脚本；需要启动开发服务器等常驻服务请改用 start_background。超长输出会自动保存到日志文件，可用 read_file 查阅。',
       parameters: Type.Object({
         command: Type.String({ description: '要执行的命令' }),
         reason: Type.String({ description: '一句话说明为什么要执行，用户确认时会看到' }),
@@ -600,11 +662,19 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       execute: async ({ command, reason, cwd, timeout_seconds }, signal, id, onUpdate) => {
         const dir = ws.resolve(cwd ?? '', true);
         const where = dir.rel || '.';
+        const check = withSuccessMarker(command);
+        const executable = check?.command ?? command;
         const req: Extract<ApprovalRequest, { kind: 'command' }> = {
-          kind: 'command', command, cwd: where, reason: reason ?? '', prefix: commandPrefix(command),
+          kind: 'command', command: executable, cwd: where, reason: reason ?? '', prefix: commandPrefix(executable),
+          ...(check ? { once: 'check' as const, originalCommand: command } : {}),
           ...(sbAvailable ? { sandboxed: true } : {}),
         };
         const ok = await ctx.confirm(req, signal);
+        if (!ok && req.denial) {
+          const stopped = req.denial === 'cancelled';
+          const note = stopped ? '操作已停止。' : '当前审批策略未授权此命令。不要重试或绕行。可继续其他已允许的独立步骤，不要声称用户拒绝。';
+          return text(note, { activity: { kind: 'command', id, command, cwd: where, output: '', exitCode: null, status: stopped ? 'stopped' : 'blocked', note } });
+        }
         if (!ok) {
           const activity: Activity = { kind: 'command', id, command, output: '', exitCode: null, status: 'denied' };
           return text('用户没有同意执行这条命令。停下来告诉用户你本来打算做什么，不要换别的命令绕过去。', { activity });
@@ -621,11 +691,16 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
         };
         const timeoutMs = Math.min(Math.max(timeout_seconds ?? DEFAULT_TIMEOUT, 1), MAX_TIMEOUT) * 1000;
         const r = await runCommand({
-          command, cwd: dir.abs, timeoutMs, signal,
+          command: executable, cwd: dir.abs, timeoutMs, signal,
           spillDir: ctx.spillDir,
           sandbox: ctx.sandbox,
           onOutput: (t) => { pending += t; timer ??= setTimeout(flush, 120); },
         });
+        if (check && r.status === 'done' && r.exitCode === 0) {
+          const marker = (r.output && !r.output.endsWith('\n') ? '\n' : '') + check.marker + '\n';
+          r.output += marker;
+          pending += marker;
+        }
         if (timer) clearTimeout(timer);
         flush();
         const activity: Activity = {
@@ -751,16 +826,18 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
           draft: Type.Optional(Type.Boolean({ description: '是否创建为草稿（Draft）' })),
         }),
         execute: async ({ title, body, base, draft }, signal, id) => {
-          const cmdLabel = `git push & create PR "${title}"${base ? ` -> ${base}` : ''}${draft ? ' (draft)' : ''}`;
+          const priorPush = ctx.priorPush?.();
+          const cmdLabel = `${priorPush ? '' : 'git push & '}create PR "${title}"${base ? ` -> ${base}` : ''}${draft ? ' (draft)' : ''}`;
           const ok = await ctx.confirm({
             kind: 'command',
             command: cmdLabel,
             cwd: '.',
-            reason: `推送当前分支并创建远端 PR：${title}`,
-            prefix: 'git push',
+            reason: priorPush ? '在本轮已推送的分支上创建 PR，不再推送' : `推送当前分支并创建远端 PR：${title}`,
+            prefix: priorPush ? 'create PR' : 'git push',
+            once: 'git',
           }, signal);
           if (!ok) return text('用户取消了推送与创建 PR。', { approved: false });
-          const created = await prCreate(ws.root, { title, body, base, draft });
+          const created = await prCreate(ws.root, { title, body, base, draft }, priorPush);
           const prefix = created.provider === 'gitlab' ? '!' : '#';
           const activity: Activity = {
             kind: 'pr',

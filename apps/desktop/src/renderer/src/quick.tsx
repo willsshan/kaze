@@ -101,6 +101,7 @@ export function Quick() {
         setState((st) => (st.kind === 'asking' || st.kind === 'answered' ? { ...st, ...f(st) } : st));
       const { done, abort } = api.chat(s.id, text, (e) => {
         if (e.type === 'delta') patch((st) => ({ text: st.text + e.text }));
+        else if (e.type === 'correction') patch(() => ({ text: e.text }));
         else if (e.type === 'tool' && e.state === 'start') patch((st) => ({ tools: [...st.tools, e.label], text: st.text && !st.text.endsWith('\n\n') ? `${st.text}\n\n` : st.text }));
         else if (e.type === 'approval') setApproval(e);
         else if (e.type === 'error') patch(() => ({ error: e.message }));

@@ -5,13 +5,18 @@ import type { ApprovalEvent, ChatEvent, DisplayMessage, QuestionEvent } from './
 /** looking：当前模型看不了图，正由这个模型替它看图；retrying：流意外中断正在自动重试 */
 export type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean; looking?: string; retrying?: string; stepStart?: number; turnKey?: string };
 
-type ContentEvent = Extract<ChatEvent, { type: 'assistant_step' | 'delta' | 'thinking' | 'retry' | 'tool' | 'output' | 'activity' }>;
+type ContentEvent = Extract<ChatEvent, { type: 'assistant_step' | 'correction' | 'delta' | 'thinking' | 'retry' | 'tool' | 'output' | 'activity' }>;
 
 export function updateTurnContent(turn: Turn, event: ContentEvent): Turn {
   const parts = turn.parts ?? [];
   switch (event.type) {
     case 'assistant_step':
       return { ...turn, stepStart: parts.length };
+    case 'correction': {
+      const kept = parts.filter((part, i) => i < (turn.stepStart ?? 0) || part.kind !== 'text');
+      const next: TurnPart[] = [...kept, {kind: 'text', text: event.text}];
+      return { ...turn, parts: next, text: next.filter(p => p.kind === 'text').map(p => p.text).join('\n\n') };
+    }
     case 'delta':
     case 'thinking': {
       const kind = event.type === 'delta' ? 'text' : 'thinking';

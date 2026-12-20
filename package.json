@@ -17,6 +17,9 @@
   ],
   "scripts": {
     "test": "vitest run",
+    "benchmark": "vitest run --config packages/core/benchmark/vitest.config.ts",
+    "benchmark:export": "node --import tsx packages/core/benchmark/export.ts",
+    "benchmark:compare": "node --import tsx packages/core/benchmark/compare.ts",
     "typecheck": "tsc -p packages/core --noEmit",
     "core": "tsx packages/core/src/bin.ts",
     "dev": "npm run dev -w @kaze/desktop"

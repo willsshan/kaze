@@ -18,6 +18,7 @@ export type DbToolContext = {
   clients: DbClients;
   /** 连着数据库的对话：只能用这一个（数据库 id），database 可以不填 */
   only?: string;
+  scopedDatabase?: (tool: string, name?: string) => DbInfo | undefined;
   /** 这个对话对这个数据库的权限（连着它的对话可以单独改）；不给就按数据库的设置 */
   perm?: (d: DbInfo) => ServerPerm;
   /** 请用户确认；定时任务里没人在场时按任务的授权单 */
@@ -182,6 +183,7 @@ export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
   const available = () => ctx.databases.list().filter((d) => isSqlDb(d.kind));
   const names = () => available().map((d) => `「${d.name}」`).join('、');
   const find = (name?: string): DbInfo | string => {
+    if (ctx.scopedDatabase) return ctx.scopedDatabase('db_query', name) ?? '指定数据库不在本轮范围内或已变更，请重新指定。';
     const want = name?.trim();
     if (ctx.only) {
       const d = ctx.databases.get(ctx.only);
@@ -242,7 +244,7 @@ export function databaseTools(ctx: DbToolContext): AgentTool<any>[] {
         `在数据库上执行一条 SQL，返回结果（默认最多 ${DEFAULT_ROWS} 行，max_rows 最多 ${MAX_ROWS}）。一次只能一条，不要写 BEGIN / COMMIT / SET / USE。` +
         '查询（SELECT、SHOW、EXPLAIN）直接执行，放在只读事务里；会改数据的（INSERT、UPDATE、DELETE、改表结构）按数据库的权限可能被拦下或先请用户确认：' +
         'Kaze 会先试跑，告诉用户会改几行，用户同意了才真正执行。会改数据的必须写清楚 effect 和 impact。' +
-        '先用 db_schema 看清表结构；大表查询带 WHERE 和 LIMIT，数行数用 COUNT(*)。结果里像密码、密钥的列会打码。',
+        '连通性检查只用 SELECT 1。需要核对表结构时才用 db_schema。大表查询带 WHERE 和 LIMIT，数行数用 COUNT(*)。结果里像密码、密钥的列会打码。',
       parameters: Type.Object({
         database: Type.Optional(Type.String({ description: '数据库的名字（用户在 Kaze 里起的名字）。对话连着数据库、或者只有一个数据库时可以不填' })),
         sql: Type.String({ description: '一条 SQL' }),

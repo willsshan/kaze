@@ -437,8 +437,8 @@ export function WorkspaceApproval({ req, folder, who = 'Kaze', onAnswer }: {
               <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m3 4.5 3.5 3.5L3 11.5M8.5 12h4.5" /></svg>
             </div>
             <div>
-              <div className="dialog-title">{who} 想在本机执行一条命令</div>
-              <div className="muted small">在 <code>{folder === null ? req.cwd : `${folder}${req.cwd !== '.' ? `/${req.cwd}` : ''}`}</code> 里执行</div>
+              <div className="dialog-title">{who} {req.once === 'review' ? '需要你确认操作范围' : req.once === 'git' ? '想执行 Git 操作' : '想在本机执行一条命令'}</div>
+              {req.once !== 'review' && <div className="muted small">在 <code>{folder === null ? req.cwd : `${folder}${req.cwd !== '.' ? `/${req.cwd}` : ''}`}</code> 里执行</div>}
             </div>
           </div>
           {req.why && (
@@ -448,8 +448,8 @@ export function WorkspaceApproval({ req, folder, who = 'Kaze', onAnswer }: {
             </div>
           )}
           {req.reason && <p className="approval-reason">{req.reason}</p>}
-          <pre className="args cmd-preview"><span className="cmd-prompt">$ </span>{req.command}</pre>
-          {compound ? (
+          <pre className="args cmd-preview">{!req.once && <span className="cmd-prompt">$ </span>}{req.command}</pre>
+          {req.once ? <div className="muted small">仅限本次操作</div> : compound ? (
             <div className="muted small">这条命令连着好几步，每次都会问你</div>
           ) : (
             <label className="check">

@@ -1,4 +1,5 @@
 // 会话、消息、用量的持久化。会话带 agent_id：属于哪个 Agent（见 agent/agents.ts）。
+import { METRICS_MIGRATION, METRIC_FIELDS, type BehaviorDay, type TurnMetrics } from './agent/metrics.ts';
 import { randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { openDb, tx, type DB } from './sqlite.ts';
@@ -134,6 +135,8 @@ const MIGRATIONS = [
   `ALTER TABLE sessions ADD COLUMN worktree_parent TEXT;
    ALTER TABLE sessions ADD COLUMN worktree_branch TEXT;`,
   `ALTER TABLE databases ADD COLUMN sasl TEXT;`,
+  METRICS_MIGRATION,
+  "ALTER TABLE sessions ADD COLUMN work_checkpoint TEXT;",
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
@@ -220,6 +223,15 @@ export class Store {
   getCompaction(sessionId: string): { upto: number; summary: string } | null {
     const r = this.db.prepare('SELECT compact_upto, compact_summary FROM sessions WHERE id = ?').get(sessionId) as { compact_upto: number | null; compact_summary: string | null } | undefined;
     return r?.compact_upto != null && r.compact_summary ? { upto: r.compact_upto, summary: r.compact_summary } : null;
+  }
+
+  getWork(sessionId: string): string | null {
+    const row = this.db.prepare('SELECT work_checkpoint FROM sessions WHERE id = ?').get(sessionId) as {work_checkpoint: string | null} | undefined;
+    return row?.work_checkpoint ?? null;
+  }
+
+  setWork(sessionId: string, work: string | null) {
+    this.db.prepare('UPDATE sessions SET work_checkpoint = ? WHERE id = ?').run(work, sessionId);
   }
 
   setCompaction(sessionId: string, upto: number, summary: string) {
@@ -379,7 +391,7 @@ export class Store {
       if (comp && comp.upto >= fromSeq) {
         this.db.prepare('UPDATE sessions SET compact_upto = NULL, compact_summary = NULL WHERE id = ?').run(sessionId);
       }
-      this.db.prepare('UPDATE sessions SET reviewed_upto = min(reviewed_upto, ?), updated_at = ? WHERE id = ?').run(fromSeq, Date.now(), sessionId);
+      this.db.prepare('UPDATE sessions SET work_checkpoint = NULL, reviewed_upto = min(reviewed_upto, ?), updated_at = ? WHERE id = ?').run(fromSeq, Date.now(), sessionId);
     });
     return { turnCreatedAt: target.created_at, restoredText };
   }
@@ -463,6 +475,7 @@ export class Store {
         'DELETE FROM message_index WHERE session_id = ?',
         'DELETE FROM workspace_changes WHERE session_id = ?',
         'DELETE FROM messages WHERE session_id = ?',
+        'DELETE FROM turn_metrics WHERE session_id = ?',
         'DELETE FROM group_messages WHERE session_id = ?',
         'UPDATE write_journal SET session_id = NULL WHERE session_id = ?',
         'UPDATE schedules SET session_id = NULL WHERE session_id = ?',
@@ -569,18 +582,31 @@ export class Store {
         u.output, u.reasoning, u.costUsd, Date.now());
   }
 
+  recordMetrics(sessionId: string, m: TurnMetrics) {
+    this.db.prepare('INSERT INTO turn_metrics (session_id, created_at, ' + METRIC_FIELDS.join(', ') + ') VALUES (?, ?, '
+      + METRIC_FIELDS.map(() => '?').join(', ') + ')')
+      .run(sessionId, Date.now(), ...METRIC_FIELDS.map((k) => m[k]));
+  }
+
+  behaviorSince(sinceMs: number): BehaviorDay[] {
+    const totals = METRIC_FIELDS.map((k) => 'sum(' + k + ') AS ' + k).join(', ');
+    return this.db.prepare("SELECT date(created_at/1000, 'unixepoch', 'localtime') AS day, count(*) AS turns, "
+      + 'sum(calls = 0 AND stopped = 0 AND requests > 0) AS direct, ' + totals
+      + ' FROM turn_metrics WHERE created_at >= ? GROUP BY day ORDER BY day').all(sinceMs) as BehaviorDay[];
+  }
+
   usageSince(sinceMs: number) {
     return this.db
       .prepare(
-        `SELECT purpose, count(*) AS calls, sum(input) AS input, sum(cache_read) AS cacheRead,
+        `SELECT purpose, count(*) AS calls, sum(input) AS input, sum(cache_read) AS cacheRead, sum(cache_write) AS cacheWrite,
          sum(output) AS output, sum(cost_usd) AS costUsd FROM usage WHERE created_at >= ? GROUP BY purpose`,
       )
-      .all(sinceMs) as { purpose: string; calls: number; input: number; cacheRead: number; output: number; costUsd: number }[];
+      .all(sinceMs) as { purpose: string; calls: number; input: number; cacheRead: number; cacheWrite: number; output: number; costUsd: number }[];
   }
 
   sessionUsage(sessionId: string) {
     return this.db
-      .prepare(`SELECT sum(input + cache_read + output) AS tokens, sum(cost_usd) AS costUsd FROM usage
+      .prepare(`SELECT sum(input + cache_read + cache_write + output) AS tokens, sum(cost_usd) AS costUsd FROM usage
         WHERE session_id = ? OR session_id IN (SELECT id FROM sessions WHERE parent_id = ?)`)
       .get(sessionId, sessionId) as { tokens: number | null; costUsd: number | null };
   }

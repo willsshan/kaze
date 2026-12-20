@@ -11,6 +11,21 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 let cachedRg: string | null | undefined;
 
+/** 单个工作区内只合并相同取消信号、相同参数且仍在执行中的检索。完成或失败后立即失效。 */
+export function concurrentSearch<T>() {
+  const active = new Map<string, { signal?: AbortSignal; result: Promise<T> }>();
+  return (args: unknown[], signal: AbortSignal | undefined, run: () => Promise<T>) => {
+    const key = JSON.stringify(args);
+    const current = active.get(key);
+    if (current && current.signal === signal) return current.result;
+    const result = run().finally(() => {
+      if (active.get(key)?.result === result) active.delete(key);
+    });
+    active.set(key, { signal, result });
+    return result;
+  };
+}
+
 /** 检测本机是否安装了 ripgrep (rg)，结果缓存 */
 export function findRipgrep(): string | null {
   if (cachedRg !== undefined) return cachedRg;

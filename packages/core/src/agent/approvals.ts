@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { sep } from 'node:path';
-import { commandPrefix, isSafeCommand } from '../workspace/command.ts';
+import { commandPrefix, isSafeCommand, isReadSequence } from '../workspace/command.ts';
 import type { ServerEnv } from '../ssh/servers.ts';
 import type { DbKind } from '../databases/databases.ts';
 
@@ -18,7 +18,7 @@ export type ApprovalRequest =
    * 「替我审批」时：why 是 Kaze 为什么还是要问用户（会删除文件…）；auto 是替用户批准了、没有问（理由）；
    * sandboxed：这条命令将在 OS 级沙箱中运行（写入限制在工作文件夹内）
    */
-  | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string; why?: string; auto?: string; sandboxed?: boolean }
+  | { kind: 'command'; command: string; cwd: string; reason: string; prefix: string; once?: 'git' | 'review' | 'check'; originalCommand?: string; denial?: 'policy' | 'cancelled'; why?: string; auto?: string; sandboxed?: boolean }
   /** 打开一个地址里夹带了大段内容的网页；path 是「fetch:域名」，记住时按域名；why 是为什么要问 */
   | { kind: 'fetch_url'; url: string; host: string; path: string; why: string }
   /**
@@ -69,7 +69,8 @@ export function needsApproval(mode: ApprovalMode, req: ApprovalRequest): boolean
     case 'edit_note': return true;
     case 'mcp_tool': return mode === 'ask' || req.required;
     case 'file_write': return mode === 'ask' || !!req.outside;
-    case 'command': return mode === 'ask' || !isSafeCommand(req.command);
+    case 'command': return !!req.once || mode === 'ask' ||
+      !(isSafeCommand(req.command) || (req.sandboxed && isReadSequence(req.command)));
     case 'fetch_url': return true;
     case 'browser_action': return mode === 'ask' || !!req.sensitive;
     case 'computer_action': return mode === 'ask' || !!req.sensitive;
@@ -86,7 +87,7 @@ function rememberKey(req: ApprovalRequest): string | null {
     case 'browser_action': return req.sensitive ? null : `${req.kind}:${req.path}`;
     case 'computer_action': return req.sensitive ? null : `${req.kind}:${req.path}`;
     case 'file_write': return req.outside ? `file_write:${req.path}` : 'file_write:*';
-    case 'command': return /[;&|<>`$\n\r]/.test(req.command) ? null : `command:${commandPrefix(req.command)}`;
+    case 'command': return req.once || /[;&|<>`$\n\r]/.test(req.command) ? null : `command:${commandPrefix(req.command)}`;
     // 红线、连着好几步的命令、改服务器上的文件，每次都问
     case 'server_command': return req.redline || /[;&|<>`$\n\r]/.test(req.command) ? null : `server_command:${req.server}:${req.prefix}`;
     case 'server_file': return null;
@@ -111,7 +112,8 @@ export function taskGrant(req: ApprovalRequest, dir: string | null = null): Omit
       dir ??= req.cwd;
       const home = homedir();
       const where = dir === home ? undefined : dir.startsWith(home + sep) ? `~${dir.slice(home.length)}` : dir;
-      return { key: `command:${dir}\n${req.command.trim()}`, what: '运行命令', target: req.command.trim(), where };
+      const exact = (req.originalCommand ?? req.command).trim();
+      return { key: `command:${dir}\n${exact}`, what: '运行命令', target: exact, where };
     }
     case 'fetch_url': return { key: rememberKey(req)!, what: '打开网页（地址里带着大段内容）', target: req.host };
     case 'browser_action': return req.sensitive ? null : { key: rememberKey(req)!, what: '在网页上操作', target: req.host };
@@ -134,7 +136,7 @@ export class Approvals {
   /** 勾选了「本次对话内不再询问」的：会话 → 已放行的路径 */
   private readonly remembered = new Map<string, Set<string>>();
 
-  /** 发起审批。emit 把请求推给界面；signal 中断（用户点了停止）视为拒绝。 */
+  /** 明确拒绝或中断返回 false。 */
   request(sessionId: string, req: ApprovalRequest, emit: (e: { type: 'approval'; id: string } & ApprovalRequest) => void, signal?: AbortSignal): Promise<boolean> {
     if (this.isRemembered(sessionId, req)) return Promise.resolve(true);
     const key = rememberKey(req);

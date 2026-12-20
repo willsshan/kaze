@@ -79,6 +79,9 @@ export type PullRequestOverview = {
   pr: PullRequestInfo | null;
 };
 
+/** 仅由本轮成功的 Git 工具产生，不能从模型参数或 PR API 传入。 */
+export type PushedBranch = { remote: string; url: string; branch: string; sha: string };
+
 export type PrCreateInput = {
   title: string;
   body?: string;
@@ -373,7 +376,7 @@ async function branchSyncInfo(repoRoot: string): Promise<{
 }
 
 /** 识别当前仓库的托管平台（GitHub / GitLab）以及对应 CLI 安装与登录状态 */
-export async function detectForge(dir: string, knownRoot?: string, refresh = false): Promise<ForgeInfo> {
+export async function detectForge(dir: string, knownRoot?: string, refresh = false, pushed?: PushedBranch): Promise<ForgeInfo> {
   if (refresh && activeRunner === defaultRunner) shellPath(true);
   const root = knownRoot ?? (await resolveRepoRoot(dir));
   if (!root) {
@@ -394,6 +397,9 @@ export async function detectForge(dir: string, knownRoot?: string, refresh = fal
     }
   }
 
+  if (pushed && (pushed.remote !== remoteName || pushed.url !== remoteUrl)) {
+    throw new Error('当前 PR 对应的仓库与本轮已推送的目标不同，已停止创建。');
+  }
   if (!remoteUrl) {
     return { provider: 'unknown', host: null, repoSlug: null, remoteName: null, remoteUrl: null, cli: null, cliAvailable: false, authOk: false, hint: '尚未配置 Git 远端仓库（origin）' };
   }
@@ -834,12 +840,18 @@ export async function prStatus(dir: string, prNumber?: number, refresh = false):
 }
 
 /** 推送当前分支并创建 GitHub PR / GitLab MR（若当前分支已有打开的 PR 则直接返回） */
-export async function prCreate(dir: string, input: PrCreateInput): Promise<PrCreateResult> {
+export async function prCreate(dir: string, input: PrCreateInput, priorPush?: PushedBranch): Promise<PrCreateResult> {
   const title = (input.title ?? '').trim();
   if (!title) throw new Error('PR 标题不能为空');
   const root = await resolveRepoRoot(dir);
   if (!root) throw new Error('当前目录不是 Git 仓库');
-  const [forge, sync] = await Promise.all([detectForge(root, root), branchSyncInfo(root)]);
+  const [forge, sync] = await Promise.all([detectForge(root, root, false, priorPush), branchSyncInfo(root)]);
+  if (priorPush) {
+    const head = await run('git', ['rev-parse', '--verify', 'HEAD'], root);
+    if (!head.ok || head.stdout.trim() !== priorPush.sha || sync.branch !== priorPush.branch) {
+      throw new Error('当前分支或提交与本轮推送结果不一致，已停止创建 PR。');
+    }
+  }
   if (forge.provider === 'unknown' || !forge.cliAvailable || !forge.authOk) {
     throw new Error(forge.hint ?? '当前仓库未配置可用的 GitHub（gh）或 GitLab（glab）CLI');
   }
@@ -850,7 +862,7 @@ export async function prCreate(dir: string, input: PrCreateInput): Promise<PrCre
   }
 
   let pushed = false;
-  if (input.autoPush !== false) {
+  if (!priorPush && input.autoPush !== false) {
     await gitPushBranch(root, forge.remoteName ?? undefined);
     pushed = true;
   }

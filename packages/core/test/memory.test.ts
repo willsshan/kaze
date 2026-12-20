@@ -1,3 +1,5 @@
+import { SessionMemory } from '../src/memory/context.ts';
+import { createTurn } from '../src/agent/turn-context.ts';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -375,5 +377,49 @@ describe('每周把近况并入长期情况', () => {
     expect(calls[0].system).toContain('一个项目只写一句「在做 X（一句话说是什么）」，不写用的技术、方案和进度');
     expect(memory.read('about')).toContain('- 在做智能电表项目');
     expect(memory.read('about')).not.toContain('EMQX');
+  });
+});
+
+describe('会话分层快照', () => {
+  const meta = { reason: 'r', tool: 'memory' as const };
+  it('只读取当前项目，项目、Agent、日期或笔记库变化不沿用旧快照', () => {
+    const { root, store, memory } = setup();
+    const id = store.createSession().id;
+    const a = join(root, 'a'), b = join(root, 'b');
+    const session = (project = a, day = '2026-01-01', agent = memory, vault = root) =>
+      new SessionMemory(agent, store, id, day, vault, project);
+    const code = createTurn('修复项目代码', {});
+    memory.applyProject(a, [{ op: 'add', text: '使用 pnpm' }], meta);
+    memory.applyProject(b, [{ op: 'add', text: '使用 yarn' }], meta);
+    memory.apply('memory', [{ op: 'add', text: '项目代码用英文注释' }], meta);
+    const initial = session();
+    expect(initial.context(createTurn('整理旅游计划', {}))).not.toContain('pnpm');
+    expect(store.getSnapshot(id).snapshot).not.toContain('pnpm');
+    expect(initial.context(code)).toContain('pnpm');
+    expect(initial.context(code)).not.toContain('yarn');
+    memory.applyProject(a, [{ op: 'add', text: '使用 vitest' }], meta);
+    expect(session().context(code)).not.toContain('vitest');
+    expect(session(a, '2026-01-02').context(code)).toContain('vitest');
+    expect(session(b, '2026-01-02').context(code)).toContain('yarn');
+    expect(session(b, '2026-01-02').context(code)).not.toContain('pnpm');
+    expect(session(b, '2026-01-02', memory.as({ folder: 'Other', name: 'Other' })).context(code)).not.toContain('英文注释');
+    const other = setup();
+    expect(session(b, '2026-01-02', other.memory.as({ folder: 'Other', name: 'Other' }), other.root).context(code)).not.toContain('yarn');
+  });
+  it('旧快照和损坏快照均可重建，自动注入和按需搜索分别设限', () => {
+    const { root, store, memory } = setup();
+    const id = store.createSession().id;
+    const day = dayKey();
+    memory.apply('memory', Array.from({ length: 15 }, (_, i) => ({ op: 'add' as const, text: '月报规范第' + i + '条' })), meta);
+    for (const old of ['{', '{"persona":"旧人格","memory":"月报隐私数据"}']) {
+      store.setSnapshot(id, old, day);
+      const s = new SessionMemory(memory, store, id, day, root);
+      const context = s.context(createTurn('整理月报规范', {}));
+      expect(context).not.toContain('隐私数据');
+      expect(context.match(/月报规范/g)).toHaveLength(6);
+      expect(s.recall('月报规范', 20)).toHaveLength(10);
+      expect(s.recall('月报规范', 2)).toHaveLength(2);
+      expect(s.recall('开源社区', 2)).toEqual([]);
+    }
   });
 });

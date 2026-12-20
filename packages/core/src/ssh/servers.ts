@@ -85,6 +85,10 @@ export class Servers {
     this.writeKnownHosts();
   }
 
+  directory(): Pick<ServerInfo, 'id' | 'name'>[] {
+    return this.db.prepare('SELECT id, name FROM servers ORDER BY added_at').all() as Pick<ServerInfo, 'id' | 'name'>[];
+  }
+
   list(): ServerInfo[] {
     return (this.db.prepare('SELECT * FROM servers ORDER BY added_at').all() as Record<string, never>[]).map(toServer);
   }

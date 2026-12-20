@@ -2218,3 +2218,14 @@ pre.cmd-preview { font-family: var(--mono); font-size: 12.5px; }
 .fd-doc { padding: 12px 14px; background: var(--bg); min-height: 100%; display: flex; flex-direction: column; gap: 8px; }
 .fd-doc-badge { align-self: flex-start; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); }
 .fd-doc-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--sans); font-size: 13px; line-height: 1.65; }
+
+.behavior { padding: 16px 18px; font-variant-numeric: tabular-nums; }
+.behavior-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border); }
+.behavior-grid div, .behavior p { color: var(--muted); font-size: 12px; }
+.behavior-grid b { display: block; color: var(--text); font-size: 21px; margin: 3px 0; }
+.behavior p { margin: 8px 0; }
+.behavior summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+.behavior details { overflow-x: auto; }
+.behavior table { margin-top: 8px; width: 100%; font-size: 12px; text-align: right; border-collapse: collapse; white-space: nowrap; }
+.behavior :is(td, th) { padding: 6px 4px; border-top: 1px solid var(--border); }
+.behavior :is(td, th):first-child { text-align: left; }

@@ -58,6 +58,7 @@ export async function runPostEditHooks(
   ws: Workspace,
   relPaths: string[],
   opts: {
+    onSuccess?: (rel: string) => void;
     confirm: (req: ApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
     sandbox?: SandboxOptions;
     spillDir?: string;
@@ -100,6 +101,7 @@ export async function runPostEditHooks(
         sandbox: opts.sandbox,
         spillDir: opts.spillDir,
       });
+      if (res.status === 'done' && res.exitCode === 0) opts.onSuccess?.(rel);
       if (res.status !== 'done') {
         notes.push(`⚠️ postEdit Hook 失败（${hook.command}，退出码 ${res.exitCode ?? '未知'}）：\n${res.output.trim().slice(-600)}`);
       }
@@ -110,7 +112,7 @@ export async function runPostEditHooks(
 
 export type PreStopResult = {
   status: 'none' | 'passed' | 'failed' | 'skipped';
-  failures: { command: string; output: string }[];
+  failures: { command: string; output: string; timedOut?: boolean }[];
   skipped: string[];
 };
 
@@ -123,23 +125,26 @@ export async function runPreStopHooks(
     spillDir?: string;
     signal?: AbortSignal;
     onStart?: () => void;
+    checks?: PreStopHook[];
+    fallback?: boolean;
+    onPass?: (command: string) => void;
   },
 ): Promise<PreStopResult> {
-  const cfg = loadWorkspaceHooks(ws);
-  if (!cfg?.preStop?.length) return { status: 'none', failures: [], skipped: [] };
+  const checks = opts.checks ?? loadWorkspaceHooks(ws)?.preStop;
+  if (!checks?.length) return { status: 'none', failures: [], skipped: [] };
   opts.onStart?.();
   const sbAvailable = !!(opts.sandbox && sandboxInfo().available);
-  const failures: { command: string; output: string }[] = [];
-  const skipped = cfg.preStop.slice(4).map((hook) => hook.command.trim());
+  const failures: { command: string; output: string; timedOut?: boolean }[] = [];
+  const skipped = checks.slice(4).map((hook) => hook.command.trim());
 
-  for (const hook of cfg.preStop.slice(0, 4)) {
+  for (const hook of checks.slice(0, 4)) {
     if (opts.signal?.aborted) break;
     const cmd = hook.command.trim();
     const req: Extract<ApprovalRequest, { kind: 'command' }> = {
       kind: 'command',
       command: cmd,
       cwd: '.',
-      reason: '.kaze/hooks.json preStop 交付前检查',
+      reason: opts.fallback ? '用项目已有的 package.json 脚本检查本轮改动' : '.kaze/hooks.json preStop 交付前检查',
       prefix: commandPrefix(cmd),
       ...(sbAvailable ? { sandboxed: true } : {}),
     };
@@ -157,8 +162,9 @@ export async function runPreStopHooks(
       sandbox: opts.sandbox,
       spillDir: opts.spillDir,
     });
-    if (res.status !== 'done') {
-      failures.push({ command: cmd, output: res.output.trim().slice(-2_500) || `退出码 ${res.exitCode ?? '未知'}` });
+    if (res.status === 'done' && res.exitCode === 0) opts.onPass?.(cmd);
+    else {
+      failures.push({ command: cmd, ...(res.status === 'timeout' ? { timedOut: true } : {}), output: res.output.trim().slice(-2_500) || `退出码 ${res.exitCode ?? '未知'}` });
     }
   }
   const status = failures.length ? 'failed' : skipped.length || opts.signal?.aborted ? 'skipped' : 'passed';

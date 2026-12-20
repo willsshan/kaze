@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type R
 import { api, type Activity, type ChangeSummary, type Database, type GitStatusInfo, type PrCheckItem, type PrMergeMethod, type PullRequestInfo, type PullRequestOverview, type QuestionAnswers, type QuestionEvent, type Server } from './api.ts';
 import type { ResourceRef } from './bits.tsx';
 import { DB_KIND } from './databases.tsx';
+import { prCache } from './pr-cache.ts';
 import { DiffViewer } from './diff.tsx';
 
 /** 输入框底部「执行 / 规划」模式切换胶囊（支持 Shift+Tab 切换） */
@@ -538,10 +539,10 @@ export function GitChip({ git, pr, onClick }: { git: GitStatusInfo; pr?: PullReq
 }
 
 /** Git 本地变更、分支推送与 GitHub / GitLab PR · CI · Review 全链路工作台 */
-export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, onPreviewFile, onClose }: {
+export function GitDialog({ sessionId, git, onOverview, onCommitted, onAskAgent, onPreviewFile, onClose }: {
   sessionId: string;
   git: GitStatusInfo;
-  initialPr?: PullRequestOverview | null;
+  onOverview: (overview: PullRequestOverview | null) => void;
   onCommitted: (status?: GitStatusInfo) => void;
   onAskAgent?: (prompt: string) => void;
   onPreviewFile?: (path: string) => void;
@@ -559,7 +560,7 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
   const selectAllRef = useRef<HTMLInputElement>(null);
   const prRequest = useRef(0);
 
-  const [prOv, setPrOv] = useState<PullRequestOverview | null>(initialPr ?? null);
+  const [prOv, setPrOv] = useState<PullRequestOverview | null>(null);
   const [loadingPr, setLoadingPr] = useState(false);
   const [checkedAt, setCheckedAt] = useState<string | null>(null);
   const [prTitle, setPrTitle] = useState(() => {
@@ -613,14 +614,16 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
     if (!diffPath && selectedPath) setSelectedPath(undefined);
   }, [git.files, selectedPath, diffPath]);
 
-  const refreshPr = async (forceRefresh = false) => {
+  const prKey = JSON.stringify([sessionId, git.repoRoot, branch, git.remote, git.upstream, git.ahead, git.behind]);
+  const refreshPr = async (forceRefresh = false, reuse = false) => {
     const request = ++prRequest.current;
     setLoadingPr(true);
     if (forceRefresh) setErr(null);
     try {
-      const ov = await api.gitPr(sessionId, undefined, forceRefresh);
+      const ov = await prCache.load(prKey, () => api.gitPr(sessionId, undefined, forceRefresh), reuse);
       if (request !== prRequest.current) return;
       setPrOv(ov);
+      onOverview(ov);
       setCheckedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
       if (forceRefresh && ov.forge.authOk) {
         setOkNotice(`已连接 ${ov.forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'}（${ov.forge.host}）`);
@@ -634,8 +637,9 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
   };
 
   useEffect(() => {
-    void refreshPr();
-  }, [sessionId, branch]);
+    if (tab === 'pr') void refreshPr(false, true);
+    return () => { prRequest.current++; };
+  }, [tab, prKey]);
 
   useEffect(() => {
     if (tab !== 'local' || git.clean) { setDiffText(''); return; }
@@ -667,6 +671,12 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
     setOkNotice(null);
     try {
       setOkNotice(await work());
+      if (action === 'commit' || action === 'pull' || action === 'push') {
+        prCache.invalidate();
+        setPrOv(null);
+        onOverview(null);
+        if (tab === 'pr') void refreshPr();
+      }
     } catch (e) {
       setErr((e as Error).message);
     } finally {
@@ -705,7 +715,6 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
 
   const doPush = () => runAction('push', async () => {
     const r = await api.gitPush(sessionId);
-    void refreshPr();
     return `已推送至 ${r.remote}/${r.branch}`;
   });
 
@@ -802,7 +811,7 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
               本地变更{git.files.length > 0 ? ` · ${git.files.length}` : ''}
             </button>
             <button className={`git-tab ${tab === 'pr' ? 'on' : ''}`} aria-pressed={tab === 'pr'} onClick={() => setTab('pr')}>
-              {pr ? `${prNoun} ${prPrefix}${pr.number}` : `创建 ${prNoun}`}
+              {pr ? `${prNoun} ${prPrefix}${pr.number}` : !prOv ? 'PR / MR' : `创建 ${prNoun}`}
             </button>
           </div>
           <button type="button" className="git-workbench-close" aria-label="关闭 Git 工作台" disabled={!!operation} onClick={onClose}>×</button>
@@ -836,7 +845,7 @@ export function GitDialog({ sessionId, git, initialPr, onCommitted, onAskAgent, 
               <div className="git-clean-mark" aria-hidden="true">✓</div>
               <strong>工作区干净</strong>
               <button className="btn-outline" onClick={() => setTab('pr')}>
-                {pr ? `查看 ${prNoun} ${prPrefix}${pr.number}` : `创建 ${prNoun}`}
+                {pr ? `查看 ${prNoun} ${prPrefix}${pr.number}` : !prOv ? 'PR / MR' : `创建 ${prNoun}`}
               </button>
             </div>
           ) : (

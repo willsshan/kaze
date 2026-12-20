@@ -5,9 +5,9 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { MAX_FILE_BYTES, toLf } from './workspace.ts';
 
-function git(cwd: string, args: string[], timeoutMs = 15_000, input?: string): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+export function git(cwd: string, args: string[], timeoutMs = 15_000, input?: string, signal?: AbortSignal): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolvePromise) => {
-    const child = execFile('git', args, { cwd, encoding: 'utf-8', timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, windowsHide: true, env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
+    const child = execFile('git', args, { cwd, encoding: 'utf-8', timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, windowsHide: true, signal, env: { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS_REQUIRE: 'never' } }, (err, stdout, stderr) => {
       resolvePromise({ ok: !err, stdout: stdout ?? '', stderr: stderr || err?.message || '' });
     });
     if (input !== undefined) {
@@ -43,7 +43,7 @@ export type GitStatusInfo = {
 };
 
 /** 读取目录的 Git 分支、同步状态与变更文件清单 */
-export async function gitStatus(dir: string): Promise<GitStatusInfo> {
+export async function gitStatus(dir: string, withStats = true): Promise<GitStatusInfo> {
   if (!dir || !existsSync(dir)) {
     return { isRepo: false, branch: null, clean: true, staged: 0, modified: 0, untracked: 0, ahead: 0, behind: 0, isWorktree: false, files: [] };
   }
@@ -115,7 +115,7 @@ export async function gitStatus(dir: string): Promise<GitStatusInfo> {
   }
 
   // 附带每个文件的增删行数统计（供 Diff 侧栏展示 +N -M，失败时静默降级）
-  if (files.length > 0) {
+  if (withStats && files.length > 0) {
     const numstatRes = await git(repoRoot, ['diff', '--numstat', '-z', 'HEAD']);
     const rawNumstat = numstatRes.ok ? numstatRes.stdout : (await git(repoRoot, ['diff', '--numstat', '-z'])).stdout;
     if (rawNumstat) {
@@ -284,7 +284,7 @@ export async function gitCommitContext(dir: string, paths: unknown, diffFiles: (
 export async function gitCommit(dir: string, message: string, paths?: string[]): Promise<{ sha: string; branch: string | null; summary: string }> {
   const msg = message.trim();
   if (!msg) throw new Error('提交说明不能为空');
-  const st = await gitStatus(dir);
+  const st = await gitStatus(dir, false);
   if (!st.isRepo || !st.repoRoot) throw new Error('当前目录不是 Git 仓库');
   if (st.clean) throw new Error('当前没有未提交的改动');
 

@@ -1,5 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
-import type { BrowserConfig, BrowserStatus, ComputerConfig, ComputerStatus, ComputerTestResult, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, FilePreviewResult, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, ThinkingLevel, TreeEntry, UserQuestion, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
+import type { BehaviorDay, BrowserConfig, BrowserStatus, ComputerConfig, ComputerStatus, ComputerTestResult, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, FilePreviewResult, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, ThinkingLevel, TreeEntry, UserQuestion, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
 export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, ComputerConfig, ComputerStatus, ComputerTestResult, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, FilePreviewResult, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, TreeEntry, UserQuestion, SandboxConfig, SandboxInfo, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
 export type { ServerEnv, ServerLogin, ServerPerm, SshTarget };
@@ -72,7 +72,7 @@ export type Agent = AgentInfo & { sessions: number; schedules: number; isDefault
 export type { CardPreview };
 export type BalanceRow = Balance | { provider: string; providerName: string; topUpUrl: string; error: string };
 export type AgentTemplate = { key: string; name: string; avatar: string; color: string; intro: string };
-export type UsageRow = { purpose: string; calls: number; input: number; cacheRead: number; output: number; costUsd: number };
+export type UsageRow = { purpose: string; calls: number; input: number; cacheRead: number; cacheWrite?: number; output: number; costUsd: number };
 
 let conn: Promise<{ port: number; token: string }> | null = null;
 const connection = () => (conn ??= window.kaze.core());
@@ -206,6 +206,7 @@ export const api = {
     json<ChatSearchResult>(`/search?${new URLSearchParams({ q, ...(opts.role ? { role: opts.role } : {}), ...(opts.days ? { days: String(opts.days) } : {}) })}`, { signal }),
   settings: () => json<Config>('/settings'),
   balance: () => json<BalanceRow[]>('/balance'),
+  behavior: (days = 14) => json<BehaviorDay[]>(`/usage/behavior?days=${days}`),
   usage: (days = 14) => json<UsageRow[]>(`/usage?days=${days}`),
   models: () => json<{ models: ModelInfo[]; defaultModel: string; defaultThinking: Thinking }>('/models'),
   setSessionModel: (id: string, model: string, thinking: Thinking) =>

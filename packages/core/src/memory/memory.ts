@@ -432,18 +432,12 @@ export class MemoryService {
   }
 
   /**
-   * 会话开始时冻结的常驻上下文：人格 + 关于我 + 记忆 + 近况。
-   * 会话进行中写入的记忆不会改这段文字，所以整段能命中缓存。
+   * 完整记忆快照，兼容旧版调用方。实时对话按需读取 SessionMemory 的各层。
    */
   snapshot(now = new Date(), project?: string): { persona: string; memory: string } | null {
     if (!this.available) return null;
     const strip = (md: string) => md.replace(/^#\s.*\n+/, '').trim();
-    const { today, days } = this.recent(now);
-    const recentLines = [
-      `今天（${today.day}）：${today.items.length ? '' : '还没有记录'}`,
-      ...today.items.map((i) => `- ${i}`),
-      ...days.filter((d) => d.summary || d.items.length).map((d) => `${d.day}：${d.summary ?? d.items.join('；').slice(0, LIMITS.dayLine)}`),
-    ];
+    const recentLines = this.recentLines(this.recent(now));
     return {
       persona: strip(this.read('persona')),
       memory: [
@@ -463,6 +457,14 @@ export class MemoryService {
     return `### 项目记忆（${p.path}，只在这个文件夹的对话里有）\n${empty ? '（还是空的）' : body}`;
   }
 
+  private recentLines({ today, days }: { today: DayEntry; days: DayEntry[] }) {
+    return [
+      `今天（${today.day}）：${today.items.length ? '' : '还没有记录'}`,
+      ...today.items.map((i) => `- ${i}`),
+      ...days.filter((d) => d.summary || d.items.length).map((d) => `${d.day}：${d.summary ?? d.items.join('；').slice(0, LIMITS.dayLine)}`),
+    ];
+  }
+
   overview(now = new Date()) {
     const files = Object.fromEntries(
       (['about', 'memory', 'persona'] as Target[]).map((t) => {
@@ -471,8 +473,7 @@ export class MemoryService {
       }),
     ) as Record<Target, { path: string; content: string; chars: number; limit: number }>;
     const recent = this.recent(now);
-    const snap = this.snapshot(now)!;
-    const recentText = snap.memory.slice(snap.memory.indexOf('### 近况'));
+    const recentText = this.recentLines(recent).join('\n');
     return {
       dir: join(this.vault().root, KAZE_AREA),
       dailyFolder: this.dailyFolder(),

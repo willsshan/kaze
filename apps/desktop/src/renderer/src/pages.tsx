@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, formatCost, formatTokens, resetConnection, type BalanceRow, type Config, type JournalDetail, type JournalEntry, type ModelInfo, type NotesInfo, type SandboxInfo, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, resetConnection, type UsageRow, type BalanceRow, type Config, type JournalDetail, type JournalEntry, type ModelInfo, type NotesInfo, type SandboxInfo, type Thinking } from './api.ts';
 import { clampTo, levelsOf, levelsSummary } from './picker.tsx';
 import { ProviderSetup } from './providers.tsx';
 import { APPROVAL } from './workspace.tsx';
@@ -7,6 +7,7 @@ import { AboutUpdate } from './update.tsx';
 import { Appearance } from './theme.tsx';
 import { BrowserSettings } from './rich.tsx';
 import { ComputerSettings } from './computer.tsx';
+import { BehaviorPanel } from './behavior.tsx';
 import { DiffViewer } from './diff.tsx';
 
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
@@ -346,26 +347,29 @@ function KeyRow({ provider, label, placeholder, valid, onSaved, setMsg }: {
 // ---------- 用量 ----------
 
 export function Usage() {
-  const [rows, setRows] = useState<{ purpose: string; calls: number; input: number; cacheRead: number; output: number; costUsd: number }[]>([]);
+  const [rows, setRows] = useState<UsageRow[]>([]);
+  const [behavior, setBehavior] = useState<Awaited<ReturnType<typeof api.behavior>> | null>();
   useEffect(() => {
     void api.usage(14).then(setRows);
+    void api.behavior(14).then(setBehavior, () => setBehavior(null));
   }, []);
   const total = rows.reduce((s, r) => s + r.costUsd, 0);
-  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记', approve: '替你审批命令', route: '群聊挑人', subagent: '子代理调研/审查', 'commit-message': '生成提交消息' };
+  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记', approve: '独立审核与命令审批', route: '群聊挑人', subagent: '子代理调研/审查', 'commit-message': '生成提交消息' };
   return (
     <div className="page">
       <div className="drag page-drag" />
       <h1>用量 · 近 14 天</h1>
       <Balances />
+      <BehaviorPanel days={behavior} />
       <p className="muted usage-note">费用按模型目录价格估算，以服务商账单为准。合计 {formatCost(total)}</p>
       <section className="box">
-        <div className="row head"><span>用途</span><span>调用</span><span>输入</span><span>缓存命中</span><span>输出</span><span>费用</span></div>
+        <div className="row head"><span>用途</span><span>调用</span><span>输入</span><span title="服务商报告的缓存读取量占总输入量的比例，分母含缓存写入">缓存命中</span><span>输出</span><span>费用</span></div>
         {rows.map((r) => (
           <div className="row" key={r.purpose}>
             <span>{names[r.purpose] ?? r.purpose}</span>
             <span>{r.calls}</span>
-            <span>{formatTokens(r.input + r.cacheRead)}</span>
-            <span>{Math.round((r.cacheRead / Math.max(1, r.input + r.cacheRead)) * 100)}%</span>
+            <span>{formatTokens(r.input + r.cacheRead + (r.cacheWrite ?? 0))}</span>
+            <span>{Math.round((r.cacheRead / Math.max(1, r.input + r.cacheRead + (r.cacheWrite ?? 0))) * 100)}%</span>
             <span>{formatTokens(r.output)}</span>
             <span>{formatCost(r.costUsd)}</span>
           </div>

@@ -1341,6 +1341,11 @@ export function createApp(deps: AppDeps) {
     }));
     return c.json(out);
   });
+  app.get('/usage/behavior', (c) => {
+    const days = Number(c.req.query('days') ?? 14);
+    if (!Number.isInteger(days) || days < 1 || days > 365) return c.json({ error: '范围应为 1 到 365 天' }, 400);
+    return c.json(store.behaviorSince(Date.now() - days * 86_400_000));
+  });
   app.get('/usage', (c) => {
     const days = Number(c.req.query('days') ?? 14);
     return c.json(store.usageSince(Date.now() - days * 86_400_000));

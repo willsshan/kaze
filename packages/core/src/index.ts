@@ -3,6 +3,7 @@ export { cjkNgrams, indexText, matchQuery } from './search/cjk.ts';
 export { searchChats, snippet, plainText, type ChatSearchResult, type ChatSearchSession, type ChatHit, type Segment } from './search/chats.ts';
 export { startCore, type CoreInfo, type Notice } from './main.ts';
 export type { Schedule, Repeat } from './schedule/schedule.ts';
+export type { BehaviorDay } from './agent/metrics.ts';
 export { Store, type Session } from './store.ts';
 export { ConfigStore, DEFAULT_CONFIG, DEFAULT_BROWSER_CONFIG, DEFAULT_SANDBOX_CONFIG, DEFAULT_COMPUTER_CONFIG, THINKING_LEVELS, type Config, type BrowserConfig, type SandboxConfig, type ComputerConfig, type ComputerBackend, type ThinkingLevel } from './config.ts';
 export type { ComputerStatus, ComputerTestResult } from './computer/manager.ts';

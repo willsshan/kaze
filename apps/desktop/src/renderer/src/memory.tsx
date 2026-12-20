@@ -91,7 +91,7 @@ export function Memory({ agent, project, onOpenJournal, onGoSettings }: { agent?
         </div>
         <aside className="memory-side">
           <div className="resident">
-            <div className="muted small">每次对话常驻的记忆</div>
+            <div className="muted small">可用记忆量估算</div>
             <div className="resident-num">{formatTokens(used)} / {formatTokens(r.budget)} token</div>
             <div className="seg">
               {(['persona', 'about', 'memory', 'recent'] as const).map((k, i) => (
@@ -99,6 +99,7 @@ export function Memory({ agent, project, onOpenJournal, onGoSettings }: { agent?
               ))}
             </div>
             <div className="muted small">人格 {r.persona} · 关于我 {r.about} · 记忆 {r.memory} · 近况 {r.recent}</div>
+            <div className="muted small">人格随对话加载，其他内容按本轮需求选取。</div>
           </div>
           <div className="side-title">最近改动</div>
           {!data.recentChanges.length && <p className="muted small">还没有改动。和 {who} 聊天时说「记住……」，或者等对话结束后的后台复盘。</p>}
@@ -261,7 +262,7 @@ function Recent({ data }: { data: Extract<MemoryOverview, { available: true }> }
         {today.items.length ? <ul>{today.items.map((i, k) => <li key={k}>{i}</li>)}</ul> : <p className="muted">今天还没有记录。对话结束后，后台复盘会把今天做的事记到这里。</p>}
         {!!today.items.length && <button className="link small" onClick={() => void window.kaze.openNote(`${root}/${todayPath}`)}>打开今天的日记</button>}
       </div>
-      <div className="file-head"><strong>前 6 天</strong><span className="muted small">每天压成一句，常驻在对话里；更早的每周并入「关于我」的长期情况</span></div>
+      <div className="file-head"><strong>前 6 天</strong><span className="muted small">每天压成一句，提及近况时按需读取。更早的每周并入「关于我」的长期情况</span></div>
       <div className="recent-box">
         {days.map((d) => (
           <div key={d.day} className="day-row">

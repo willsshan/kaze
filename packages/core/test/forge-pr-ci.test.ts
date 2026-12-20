@@ -219,6 +219,21 @@ describe('2. GitHub（gh）PR · CI · 行级评论 · Worktree 安全合并全�
     expect(((createdRes.details as { activity: Activity }).activity).kind).toBe('pr');
     expect(calls).toContain('git push -u -- origin HEAD:refs/heads/kaze/fix-ci');
 
+    // 本轮已经单独推送时，PR 工具不再推送。若目标或提交有变也不自动补推。
+    const prior = {
+      remote: 'origin', branch: 'kaze/fix-ci', url: 'git@github.com:acme/webapp.git',
+      sha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt.worktreePath, encoding: 'utf8' }).trim(),
+    };
+    const afterPush = workspaceTools({
+      sessionId: 's2', workspace: new Workspace(wt.worktreePath), changes: new Changes(store.db),
+      priorPush: () => prior, confirm: async (req) => req.kind === 'command' && !req.command.includes('git push'),
+    }).find((tool) => tool.name === 'pr_create')!;
+    const reused = await afterPush.execute('c2', { title: 'fix: handle edge case', body: 'Fixes CI regression' });
+    expect((reused.content[0] as { text: string }).text).toContain('#88');
+    await expect(prCreate(wt.worktreePath, { title: 'stale' }, { ...prior, sha: 'stale' })).rejects.toThrow('提交');
+    await expect(prCreate(wt.worktreePath, { title: 'wrong target' }, { ...prior, remote: 'wrong' })).rejects.toThrow('仓库');
+    expect(calls.filter((c) => c.startsWith('git push'))).toHaveLength(1);
+
     // 查看 PR：同时拿到 CI 失败 job_id 与行级评论 comment_id=7712
     const viewText = ((await viewTool.execute('v1', {})).content[0] as { text: string }).text;
     expect(viewText).toContain('失败 1');
