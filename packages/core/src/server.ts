@@ -661,6 +661,20 @@ export function createApp(deps: AppDeps) {
     return c.json(groupChat.groupOf(id) ? groupChat.display(id) : runtime.displayMessages(id));
   });
 
+  app.put('/sessions/:id/attachments/:revision', async c => {
+    const id = c.req.param('id');
+    if (!store.getSession(id)) return c.json({ error: '会话不存在' }, 404);
+    if (runtime.isBusy(id)) return c.json({ error: '请等本轮回答结束后再保存。' }, 409);
+    try {
+      const input = await c.req.json<import('./workspace/office.ts').OfficeInput>();
+      const file = await runtime.editOffice(id, c.req.param('revision'), input);
+      if (!file) return c.json({ error: '附件已变化或不存在，请重新打开后再编辑。' }, 409);
+      return c.json(file);
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 400);
+    }
+  });
+
   app.post('/sessions/:id/chat', async (c) => {
     const id = c.req.param('id');
     const body = await c.req.json<{ text: string; images?: { data: string; mimeType: string }[] }>();

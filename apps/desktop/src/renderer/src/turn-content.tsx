@@ -1,6 +1,6 @@
 import { Fragment, type ComponentProps, type ReactNode } from 'react';
 import type { TurnPart } from '@kaze/core';
-import type { Turn } from './live.ts';
+import { documentOutputs, type Turn } from './live.ts';
 import { ActivityList } from './workspace.tsx';
 
 type ToolPart = Extract<TurnPart, { kind: 'tool' }>;
@@ -35,6 +35,7 @@ export function AssistantContent({ turn, pendingQuestion, renderText, ...activit
     ...(turn.tools ?? []).map((label, i): ToolPart => ({ kind: 'tool', id: `legacy-${i}`, name: '', label, status: 'done' })),
     ...(turn.text ? [{ kind: 'text' as const, text: turn.text }] : []),
   ];
+  const previews = !turn.streaming && activityProps.onPreviewFile ? documentOutputs(activities, activityProps.changes) : [];
   const byId = new Map(activities.map((activity) => [activity.id, activity]));
   const inlineIds = new Set(parts.flatMap((part) => part.kind === 'tool' ? [part.id] : []));
   const unmatched = activities.filter((activity) => !inlineIds.has(activity.id));
@@ -71,6 +72,10 @@ export function AssistantContent({ turn, pendingQuestion, renderText, ...activit
         );
       })}
       {!!unmatched.length && lastPart?.kind !== 'text' && <ActivityList items={unmatched} {...activityProps} />}
+      {previews.map(path => <button key={path} type="button" className="document-output" title={'预览 ' + path}
+        onClick={() => activityProps.onPreviewFile?.(path)}>
+        <strong>{path.split(/[\\/]/).at(-1)}</strong><span>预览全文 →</span>
+      </button>)}
       {turn.verification && <div className={`turn-check ${turn.verification.state}`} role="status">{turn.verification.text}</div>}
       {showWaiting && <div className="turn-wait" role="status"><span className="cmd-spin" />处理中…</div>}
     </div>

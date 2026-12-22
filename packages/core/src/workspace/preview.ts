@@ -1,6 +1,6 @@
 // 工作区文件树浏览与直接预览（供桌面端右侧文件浏览/预览抽屉与点击引用芯片/路径链接使用）：
 // 严格遵守 Workspace 路径安全边界与 sensitivePaths 敏感目录拦截，零新增外部依赖，
-// 支持代码/文本（带行号区间高亮）、Markdown、图片（dataUrl）及 Word/PDF/Excel 文档内容预览。
+// 支持代码/文本（带行号区间高亮）、Markdown、图片（dataUrl）及 Word/PPT/PDF/Excel 文档内容预览。
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute } from 'node:path';

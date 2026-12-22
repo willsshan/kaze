@@ -5,14 +5,14 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import { useDialogFocus } from './interaction.ts';
-import { localMarkdownPath, remarkInboxLinks, remarkPresentation, safeMarkdownUrl, scopeDiagram, tableTsv } from './markdown-utils.ts';
+import { localMarkdownPath, remarkDocumentLinks, remarkPresentation, safeMarkdownUrl, scopeDiagram, tableTsv } from './markdown-utils.ts';
 import 'katex/dist/katex.min.css';
 import './markdown.css';
 
 type Context = { streaming: boolean; onOpenFile?: (path: string) => void };
 const MarkdownContext = createContext<Context>({ streaming: false });
 const plugins = [remarkGfm, remarkMath, remarkPresentation];
-const previewPlugins = [...plugins, remarkInboxLinks];
+const previewPlugins = [...plugins, remarkDocumentLinks];
 const rehypePlugins: ComponentProps<typeof Markdown>['rehypePlugins'] = [[rehypeKatex, { strict: false, throwOnError: false, trust: false, maxExpand: 1000 }]];
 
 /** 最多每 80ms 更新一次 Markdown，结束时立即呈现最后的内容。 */

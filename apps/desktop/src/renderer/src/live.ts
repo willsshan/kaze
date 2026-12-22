@@ -1,9 +1,25 @@
 import { useSyncExternalStore } from 'react';
-import type { Activity, TurnPart } from '@kaze/core';
+import type { Activity, ChangeSummary, TurnPart } from '@kaze/core';
 import type { ApprovalEvent, ChatEvent, DisplayMessage, QuestionEvent } from './api.ts';
 
 /** looking：当前模型看不了图，正由这个模型替它看图；retrying：流意外中断正在自动重试 */
 export type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean; looking?: string; retrying?: string; stepStart?: number; turnKey?: string };
+
+// 从成功的本机改动构建最终入口。回复省略路径、同一文件修改多次、重开历史会话都能还原。
+export function documentOutputs(activities: Activity[], changes: ReadonlyMap<number, Pick<ChangeSummary, 'reverted'>>) {
+  const files = new Map<string, string>();
+  function record(path: string, id: number, deleted: boolean) {
+    if (changes.get(id)?.reverted || !/\.(?:mdx?|markdown|txt|docx?|xlsx?|pptx|pdf)$/i.test(path)) return;
+    const key = /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path;
+    if (deleted) files.delete(key);
+    else files.set(key, path);
+  }
+  for (const a of activities) {
+    if (a.kind === 'file' && !a.server) record(a.path, a.changeId, !!a.isDeleted);
+    if (a.kind === 'patch') for (const f of a.files) record(f.path, f.changeId, f.action === 'delete');
+  }
+  return Array.from(files.values());
+}
 
 type ContentEvent = Extract<ChatEvent, { type: 'assistant_step' | 'correction' | 'delta' | 'thinking' | 'retry' | 'tool' | 'output' | 'activity' }>;
 

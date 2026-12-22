@@ -99,3 +99,22 @@ describe('收件箱草稿预览', () => {
     expect(render('`' + path + '`')).toContain('<code>' + path + '</code>');
   });
 });
+
+describe('本机文档预览', () => {
+  const preview = (text: string) => renderToStaticMarkup(<ChatMarkdown onOpenFile={() => {}}>{text}</ChatMarkdown>);
+  it('旧回复里的行内代码和单独一行的 Windows 绝对路径可点击', () => {
+    const md = 'D:\\Download\\未命名 2.md';
+    const doc = 'C:\\Users\\test\\Documents\\关于进一步加强全员安全意识的通知.docx';
+    for (const path of [md, doc]) {
+      const html = preview('已排版：\x60' + path + '\x60。\n\n保存到：\n\n' + path);
+      expect(html.match(/class="md-file-link"/g)).toHaveLength(2);
+      expect(html).toContain('title="预览 ' + path.replaceAll('\\', '/') + '"');
+      expect(html).toContain(path + '</button>。');
+    }
+  });
+  it('不把远程链接、相对穿越路径或命令示例变为本机按钮', () => {
+    for (const s of ['https://example.org/Users/a/test.md', '\x60D:\\a\\..\\test.docx\x60', '\x60cat D:\\a\\test.md\x60',
+      '~~~\nC:\\Docs\\file.pdf\n~~~', '[C:\\Docs\\file.pdf](https://example.org)', '\\\\server\\share\\a.md'])
+      expect(preview(s)).not.toContain('md-file-link');
+  });
+});

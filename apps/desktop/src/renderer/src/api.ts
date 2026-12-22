@@ -201,6 +201,8 @@ export const api = {
   changeDiff: (id: number) => json<{ path: string; diff: string; isNew: boolean; isDeleted?: boolean }>(`/changes/${id}`),
   revertChange: (id: number) => json<ChangeSummary>(`/changes/${id}/revert`, { method: 'POST' }),
   session: (id: string) => json<SessionDetail>(`/sessions/${id}`),
+  saveAttachment: (id: string, revision: string, draft: import('@kaze/core').OfficeInput) =>
+    json<import('@kaze/core').OfficeFile>(`/sessions/${encodeURIComponent(id)}/attachments/${encodeURIComponent(revision)}`, { method: 'PUT', body: JSON.stringify(draft) }),
   messages: (id: string) => json<DisplayMessage[]>(`/sessions/${id}/messages`),
   search: (q: string, opts: { role?: 'user' | 'assistant'; days?: number } = {}, signal?: AbortSignal) =>
     json<ChatSearchResult>(`/search?${new URLSearchParams({ q, ...(opts.role ? { role: opts.role } : {}), ...(opts.days ? { days: String(opts.days) } : {}) })}`, { signal }),

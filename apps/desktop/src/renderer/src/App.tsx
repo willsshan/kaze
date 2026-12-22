@@ -23,6 +23,8 @@ import { ComputerApproval } from './computer.tsx';
 import { DshImportDialog } from './dsh.tsx';
 import { prCache } from './pr-cache.ts';
 import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionCard, ResourcePickerButton, useFileMentions } from './coding.tsx';
+import { OfficePreview } from './office.tsx';
+import type { OfficeFile, OfficeInput } from '@kaze/core';
 import { FileDrawer, SessionMenu } from './files.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
@@ -1008,7 +1010,19 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   const [showGit, setShowGit] = useState(false);
   /** 右侧文件浏览/预览抽屉：showFiles 控制展开，previewPath 为具体预览文件路径 */
   const [showFiles, setShowFiles] = useState(false);
-  const [previewPath, setPreviewPath] = useState<{ path: string; markdown?: boolean } | null>(null);
+  const [previewPath, setPreviewPath] = useState<{ path: string; markdown?: boolean; office?: OfficeFile } | null>(null);
+  const officeDrafts = useRef(new Map<string, OfficeInput>());
+  const saveOffice = async (revision: string, draft: OfficeInput) => {
+    const file = await api.saveAttachment(sessionId, revision, draft);
+    setTurns(turns => turns.map(t => !t.activity ? t : { ...t, activity: t.activity.map(a =>
+      'revision' in a && a.revision === revision ? file : a) }));
+    setPreviewPath(p => p?.office?.revision === revision ? { path: file.filename, office: file } : p);
+  };
+  const openOfficePreview = useCallback((office: OfficeFile) => {
+    setPreviewPath({ path: office.filename, office });
+    setShowFiles(true);
+  }, []);
+  const closePreview = () => { setShowFiles(false); setPreviewPath(null); };
   const openFilePreview = useCallback((path: string) => {
     setPreviewPath({ path });
     setShowFiles(true);
@@ -1664,7 +1678,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
               {t.compacting && <div className="compacting">对话比较长了，正在把前面的内容整理成摘要…</div>}
               {t.looking && <div className="compacting">{models.find((m) => m.ref === detail?.model)?.name ?? '现在的模型'} 看不了图，正在请 {t.looking} 看图、把图里的字抄下来…</div>}
               {t.retrying && <div className="compacting">{t.retrying}</div>}
-              <AssistantContent turn={t} pendingQuestion={!!question} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview} showLocalScope={!!detail?.server}
+              <AssistantContent turn={t} pendingQuestion={!!question} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview} onPreviewOffice={openOfficePreview} showLocalScope={!!detail?.server}
                 onAllowWrite={detail?.server && !detail.server.missing && detail.server.perm === 'read' ? () => void changeServerPerm('ask')
                   : detail?.database && !detail.database.missing && detail.database.perm === 'read' ? () => void changeDbPerm('ask') : undefined}
                 renderText={(text) => {
@@ -1857,11 +1871,14 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         </div>
       </div>
       </div>
-      {showFiles && (
+      {showFiles && (previewPath?.office ?
+        <OfficePreview key={previewPath.office.revision ?? previewPath.office.id} file={previewPath.office} onClose={closePreview}
+          drafts={officeDrafts.current} onSave={draft => saveOffice(previewPath.office!.revision!, draft)} /> :
         <FileDrawer
           sessionId={sessionId}
           workspace={detail?.workspaceMissing ? null : detail?.workspace}
           changes={changes}
+          selection={previewPath}
           activePath={previewPath?.path ?? null}
           fromMarkdown={previewPath?.markdown}
           onSelectPath={(path) => setPreviewPath(path ? { path } : null)}
@@ -1871,7 +1888,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
             inputRef.current?.focus();
           } : undefined}
           onViewDiff={setViewing}
-          onClose={() => { setShowFiles(false); setPreviewPath(null); }}
+          onClose={closePreview}
         />
       )}
       </div>

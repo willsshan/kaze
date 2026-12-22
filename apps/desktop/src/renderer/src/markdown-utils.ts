@@ -29,24 +29,30 @@ export function remarkPresentation() {
   };
 }
 
-/** 助手常把草稿路径写成行内代码或纯文本。只在支持预览的视图生成链接。 */
-export function remarkInboxLinks() {
+/** 已有会话里的本地文档也能按需预览。路径只绑定按钮，绝不在渲染消息时读盘。 */
+export function remarkDocumentLinks() {
   return (tree: Root) => {
     visit(tree, (node, index, parent) => {
       if (node.type === 'link' || node.type === 'linkReference') return SKIP;
       if (!parent || index == null || (node.type !== 'inlineCode' && node.type !== 'text')) return;
       const value = node.value;
-      const pattern = node.type === 'inlineCode'
+      const inbox = node.type === 'inlineCode'
         ? /^(?:\.\/)?Kaze[\\/]Inbox[\\/][^\r\n<>:*?"|]+\.md$/gi
         : /(?<![\w./\\-])(?:\.\/)?Kaze[\\/]Inbox[\\/][^\s<>:*?"|，。；、]+?\.md(?![\w/\\]|\.\w)/gi;
+      const absolute = /(?<![\w./\\:@%?=&-])(?:[a-z]:[\\/]|\/(?:Users|home|tmp|var|private)\/|~\/)[^<>\r\n:*?"|\x60，。；、]{1,1024}?\.(?:mdx?|markdown|txt|docx?|xlsx?|pptx|pdf)(?![\w/\\]|\.\w)/gi;
+      const matches = [...value.matchAll(absolute), ...value.matchAll(inbox)].sort((a, b) => a.index - b.index);
       const parts: (Link | Text)[] = [];
       let start = 0;
-      for (const match of value.matchAll(pattern)) {
-        const path = match[0].replaceAll('\\', '/').replace(/^\.\//, '');
-        if (path.split('/').some((part) => !part || part.startsWith('.'))) continue;
+      for (const match of matches) {
+        if (match.index < start) continue;
+        const raw = match[0];
+        if (node.type === 'inlineCode' && raw !== value) continue;
+        const path = raw.replaceAll('\\', '/').replace(/^\.\//, '');
+        if (path.includes('//')) continue;
+        if (path.split('/').some(part => part.startsWith('.')) || /[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/.test(path)) continue;
         if (match.index > start) parts.push({ type: 'text', value: value.slice(start, match.index) });
-        parts.push({ type: 'link', url: path.replaceAll('%', '%25'), children: [{ type: 'text', value: match[0] }] });
-        start = match.index + match[0].length;
+        parts.push({ type: 'link', url: path.replaceAll('%', '%25'), children: [{ type: 'text', value: raw }] });
+        start = match.index + raw.length;
       }
       if (!start) return;
       if (start < value.length) parts.push({ type: 'text', value: value.slice(start) });

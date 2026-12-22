@@ -5,6 +5,8 @@ import { Diff } from './pages.tsx';
 import { Masked, ServerIcon } from './servers.tsx';
 import { SqlBlock } from './databases.tsx';
 import { BrowserCard, HtmlCard } from './rich.tsx';
+import { OfficeCard } from './office.tsx';
+import type { OfficeFile } from '@kaze/core';
 import { ComputerCard } from './computer.tsx';
 import { QuestionHistoryCard } from './question-history.tsx';
 import { PatchCard, PrCard } from './coding.tsx';
@@ -163,7 +165,8 @@ function FileRow({ a, change, onView, onRevert, onPreview }: {
       )}
       <span className="file-stat"><span className="add">+{a.added}</span> <span className="del">−{a.removed}</span></span>
       <span className="spacer" />
-      <button className="link" onClick={onView}>查看</button>
+      {canPreview && <button className="link" onClick={() => onPreview(a.path)}>预览</button>}
+      <button className="link" onClick={onView}>查看改动</button>
       {reverted ? <span className="muted small">已撤销</span> : <button className="link" disabled={change ? !change.canRevert : false} title={change && !change.canRevert ? '这个文件之后又被改过了' : '恢复成改之前的样子'} onClick={onRevert}>撤销</button>}
     </div>
   );
@@ -311,17 +314,20 @@ function SubagentCard({ a }: { a: Extract<Activity, { kind: 'subagent' }> }) {
 }
 
 /** 一轮回答里执行的命令、改过的文件和步骤清单 */
-export function ActivityList({ items, changes, onView, onRevert, onPreviewFile, onAllowWrite, showLocalScope }: {
+export function ActivityList({ items, changes, onView, onRevert, onPreviewFile, onPreviewOffice, onAllowWrite, showLocalScope }: {
   items: Activity[]; changes: Map<number, ChangeSummary>;
   onView: (changeId: number) => void; onRevert: (changeId: number) => void;
   onPreviewFile?: (path: string) => void;
+  onPreviewOffice?: (file: OfficeFile) => void;
   showLocalScope?: boolean;
   /** 服务器、数据库「只看」拦下了命令或 SQL：把这个对话改成「每步问我」（已经不是只看就不给） */
   onAllowWrite?: () => void;
 }) {
   return (
     <div className="activity">
-      {items.map((a) => a.kind === 'command'
+      {items.map((a) => a.kind === 'word' || a.kind === 'pdf' || a.kind === 'ppt' || a.kind === 'excel'
+        ? <OfficeCard key={a.id} file={a} onPreview={onPreviewOffice} />
+        : a.kind === 'command'
         ? <CommandBlock key={a.id} a={a} onAllowWrite={onAllowWrite} showLocalScope={showLocalScope} />
         : a.kind === 'todo'
           ? <TodoCard key="todo" a={a} />

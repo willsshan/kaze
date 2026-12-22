@@ -1,3 +1,4 @@
+import { officeTool } from './writing.ts';
 import { classifySql } from '../databases/sql.ts';
 import { classifyServerCommand } from '../ssh/policy.ts';
 import { gitDestinations } from './git-intent.ts';
@@ -12,8 +13,14 @@ const remoteRead = new Set(['server_run', 'server_read_file', 'db_schema', 'db_q
 /** 同一份白名单用于模型声明和执行，先与会话/规划模式的上限取交集。 */
 export function available(turn: TurnContext, name: string): boolean {
   if (turn.answerOnly) return false;
-  if (helpers.has(name)) return !turn.standaloneGit || name === 'ask_user';
+  if (turn.formatPath) return ['read_file', 'edit_file', 'write_file', 'ask_user'].includes(name);
+  if (turn.attachmentOnly) return turn.officeTools.includes(name) || name === 'ask_user';
   const scope = turn.scope;
+  if (officeTool.test(name)) {
+    const hasSource = scope.lookup || scope.servers.length > 0 || scope.databases.length > 0;
+    return !turn.standaloneGit && (!scope.requested || turn.officeTools.includes(name) && hasSource);
+  }
+  if (helpers.has(name)) return !turn.standaloneGit || name === 'ask_user';
   if (resourceTools.has(name)) return scope.lookup;
   if (scope.lookup || (scope.requested && !scope.servers.length && !scope.databases.length)) return false;
   if (turn.schedule.probe && name === 'db_schema') return false;

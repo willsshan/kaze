@@ -1,4 +1,4 @@
-// 读 Word、PDF、Excel：转成纯文字给模型看。只读不改（改了存回去格式会坏）。
+// 读 Word、PPT、PDF、Excel：转成纯文字给模型看。只读不改（改了存回去格式会坏）。
 // Word（.docx）自己解析，保留标题、列表和表格；PDF 用 pdf.js（unpdf）；Excel 用 SheetJS，新旧格式都认；
 // 老的 .doc / .rtf / .odt 在 macOS 上交给系统自带的 textutil。
 import { execFile } from 'node:child_process';
@@ -13,7 +13,7 @@ import { WorkspaceError, size } from './workspace.ts';
 XLSX.set_cptable(cptable);
 
 /** 能转成文字来读的文件 */
-export const DOCUMENT_EXT = /\.(docx|pdf|xlsx|xlsm|xls|ods|numbers|doc|rtf|odt)$/i;
+export const DOCUMENT_EXT = /\.(docx|pptx|pdf|xlsx|xlsm|xls|ods|numbers|doc|rtf|odt)$/i;
 export const MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
 const SHEET_EXT = new Set(['.xlsx', '.xlsm', '.xls', '.ods', '.numbers']);
 const TEXTUTIL_EXT = new Set(['.doc', '.rtf', '.odt']);
@@ -40,6 +40,7 @@ export async function readDocument(abs: string): Promise<string> {
     const buf = readFileSync(abs);
     text =
       ext === '.docx' ? docxText(buf) :
+      ext === '.pptx' ? pptxText(buf) :
       ext === '.pdf' ? await pdfText(buf) :
       SHEET_EXT.has(ext) ? sheetText(buf) :
       await textutil(abs, ext);
@@ -162,6 +163,34 @@ function renderTable(rows: string[][]): string {
   const width = Math.max(...rows.map((r) => r.length));
   const line = (r: string[]) => `| ${Array.from({ length: width }, (_, i) => (r[i] ?? '').replace(/\|/g, '\\|')).join(' | ')} |`;
   return ['', line(rows[0]), `|${' --- |'.repeat(width)}`, ...rows.slice(1).map(line), ''].join('\n');
+}
+
+/** 只读幻灯片文本，不执行嵌入内容。按演示文稿关系表排序，避免调整页序后仍按文件名展示。 */
+export function pptxText(buf: Uint8Array) {
+  let size = 0;
+  const files = unzipSync(buf, { filter: f => {
+    if (!/^ppt\/(?:presentation\.xml|_rels\/presentation\.xml\.rels|slides\/slide\d+\.xml)$/.test(f.name)) return false;
+    if ((size += f.originalSize) > MAX_DOCUMENT_BYTES) throw new WorkspaceError('幻灯片文字过多');
+    return true;
+  } });
+  const xml = (name: string) => files[name] ? strFromU8(files[name]) : '';
+  const targets = new Map<string, string>();
+  for (const [tag] of xml('ppt/_rels/presentation.xml.rels').matchAll(/<Relationship\s[^>]*>/g)) {
+    const id = /\bId="([^"]+)"/.exec(tag)?.[1];
+    const slide = /\bTarget="(?:\/ppt\/)?(slides\/slide\d+\.xml)"/.exec(tag)?.[1];
+    if (id && slide) targets.set(id, 'ppt/' + slide);
+  }
+  const slides = [...xml('ppt/presentation.xml').matchAll(/<p:sldId\s[^>]*?r:id="([^"]+)"/g)]
+    .map(m => targets.get(m[1])).filter((s): s is string => !!s && !!files[s]);
+  if (!slides.length) throw new WorkspaceError('没有找到可读取的幻灯片');
+  const seen = new Set<string>();
+  return slides.map((name, i) => {
+    if (seen.has(name)) throw new WorkspaceError('幻灯片引用重复');
+    seen.add(name);
+    const lines = xml(name).split('</a:p>').map(p => [...p.matchAll(/<a:t(?:\s[^>]*)?>([^<]*)<\/a:t>/g)]
+      .map(m => decodeXml(m[1])).join('')).filter(Boolean);
+    return ['--- 第 ' + (i + 1) + ' 页 ---', ...lines].join('\n');
+  }).join('\n\n');
 }
 
 // ---------- PDF ----------

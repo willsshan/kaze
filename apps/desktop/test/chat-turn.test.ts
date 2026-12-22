@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatEvent } from '@kaze/core';
-import { endTurnStream, updateTurnContent, type Turn } from '../src/renderer/src/live.ts';
+import { documentOutputs, endTurnStream, updateTurnContent, type Turn } from '../src/renderer/src/live.ts';
 
 describe('实时对话过程', () => {
   it('按顺序展示文字和工具，重试只丢弃当前模型步骤', () => {
@@ -39,4 +39,21 @@ describe('实时对话过程', () => {
     expect(stopped.parts).toMatchObject([{ kind: 'tool', status: 'stopped' }]);
     expect(stopped.activity).toMatchObject([{ kind: 'command', status: 'stopped', output: 'test output' }]);
   });
+});
+
+it('文档交付入口来自成功的本机改动，排除远端、撤销和删除，同一路径只出现一次', () => {
+  const file = { kind: 'file' as const, isNew: false, path: 'D:\\Download\\未命名 2.md', added: 8, removed: 4 };
+  const output = documentOutputs([
+    { ...file, id: 'a', changeId: 1 },
+    { ...file, id: 'b', path: 'd:/Download/未命名 2.md', changeId: 2 },
+    { ...file, id: 'c', path: 'private.md', changeId: 3, server: 'host' },
+    { ...file, id: 'd', path: 'removed.md', changeId: 4 },
+    { ...file, id: 'e', path: 'reverted.md', changeId: 5 },
+    { ...file, id: 'f', path: 'helper.js', changeId: 6 },
+    { kind: 'patch', id: 'g', files: [
+      { path: 'removed.md', changeId: 7, action: 'delete', added: 0, removed: 5 },
+      { path: 'draft.md', changeId: 8, action: 'add', added: 5, removed: 0 },
+    ] },
+  ], new Map([[5, { reverted: true }]]));
+  expect(output).toEqual(['d:/Download/未命名 2.md', 'draft.md']);
 });

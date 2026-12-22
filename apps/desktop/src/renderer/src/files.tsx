@@ -123,7 +123,7 @@ export function FileDrawer({
   sessionId,
   workspace,
   changes,
-  activePath, fromMarkdown = false, onMarkdownPath,
+  activePath, selection, fromMarkdown = false, onMarkdownPath,
   onSelectPath,
   onAttachRef,
   onViewDiff,
@@ -134,6 +134,8 @@ export function FileDrawer({
   changes: ChangeSummary[];
   /** 当前要直接预览的文件路径（可带 :start-end / #Lstart-Lend）；null 表示展示目录浏览视图 */
   activePath: string | null;
+  /** 再次点击相同路径时刷新已打开的预览。 */
+  selection?: object | null;
   fromMarkdown?: boolean;
   onMarkdownPath: (path: string) => void;
   onSelectPath: (path: string | null) => void;
@@ -200,7 +202,7 @@ export function FileDrawer({
       .catch((e: Error) => { if (!cancelled) { setPreview(null); setFileErr(e.message); } })
       .finally(() => { if (!cancelled) setLoadingFile(false); });
     return () => { cancelled = true; };
-  }, [sessionId, activePath, fromMarkdown]);
+  }, [sessionId, activePath, fromMarkdown, selection]);
 
   // 文本文件若带行号高亮区间，自动滚动定位到起始行
   useEffect(() => {
@@ -258,7 +260,7 @@ export function FileDrawer({
 
   const liveChanges = changes.filter((c) => !c.reverted);
   const matchedChange = preview ? [...liveChanges].reverse().find((c) => c.path === preview.path) : undefined;
-  const isMarkdown = preview?.kind === 'text' && (preview.ext === '.md' || preview.ext === '.mdx');
+  const isMarkdown = preview?.kind === 'text' && (preview.ext === '.md' || preview.ext === '.mdx' || preview.ext === '.markdown');
 
   return (
     <FilePane>

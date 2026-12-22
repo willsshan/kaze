@@ -1,3 +1,4 @@
+import { markdownTarget, writingIntent } from './writing.ts';
 import { editScope, type EditScope } from './edit-scope.ts';
 import type { Delivery } from './delivery.ts';
 import type { PushedBranch } from '../workspace/forge.ts';
@@ -11,6 +12,10 @@ import { emptyScope, resourceScope, type ResourceScope, type ResourceSource } fr
 export type TurnContext = {
   request: string;
   scope: ResourceScope;
+  officeTools: string[];
+  attachmentOnly: boolean;
+  officialWord?: boolean;
+  formatPath?: string;
   answerOnly: boolean;
   skipMemory: boolean;
   readOnly: boolean;
@@ -81,22 +86,27 @@ export function createTurn(request: string, source: ResourceSource, previous?: T
   const input = splitResources(raw);
   const text = input.text.trim();
   const unpinned = !input.servers.length && !input.databases.length && !refs.length;
+  const formatPath = !input.servers.length && !input.databases.length ? markdownTarget(text, refs) : undefined;
+  const writing = formatPath ? undefined : writingIntent(text);
+  const instruction = writing?.instruction ?? text;
   const resume = unpinned && continuation.test(text);
   const addressOnly = unpinned && isAddressReply(text);
   const addressReply = addressOnly && previous?.gitPush && previous.standaloneGit && !previous.gitPushed && !previous.denied
     && !previous.guard.stop && !localRepoAddress.test(previous.request) && !gitDestinations(previous.request).remotes.length;
   // “继续”不能把只问用法变成执行，也不能重新发起已完成的推送。
   const noPendingAction = !previous || previous.answerOnly || !!previous.gitPushed && previous.standaloneGit;
-  const answerOnly = !refs.length && (consultation(text) || resume && noPendingAction || addressOnly && !addressReply);
+  const consultText = writing?.standalone ? instruction.replace(/(?:使用)?示例[?？。！!]*$/, '') : instruction;
+  const answerOnly = !refs.length && (consultation(consultText) || resume && noPendingAction || addressOnly && !addressReply);
   const follow = !answerOnly && (resume || addressReply) ? previous : undefined;
-  const git = gitIntent(text);
+  const git = gitIntent(instruction);
   const gitPush = !answerOnly && (follow?.gitPush ?? git.requested);
   const localWork = !!refs.length || !!follow?.localWork || /本地|本机|工作区|当前项目|项目文件|构建|打包|编译|上传|下载|部署|代码|源码|模块|实现|开发|\blocal\b|\bbuild\b/i.test(text);
   const standaloneGit = !answerOnly && (follow?.standaloneGit ?? (!input.servers.length && !input.databases.length
     && (gitPush ? git.standalone : !refs.length && commitOnly(text))));
-  const scope = answerOnly || standaloneGit
-    ? emptyScope() : resourceScope(input, source, follow?.scope);
-  const edits = follow?.edits ?? editScope(text);
+  const topicOnly = writing?.topicOnly && !input.servers.length && !input.databases.length;
+  const scope = answerOnly || standaloneGit || topicOnly || formatPath
+    ? emptyScope() : resourceScope({ ...input, text: instruction }, source, follow?.scope);
+  const edits = follow?.edits ?? editScope(instruction);
   // “只改 a.ts，不要改 b.ts”限制的是具体文件，明确的只读指令仍优先。
   const restriction = edits?.only.length && edits.exclude.length && !scope.requested && !gitPush
     ? git.remaining.split(/[，,。；;\n]/).filter(part=>!editScope(part)?.exclude.length || /只读|只分析|不要动手|read[ -]only/i.test(part)).join('，')
@@ -108,12 +118,16 @@ export function createTurn(request: string, source: ResourceSource, previous?: T
   return {
     request: goal, schedule: new TurnSchedule(goal, scope),
     skipMemory: follow?.skipMemory ?? /(?:别|不要|不用|禁止|无需)(?:再)?(?:使用|用|读取|参考|结合|考虑|查阅|查|带)(?:我的|以前的|之前的|历史|长期|个人)?(?:记忆|情况|偏好|旧对话)|(?:不用|不带|忽略)(?:我的|历史|个人)?记忆|(?:without|ignore|do not use) (?:my )?memor(?:y|ies)/i.test(text),
+    formatPath: follow?.formatPath ?? formatPath,
+    officialWord: follow?.officialWord ?? writing?.official,
+    officeTools: follow?.officeTools ?? writing?.tools ?? [],
+    attachmentOnly: follow?.attachmentOnly ?? (!!writing?.standalone && unpinned),
     scope, edits, answerOnly, gitPush, standaloneGit, readOnly, localWork,
     gitHeadOnly: follow?.gitHeadOnly ?? git.headOnly, gitPushed: follow?.gitPushed,
     guard: new LoopGuard(), reviewed: new Map(),
-    browser: !answerOnly && !standaloneGit && (follow?.browser ?? (wantsBrowser(text, gitPush) || uiFollow && !!previous?.browser)),
-    computer: !answerOnly && !standaloneGit && (follow?.computer ?? (wantsDesktop(text) || uiFollow && !!previous?.computer)),
-    remoteReadOnly: readOnly || (follow?.remoteReadOnly ?? !remoteWrite.test(text)),
+    browser: !answerOnly && !standaloneGit && (follow?.browser ?? (wantsBrowser(instruction, gitPush) || uiFollow && !!previous?.browser)),
+    computer: !answerOnly && !standaloneGit && (follow?.computer ?? (wantsDesktop(instruction) || uiFollow && !!previous?.computer)),
+    remoteReadOnly: readOnly || (follow?.remoteReadOnly ?? !remoteWrite.test(instruction)),
     allowed: new Set(), visited: new Set(), metrics: newMetrics(),
   };
 }

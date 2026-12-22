@@ -433,7 +433,7 @@ export function serverTools(ctx: ServerToolContext): AgentTool<any>[] {
       name: 'local_read_file',
       label: '读电脑上的文件',
       description:
-        `读用户电脑上的文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读，超长行按末尾提示用 column 续读。Word、PDF、Excel 会转成文字。` +
+        `读用户电脑上的文件，每行前面带行号（行号不是文件内容）。大文件用 offset / limit 分段读，超长行按末尾提示用 column 续读。Word、PPT、PDF、Excel 会转成文字。` +
         '只能读用户在这个对话里给你的文件：消息里写出了完整路径的，或者用「+」选过、拖进来的（消息末尾「引用的文件」）。',
       parameters: Type.Object({
         path: Type.String({ description: '电脑上的文件：照用户给的完整路径写（/ 开头或 ~/ 开头）' }),

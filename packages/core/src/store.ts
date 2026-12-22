@@ -502,6 +502,22 @@ export class Store {
       .all(sessionId) as { seq: number; json: string }[]).map((r) => ({ seq: r.seq, message: JSON.parse(r.json) as AgentMessage }));
   }
 
+  // 附件随原工具消息一起复制、回退和删除。仅在同一会话、同一版本上原子替换。
+  officeMessage(sessionId: string, revision: string) {
+    return this.db.prepare(`SELECT seq, json FROM messages WHERE session_id = ? AND role = 'toolResult'
+      AND json_extract(json, '$.details.activity.revision') = ?`).get(sessionId, revision) as { seq: number; json: string } | undefined;
+  }
+
+  replaceOfficeMessage(sessionId: string, before: { seq: number; json: string }, message: AgentMessage) {
+    return tx(this.db, () => {
+      const result = this.db.prepare('UPDATE messages SET json = ? WHERE session_id = ? AND seq = ? AND json = ?')
+        .run(JSON.stringify(message), sessionId, before.seq, before.json);
+      if (result.changes !== 1) return false;
+      this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(Date.now(), sessionId);
+      return true;
+    });
+  }
+
   /** 追加从 fromSeq 开始的新消息（Agent 的消息记录只会在末尾增长）。 */
   appendMessages(sessionId: string, messages: AgentMessage[], fromSeq: number) {
     const now = Date.now();

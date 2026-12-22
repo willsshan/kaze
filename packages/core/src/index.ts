@@ -50,3 +50,5 @@ export type { Balance } from './llm/balance.ts';
 export type { ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin } from './ssh/servers.ts';
 export type { DbInfo, DbKind, DbLogEntry, KafkaSasl } from './databases/databases.ts';
 export type { SshTarget } from './ssh/ssh.ts';
+
+export type { OfficeFile, OfficeInput, Sheet, Slide } from './workspace/office.ts';

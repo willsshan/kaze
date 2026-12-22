@@ -33,3 +33,7 @@ SOFTWARE.
 ## Other dependencies
 
 Kaze is built on open-source packages (Electron, React, pi-ai, mermaid, KaTeX and others), each distributed under its own license. Their versions and licenses are listed in `package-lock.json`.
+
+## Noto Sans SC
+
+The regular font in `packages/core/assets/noto-sans-sc.ttf` comes from @fontsource/noto-sans-sc 5.3.2 (chinese-simplified, 400, normal). The WOFF tables were unpacked to TrueType with four-byte glyph alignment for PDF subsetting. It is distributed under the [SIL Open Font License 1.1](apps/desktop/resources/NotoSansSC-OFL.txt).

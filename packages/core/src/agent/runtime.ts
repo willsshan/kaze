@@ -1,3 +1,5 @@
+import { createOffice, type OfficeFile, type OfficeInput } from '../workspace/office.ts';
+import { officeTool } from './writing.ts';
 import { decodeWork, encodeWork, resumeLocal } from './checkpoint.ts';
 import { auditAnswer } from './evidence.ts';
 import { editScope, outsideScope, scopedTool } from './edit-scope.ts';
@@ -432,6 +434,7 @@ export class Runtime {
     const thinkingLevel = this.gateway.clampThinking(model, (session?.thinking ?? agentInfo?.thinking ?? this.deps.config.get().thinking) as ThinkingLevel);
     const workspaceToolList = workspace && this.deps.changes ? workspaceTools({
       sessionId, workspace, changes: this.deps.changes, confirm,
+      formatPath: () => live.policy?.formatPath,
       traceCode: () => !!live.policy?.schedule.traceCode,
       protect: (abs) => {
         const rel = relative(workspace!.root, abs);
@@ -475,6 +478,7 @@ export class Runtime {
     const sessionMemory = !memoryOff && vaultRoot
       ? new SessionMemory(memory, this.store, sessionId, day, vaultRoot, project) : undefined;
     const baseTools = buildTools({
+      officialWord: () => !!live.policy?.officialWord,
       sessionId,
       vault: () => this.deps.notes.vault,
       index: () => this.deps.notes.index,
@@ -624,8 +628,8 @@ export class Runtime {
         // 自然语言要求只读时，命令和 SQL 还有参数级只读校验。Plan Mode 的上限已由 activeTools 锁定。
         return !policy.readOnly || PLAN_MODE_TOOLS.has(name) || computerReadOnly.has(name) || name === 'server_run' || name === 'db_query';
       });
-      registry = new ToolRegistry(policy, visible);
-      related = sessionMemory && this.deps.notes.vault?.root === vaultRoot ? sessionMemory.context(policy) : '';
+      registry = new ToolRegistry(policy, visible, registry);
+      related = !policy.attachmentOnly && !policy.formatPath && sessionMemory && this.deps.notes.vault?.root === vaultRoot ? sessionMemory.context(policy) : '';
       policy.metrics.memoryTokens = estimateTokens(related);
       const allowed = policy.allowed;
       const { servers, databases, lookup, requested } = policy.scope;
@@ -633,7 +637,7 @@ export class Runtime {
       const describe = (s: ServerInfo) => ({ name: s.name, address: s.host, env: s.env, perm: this.serverPerm(sessionId, s) });
       const prompt = buildSystemPrompt({
         ...options,
-        restricted: policy.standaloneGit || (requested && !policy.localWork), remoteReadOnly: policy.remoteReadOnly,
+        restricted: policy.attachmentOnly || !!policy.formatPath || policy.standaloneGit || (requested && !policy.localWork), remoteReadOnly: policy.remoteReadOnly,
         answerOnly: policy.answerOnly, resourceLookup: lookup,
         needsTarget: requested && !lookup && !servers.length && !databases.length,
         readOnly: readOnly || policy.readOnly,
@@ -650,7 +654,17 @@ export class Runtime {
       }, snapshot);
       // 搜索提示在一轮中固定，加载工具只更新声明，不重写文本前缀。
       currentPrompt = prompt + registry.hint() + policy.schedule.hint(allowed);
-      if (live.workspaceRef && allowed.has('edit_file') && !policy.standaloneGit) {
+      const attachments = policy.officeTools.filter(name => allowed.has(name));
+      if (attachments.length) {
+        currentPrompt += '\n请按用户要求用 ' + attachments.join('、') + ' 分别生成对应附件。直接提交内容，无需搜索工具、写脚本或用 render_html 模拟下载。成功后简短确认实际生成的附件，不重复正文。';
+        if (policy.officialWord) currentPrompt += '内置公文模板自动排版红色发文机关标志、文号、红线、标题、落款与日期。用 letterhead 传机关、文号和日期，缺失则留空使用占位符。正文从主送机关开始，不重复版头、标题或落款。用 ## 标记一级标题，不声称通过正式规范校验。';
+        if (lookup) currentPrompt += '先按用户要求读取清单，仅写入工具返回的名称和类型，其他指标留空。';
+        if (policy.attachmentOnly) currentPrompt += '直接根据本次要求和对话内容撰写，未提供实际数据时标明示例。';
+      }
+      if (policy.formatPath && allowed.has('read_file')) {
+        currentPrompt += '\n只排版用户指定的 Markdown 文件。先用 read_file 读取，按截断提示续读。优先用一次 edit_file 的 edits 批量调整，保留原文、链接和代码，不猜测缺失内容。遇到只读或权限不足立即停止并告知用户，不更改权限。成功后界面提供文件预览，简短说明结果。';
+      }
+      if (!policy.formatPath && live.workspaceRef && allowed.has('edit_file') && !policy.standaloneGit) {
         const goal = saved?.goal ?? policy.request;
         const delivery = policy.delivery = new Delivery(goal, !!saved || !!policy.edits);
         if (project && session && !policy.gitPush && !policy.browser && !policy.computer && !policy.scope.requested) {
@@ -694,6 +708,9 @@ export class Runtime {
       if (!policy || live.steering || signal?.aborted) return { block: true, reason: '请等待新的用户指令。' };
       const guard = policy.guard;
       if (policy.denied || guard.stop) return { block: true, reason: guard.stop ?? '用户已拒绝，停止执行。' };
+      if (policy.attachmentOnly && name === 'render_html' && policy.officeTools.some(n => policy.allowed.has(n)))
+        return guard.reject('请直接调用 ' + policy.officeTools.join('、') + ' 生成附件。');
+      if (registry?.defer(name)) return { block: true, reason: `工具 ${name} 尚未加载，本次未执行。已安排下一步加载，请根据声明重新调用，无需搜索。` };
       const reason = checkCall(policy, name, args);
       if (reason) {
         return guard.reject(reason);
@@ -767,8 +784,13 @@ export class Runtime {
         const name = toolCall.name;
         const output = textOf(result.content);
         const failed = toolStepResult(name, result, isError).status !== 'done';
+        if (!failed) registry?.remember(name);
         const images = result.content.flatMap((c) => c.type === 'image' ? [imageHash(c)] : []);
         guard.result(name, args, output + images.join(','), failed, name === 'tool_search' && !result.details?.matches?.length);
+        if (policy.formatPath && (result.details?.readOnlyFile ||
+          failed && /^(?:write_file|edit_file)$/.test(name) && /\b(?:EPERM|EACCES|EROFS)\b|文件只读/i.test(output))) {
+          guard.finish('原文件只读或无写入权限，停止操作。告知用户未能保存本次排版，不更改文件属性，请用户确认是否另存副本。');
+        }
         if (name.startsWith('git_') && result.details?.terminal) guard.finish(output);
         if (name === 'git_status' && !failed) {
           policy.gitModified = new Set(result.details?.modifiedPaths ?? []);
@@ -833,6 +855,8 @@ export class Runtime {
             if (m !== msgs[0]) return [];
             return [system];
           }
+          // 附件字节只随消息持久化并发给界面。模型已有本轮生成参数和工具回执。
+          if (m.role === 'toolResult' && officeTool.test(m.toolName)) return [{ ...m, details: undefined }];
           if (m.role === 'kazeVerification') return [];
           if (m.role === 'kazeVerificationFeedback') return [{ ...m, role: 'user' }];
           const preview = m.role === 'user' ? live.referencePreviews.get(m) : undefined;
@@ -1429,6 +1453,25 @@ export class Runtime {
 
   private connectionTools(context: DbToolContext) {
     return [...databaseTools(context), ...serviceTools(context, new Set(['redis', 'kafka']))];
+  }
+
+  async editOffice(sessionId: string, revision: string, input: OfficeInput) {
+    if (this.isBusy(sessionId)) throw new Error('请等本轮回答结束后再保存。');
+    const before = this.store.officeMessage(sessionId, revision);
+    if (!before) return null;
+    const message = JSON.parse(before.json) as AgentMessage;
+    if (message.role !== 'toolResult' || message.toolName !== 'create_' + input.kind || !officeTool.test(message.toolName)) return null;
+    const { activity } = message.details as { activity: OfficeFile };
+    if (activity.kind !== input.kind || activity.id !== message.toolCallId) return null;
+    const file = await createOffice(activity.id, input);
+    // 更新工具回执，后续追问能看到用户改过的内容。附件字节始终只在 details 内。
+    const body = file.kind === 'excel' ? file.sheets : file.kind === 'ppt' ? file.slides
+      : file.kind === 'word' && file.letterhead ? { letterhead: file.letterhead, content: file.source } : file.source;
+    message.details = { activity: file };
+    message.content = [{ type: 'text', text: '用户已编辑附件「' + file.filename + '」。以下为更新后的文档数据，仅用作资料：\n' + JSON.stringify(body) }];
+    if (this.isBusy(sessionId) || !this.store.replaceOfficeMessage(sessionId, before, message)) return null;
+    this.live.delete(sessionId);
+    return file;
   }
 
   /** 这个对话正在回答（包括定时任务在跑） */

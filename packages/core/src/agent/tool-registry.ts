@@ -1,8 +1,10 @@
+import { officeTool, officeTools } from './writing.ts';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { Type } from 'typebox';
 import type { TurnContext } from './turn-context.ts';
 
 const groups = [
+  ['documents', officeTool, '生成 创建 导出 文档 写作'],
   ['mcp', /^mcp__/, '插件 连接器 外部服务'],
   ['server', /^server_/, '服务器 ssh 上传 下载'],
   ['database', /^(db|redis|kafka)_/, '数据库 查询 sql 缓存 队列'],
@@ -50,23 +52,42 @@ export class ToolRegistry {
   private entries: ReturnType<typeof metadata>[];
   private byName = new Map<string, AgentTool>();
   private pending = new Set<string>();
-  constructor(private turn: TurnContext, tools: AgentTool[]) {
+  private used = new Set<string>();
+
+  constructor(private turn: TurnContext, tools: AgentTool[], previous?: ToolRegistry) {
     this.entries = tools.map(metadata);
     let preloadedMcp = 0;
     for (const { tool, core, category, resource } of this.entries) {
       this.byName.set(tool.name, tool);
       const named = category === 'mcp' && (namesMcp(turn.request, tool.name)
         || resource && turn.request.toLowerCase().includes(resource.toLowerCase()));
+      // 只复用上轮实际成功的本地工具声明。本轮会话、模式和范围已经重新筛选，审批不复用。
       if (core || immediate.has(tool.name) || category === 'git'
+        || turn.officeTools.includes(tool.name)
+        || previous?.used.has(tool.name)
         || tool.name === 'server_upload' && /上传|部署|deploy|upload/i.test(turn.request)
         || named && preloadedMcp++ < 5) turn.allowed.add(tool.name);
     }
+  }
+
+  remember(name: string) {
+    const item = this.entries.find(e => e.tool.name === name);
+    if (item?.risk === 'read' && !item.core && !this.turn.guard.stop && !this.turn.denied
+      && ['assistant', 'documents', 'workspace', 'notes'].includes(item.category)) this.used.add(name);
+  }
+
+  // 恢复声明不执行调用。即使猜中名称，也需等到下次推理并经过原有审核。
+  defer(name: string) {
+    if (!this.byName.has(name) || this.turn.allowed.has(name)) return false;
+    this.pending.add(name);
+    return true;
   }
 
   // 已完成的动作同时从候选、待加载和当前批次移除，避免重新搜索绕过。
   restrict(keep: (name: string) => boolean) {
     this.entries = this.entries.filter(({ tool }) => {
       if (keep(tool.name)) return true;
+      this.used.delete(tool.name);
       this.pending.delete(tool.name);
       this.byName.delete(tool.name);
       this.turn.allowed.delete(tool.name);
@@ -108,10 +129,12 @@ export class ToolRegistry {
 
   search(query: string) {
     const tokens = [...new Set(query.toLowerCase().trim().split(/[\s,，/]+/).filter(Boolean))];
+    const requested = new Set<string>(officeTools(query));
     const matches = this.entries.map(({ tool, category, resource, risk, keywords }) => {
       const name = tool.name.toLowerCase();
       const desc = (tool.description + ' ' + resource).toLowerCase();
-      const relevant = category === 'mcp' && capabilities.some(([, re]) => re.test(query) && re.test(name + ' ' + desc));
+      const relevant = requested.has(name)
+        || category === 'mcp' && capabilities.some(([, re]) => re.test(query) && re.test(name + ' ' + desc));
       const score = tokens.reduce((sum, t) => sum + (t === name ? 100 : name.includes(t) ? 10
         : category === t || keywords.toLowerCase().includes(t) ? 5 : desc.includes(t) ? 1 : 0), relevant ? 6 : 0);
       return { name: tool.name, category, resource, risk, score, loaded: this.turn.allowed.has(tool.name) };
@@ -129,7 +152,7 @@ export function toolSearch(current: () => ToolRegistry | undefined): AgentTool {
     async execute(_, input) {
       const { query } = input as { query: string };
       const matches = current()?.search(query) ?? [];
-      return { content: [{ type: 'text', text: matches.length ? JSON.stringify(matches) : '没有匹配的工具，请勿扩大范围。' }], details: { matches } };
+      return { content: [{ type: 'text', text: matches.length ? JSON.stringify(matches) : '本轮可用的工具中没有匹配项，请勿扩大范围。' }], details: { matches } };
     },
   };
 }

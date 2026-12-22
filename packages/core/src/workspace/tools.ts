@@ -6,7 +6,7 @@ import { Type, type Static, type TSchema } from 'typebox';
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import { sha256, unifiedDiff } from '../vault/journal.ts';
 import type { ApprovalRequest } from '../agent/approvals.ts';
-import { existsSync, unlinkSync } from 'node:fs';
+import { existsSync, statSync, unlinkSync } from 'node:fs';
 import { WorkspaceError, type Workspace } from './workspace.ts';
 import { DOCUMENT_EXT, readDocument } from './documents.ts';
 import { countDiff, type Changes } from './changes.ts';
@@ -43,6 +43,7 @@ export type Activity =
       readOnly?: boolean; auto?: string; note?: string; error?: string; blocked?: 'readonly';
       columns?: string[]; rows?: (string | null)[][]; total?: number; truncated?: boolean;
       affected?: number | null; durationMs?: number }
+  | import('./office.ts').OfficeFile
   | { kind: 'html'; id: string; title: string; html: string; height?: number }
   | { kind: 'browser'; id: string; action: string; url: string; title?: string;
       status: 'done' | 'failed' | 'denied'; steps?: string[]; note?: string;
@@ -81,6 +82,8 @@ export type WorkspaceToolContext = {
   /** 跨文件语义类型诊断管理器 */
   lsp?: LspManager;
   traceCode?: () => boolean;
+  /** 用户指定的单个 Markdown 排版目标 */
+  formatPath?: () => string | undefined;
   /** 本会话已读文件的内容哈希（用于 edit_file 防止覆盖外部修改） */
   readHashes?: Map<string, string>;
   /** 本会话已注入过子目录规范（AGENTS.md / CLAUDE.md）的目录集合 */
@@ -98,7 +101,7 @@ const LONG_LINE = 2_000;
 const DEFAULT_TIMEOUT = 120;
 const MAX_TIMEOUT = 600;
 const UI_OUTPUT = 20_000;
-const READ_ONLY_DOC = 'Word、PDF、Excel 只能读、不能直接改（改了格式会坏）。可以把整理好的内容写成新的 .md 或 .csv 文件，或者告诉用户怎么改';
+const READ_ONLY_DOC = 'Word、PPT、PDF、Excel 只能读、不能直接改（改了格式会坏）。可以按用户要求生成新附件，不要用文本工具改写原文件';
 
 const text = (t: string, details: unknown = null): AgentToolResult<unknown> => ({ content: [{ type: 'text', text: t }], details });
 
@@ -219,6 +222,13 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
   const PATH = pc ? '文件路径：~/…、绝对路径，或相对主目录的路径' : '相对工作文件夹的路径';
   const DIR = pc ? '目录：~/…、绝对路径，或相对主目录的路径；不填是主目录（范围很大，尽量指定）' : '相对工作文件夹的子目录，不填是根目录';
   const readHashes = ctx.readHashes ?? new Map<string, string>();
+  function checkFormatTarget(abs: string, write = false) {
+    const path = ctx.formatPath?.();
+    if (!path) return;
+    if (ws.resolve(path).abs !== abs) throw new WorkspaceError('只允许处理用户指定的 Markdown 文件。');
+    if (write && !readHashes.has(abs)) throw new WorkspaceError('排版前请先读取原文件。');
+    if (write && !(statSync(abs).mode & 0o222)) throw new WorkspaceError('文件只读，未修改。请确认是否另存副本。');
+  }
   const seenRuleDirs = ctx.seenRuleDirs ?? new Set<string>();
   const findOnce = concurrentSearch<Awaited<ReturnType<typeof fastFind>>>();
   const grepOnce = concurrentSearch<Awaited<ReturnType<typeof fastGrep>>>();
@@ -363,7 +373,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       name: 'grep',
       label: '搜索内容',
       executionMode: 'parallel',
-      description: `在${PLACE}的文本文件里高速搜索（正则表达式，自动遵守各级 .gitignore）。默认返回「路径:行号: 内容」；支持 context 显示匹配前后上下文行，或 files_only 只列命中文件。只搜纯文本文件，Word、PDF、Excel 用 read_file 读。${pc ? '尽量指定目录，从主目录全搜很慢。' : ''}`,
+      description: `在${PLACE}的文本文件里高速搜索（正则表达式，自动遵守各级 .gitignore）。默认返回「路径:行号: 内容」；支持 context 显示匹配前后上下文行，或 files_only 只列命中文件。只搜纯文本文件，Word、PPT、PDF、Excel 用 read_file 读。${pc ? '尽量指定目录，从主目录全搜很慢。' : ''}`,
       parameters: Type.Object({
         pattern: Type.String({ description: '正则表达式，比如 function\\s+login 或 TODO' }),
         path: Type.Optional(Type.String({ description: pc ? `只搜这个目录或文件。${DIR}` : '只搜这个子目录或文件' })),
@@ -391,7 +401,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       executionMode: 'parallel',
       description:
         `读${PLACE}的文件，每行前面带行号（行号不是文件内容）。文本附字节数、换行和末尾换行信息，不必再用命令核对格式。支持在路径末尾带 :起始-结束（如 src/a.ts:20-60），也支持用 offset / limit 分段读，一次最多 ${READ_LINES} 行。输出截断时按末尾给出的行列续读。` +
-        'Word（.docx）、PDF、Excel（.xlsx / .xls / .ods）也能读，会转成文字，只能读、不能改。',
+        'Word（.docx）、PPT（.pptx）、PDF、Excel（.xlsx / .xls / .ods）也能读，会转成文字，只能读、不能改。',
       parameters: Type.Object({
         path: Type.String({ description: `${PATH}（可选带 :20-60 行段）` }),
         offset: Type.Optional(Type.Number({ description: '从第几行开始（从 1 数），默认 1' })),
@@ -417,6 +427,7 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
           if (!outside) throw e;
           target = outside;
         }
+        checkFormatTarget(target.abs);
         let f: { rel: string; text: string; abs?: string; raw?: string } | null;
         if (DOCUMENT_EXT.test(cleanPath)) f = existsSync(target.abs) ? { rel: target.rel, text: await readDocument(target.abs) } : null;
         else f = ws.read(cleanPath, target);
@@ -431,6 +442,8 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
           format = '\n[文件格式：' + Buffer.byteLength(f.raw) + ' 字节，' + eol + '，末尾' +
             (f.raw.endsWith('\n') ? '有' : '无') + '换行' + (f.raw.startsWith('\uFEFF') ? '，含 BOM' : '') + ']';
         }
+        if (ctx.formatPath?.() && !(statSync(target.abs).mode & 0o222))
+          return text('文件只读，未修改。请确认是否另存副本。' + format, { readOnlyFile: true });
         return text(numberLines(f, effOffset, effLimit, column, max_chars) + format + subRules);
       },
     }),
@@ -458,7 +471,9 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       }),
       execute: async ({ path, old_text, new_text, replace_all, edits }, signal, id) => {
         if (DOCUMENT_EXT.test(path)) throw new WorkspaceError(READ_ONLY_DOC);
-        const f = ws.read(path);
+        const target = ws.resolve(path);
+        checkFormatTarget(target.abs, true);
+        const f = ws.read(path, target);
         if (!f) throw new WorkspaceError(`没有这个文件：${path}。新建文件用 write_file`);
         const expectedHash = readHashes.get(f.abs);
         if (expectedHash && sha256(f.raw) !== expectedHash) {
@@ -500,7 +515,8 @@ export function workspaceTools(ctx: WorkspaceToolContext): AgentTool<any>[] {
       execute: async ({ path, content }, signal, id) => {
         if (DOCUMENT_EXT.test(path)) throw new WorkspaceError(READ_ONLY_DOC);
         const { abs, rel } = ws.resolve(path);
-        const f = ws.read(path);
+        checkFormatTarget(abs, true);
+        const f = ws.read(path, { abs, rel });
         const after = withEol(content.replace(/\r\n?/g, '\n'), f?.crlf ?? false);
         return save(id, rel, abs, f?.raw ?? null, after, `${f ? '重写' : '新建'} ${rel}`, signal);
       },
