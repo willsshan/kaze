@@ -1,8 +1,10 @@
 import { createOffice, type OfficeFile, type OfficeInput } from '../workspace/office.ts';
 import { officeTool } from './writing.ts';
-import { decodeWork, encodeWork, resumeLocal } from './checkpoint.ts';
+import { decodeWork } from './checkpoint.ts';
+import { ProjectTask } from './project-task.ts';
+import { classifyProjectRequest, dispatchTurn, localProjectTurn } from './project-route.ts';
 import { auditAnswer } from './evidence.ts';
-import { editScope, outsideScope, scopedTool } from './edit-scope.ts';
+import { outsideScope } from './edit-scope.ts';
 // 对话运行时：每个会话一个 Pi Agent，负责恢复历史、流式输出、落库和记账。
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -50,32 +52,19 @@ import { serviceTools } from '../databases/service-tools.ts';
 import type { BrowserManager } from '../browser/browser.ts';
 import { browserTools } from '../browser/tools.ts';
 import type { ComputerUseManager } from '../computer/manager.ts';
-import { Delivery, mutationTool, noShell, repairBlocker, repairTool, type Verdict } from './delivery.ts';
+import { Delivery, mutationTool, repairBlocker, repairTool, type Verdict } from './delivery.ts';
 import { attemptsCheck } from '../workspace/checks.ts';
-import { cleanToolMarkup, ToolMarkupFilter } from './tool-markup.ts';
-import { createTurn, type TurnContext } from './turn-context.ts';
+import { cleanToolMarkup, inspectToolMarkup, ToolMarkupFilter } from './tool-markup.ts';
+import { createTurn, isContinuation, type TurnContext } from './turn-context.ts';
 import { gitTools } from '../workspace/git-tools.ts';
 import { ToolRegistry, toolSearch } from './tool-registry.ts';
 import { callKey, LoopGuard } from './loop-guard.ts';
-import { available, checkCall, needsActionReview } from './tool-policy.ts';
+import { available, checkCall, needsActionReview, PLAN_MODE_TOOLS, READ_ONLY_TOOLS, resolveUnscopedTarget, turnTools } from './tool-policy.ts';
 import { dbTargets, resourceTools, target } from './resource-scope.ts';
 import { pruneOldComputerScreenshots } from '../computer/prune.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
 
-/** 只读模式保留的查询/阅读工具（群聊组长规划、独立验收与单会话只读子 Agent 用，物理隔绝写文件和改状态操作） */
-export const READ_ONLY_TOOLS = new Set([
-  'git_status', 'list_resources', 'find_resource', 'search', 'read_note', 'list_notes', 'web_search', 'fetch_url', 'use_skill',
-  'list_files', 'find_files', 'grep', 'read_file', 'local_read_file', 'read_process', 'list_processes', 'lsp_diagnostics', 'pr_view', 'ci_logs',
-  'server_read_file', 'db_schema', 'redis_read', 'kafka_read', 'render_html', 'browser_open', 'browser_inspect',
-]);
-
-/** 单聊「规划模式（Plan Mode）」保留的工具：只读工具 + 结构化提问（ask_user）+ 步骤清单 + 只读子 Agent */
-export const PLAN_MODE_TOOLS = new Set([
-  ...READ_ONLY_TOOLS,
-  'ask_user',
-  'todo_write',
-  'spawn_subagent',
-]);
+export { READ_ONLY_TOOLS, PLAN_MODE_TOOLS } from './tool-policy.ts';
 
 type Verification = { state: 'checking' | 'repairing' | 'passed' | 'failed' | 'skipped'; text: string };
 
@@ -208,7 +197,7 @@ type Live = {
   injectedModes: WeakMap<AgentMessage, 'steer' | 'queue'>;
   policy?: TurnContext;
   preflight?: (name: string, args: unknown, signal?: AbortSignal) => Promise<{ block: true; reason: string } | undefined>;
-  activate?: (request: string) => void;
+  activate?: (request: string, signal: AbortSignal) => Promise<void>;
   steering?: boolean;
   /** 工作区与审批/沙箱回调（供 preStop Hook 使用） */
   workspaceRef?: {
@@ -219,7 +208,10 @@ type Live = {
   };
   /** 这一轮的停止信号：还没交给模型（比如正在压缩上下文）时点停止，也要能停下 */
   turn?: AbortController;
+  /** 当前轮结束前消息尚未落库，看板不能把上一轮的要求放到新审批上。 */
+  boardTurn?: { at: number; prompt: string };
   retryThinking?: { model: Model<any>; level: ThinkingLevel };
+  retryToolCall?: TurnContext;
 };
 
 /** 定时任务一次运行的授权：grants 是任务的授权单，blocked 收集这次被拦下的 */
@@ -334,6 +326,7 @@ export class Runtime {
       if (!approved && live.policy) {
         // 明确拒绝后，包含同批次的后续调用也不可换工具绕行。用户下一条消息再重建范围。
         live.policy.denied = true;
+        live.policy.task?.cancel();
         live.policy.allowed.clear();
       }
       return approved && !live.steering;
@@ -458,7 +451,7 @@ export class Runtime {
       onFilesMutated: (files) => {
         const delivery = live.policy?.delivery;
         delivery?.record(files);
-        live.policy?.saveWork?.();
+        live.policy?.task?.snapshot();
         const activity = delivery?.plan(delivery.repairing ? 'repairing' : 'working');
         if (activity) live.emit({ type: 'activity', activity });
       },
@@ -602,44 +595,38 @@ export class Runtime {
       if (!declarations.has(tool.name)) declarations.set(tool.name, toToolDeclaration(tool));
       return declarations.get(tool.name)!;
     };
-    let lastNames = '';
-    live.activate = (request) => {
+    live.activate = async (request, signal) => {
       const project = session?.workspace && !session.parentId && !session.server && !session.db &&
         !live.unattended && !workspace?.computer ? live.workspaceRef?.workspace : undefined;
-      const resume = !!project && resumeLocal.test(request.trim());
-      const saved = project && session && resume ?
-        decodeWork(this.store.getWork(sessionId), project.root, session.agentId) : undefined;
-      const policy = saved ? createTurn('继续本地项目任务', {}) : createTurn(resume && !live.policy ? '继续' : request, {
-        servers: this.deps.servers, databases: this.deps.databases, server: session?.server, db: session?.db,
-      }, live.policy?.denied ? undefined : live.policy);
-      if (saved) {
-        policy.edits = editScope(saved.goal);
-        policy.skipMemory = true;
-      }
+      const pending = project && session ? decodeWork(this.store.getWork(sessionId), project.root, session.agentId) : undefined;
+      const { policy, saved, intent, clarification, preserve } = await dispatchTurn(
+        request,
+        { servers: this.deps.servers, databases: this.deps.databases, server: session?.server, db: session?.db },
+        live.policy,
+        project ? {
+          pending, classify: text => classifyProjectRequest(this.gateway, live.agent.state.model, sessionId, text, signal),
+        } : undefined,
+        live.unattended || session?.parentId ? [] : live.agent.state.messages,
+      );
+      if (signal.aborted) return;
       live.policy = policy;
       live.autoAllowed.clear();
-      const disableShell = noShell.test(policy.request);
-      const visible = activeTools.filter(({ name }) => {
-        if ((saved || policy.edits) && !scopedTool.test(name)) return false;
-        if (disableShell && (name === 'run_command' || name === 'start_background')) return false;
-        if (policy.skipMemory && name === 'memory') return false;
-        if (!available(policy, name)) return false;
-        if (policy.standaloneGit && (!workspace || workspace.computer) && name !== 'ask_user') return false;
-        // 自然语言要求只读时，命令和 SQL 还有参数级只读校验。Plan Mode 的上限已由 activeTools 锁定。
-        return !policy.readOnly || PLAN_MODE_TOOLS.has(name) || computerReadOnly.has(name) || name === 'server_run' || name === 'db_query';
-      });
+      const visible = turnTools(activeTools, policy, !!workspace && !workspace.computer, computerReadOnly);
       registry = new ToolRegistry(policy, visible, registry);
       related = !policy.attachmentOnly && !policy.formatPath && sessionMemory && this.deps.notes.vault?.root === vaultRoot ? sessionMemory.context(policy) : '';
       policy.metrics.memoryTokens = estimateTokens(related);
       const allowed = policy.allowed;
-      const { servers, databases, lookup, requested } = policy.scope;
+      const { servers, databases, lookup, requested, explicitServerFilter, explicitDbFilter, directory } = policy.scope;
       const server = servers[0];
       const describe = (s: ServerInfo) => ({ name: s.name, address: s.host, env: s.env, perm: this.serverPerm(sessionId, s) });
       const prompt = buildSystemPrompt({
         ...options,
-        restricted: policy.attachmentOnly || !!policy.formatPath || policy.standaloneGit || (requested && !policy.localWork), remoteReadOnly: policy.remoteReadOnly,
-        answerOnly: policy.answerOnly, resourceLookup: lookup,
-        needsTarget: requested && !lookup && !servers.length && !databases.length,
+        restricted: !!policy.edits || policy.attachmentOnly || !!policy.formatPath || policy.standaloneGit,
+        remoteReadOnly: policy.remoteReadOnly,
+        answerOnly: policy.noExecute,
+        resourceLookup: lookup,
+        needsTarget: requested && !lookup && !servers.length && !databases.length && (explicitServerFilter || explicitDbFilter),
+        hasSavedResources: directory.length > 0,
         readOnly: readOnly || policy.readOnly,
         browser: allowed.has('browser_open'),
         computerUse: visible.some((t) => computerToolNames.has(t.name)),
@@ -652,8 +639,10 @@ export class Runtime {
         databases: databases.map((d) => ({ name: d.name, kind: d.kind, version: d.version, env: d.env, perm: this.dbPerm(sessionId, d), database: d.database })),
         dbBound: session?.db && databases.length ? 'ok' : undefined,
       }, snapshot);
-      // 搜索提示在一轮中固定，加载工具只更新声明，不重写文本前缀。
+      // 固定提示在前，实际声明清单在每次推理前由注册表生成。
       currentPrompt = prompt + registry.hint() + policy.schedule.hint(allowed);
+      if (requested && allowed.has('list_files')) currentPrompt += '\n项目文件可以直接用 list_files、find_files、grep、read_file 处理。需要远端数据时使用内置服务器或数据库工具，不要搜索本机凭据。';
+      if (clarification) currentPrompt += '\n' + clarification;
       const attachments = policy.officeTools.filter(name => allowed.has(name));
       if (attachments.length) {
         currentPrompt += '\n请按用户要求用 ' + attachments.join('、') + ' 分别生成对应附件。直接提交内容，无需搜索工具、写脚本或用 render_html 模拟下载。成功后简短确认实际生成的附件，不重复正文。';
@@ -664,33 +653,39 @@ export class Runtime {
       if (policy.formatPath && allowed.has('read_file')) {
         currentPrompt += '\n只排版用户指定的 Markdown 文件。先用 read_file 读取，按截断提示续读。优先用一次 edit_file 的 edits 批量调整，保留原文、链接和代码，不猜测缺失内容。遇到只读或权限不足立即停止并告知用户，不更改权限。成功后界面提供文件预览，简短说明结果。';
       }
-      if (!policy.formatPath && live.workspaceRef && allowed.has('edit_file') && !policy.standaloneGit) {
-        const goal = saved?.goal ?? policy.request;
-        const delivery = policy.delivery = new Delivery(goal, !!saved || !!policy.edits);
-        if (project && session && !policy.gitPush && !policy.browser && !policy.computer && !policy.scope.requested) {
-          if (saved) related = delivery.restore(saved, project, live.readHashes);
-          policy.saveWork = (end) => {
-            const { files, steps } = delivery.progress;
-            const keep = !policy.denied && (delivery.expectsChange || steps.length || files.length || saved) &&
-              (end !== 'finished' || delivery.unfinished);
-            const work = keep ? encodeWork({version: 1, root: project.root, agent: session.agentId, goal, files, steps,
-              phase: !end ? 'active' : end === 'paused' ? 'paused' : delivery.verified?.state === 'failed' ? 'failed' : 'skipped'}) : null;
-            try { this.store.setWork(sessionId, work); }
-            catch { console.warn('未能保存任务进度'); }
-          };
-        }
+      const goal = saved?.goal ?? policy.request;
+      const wantsEdit = !policy.readOnly && !policy.noExecute && !policy.pureQuestion
+        && !/只读|只看|只分析|方案|建议|怎么|如何/.test(goal)
+        && /(?:修改|修复|实现|重构|新建|创建|编写|写入|写到|更新|新增|加上|补上|保存为|留一份|整理成.{0,12}(?:文档|文件|规范)|放进仓库|留个副本|留一个版本|弄一份给我|落一下)|\b(?:fix|implement|edit|modify|update|create|write)\b/i.test(goal);
+      const expectsEdit = !!policy.edits?.only.length || intent === 'edit' || intent === 'develop'
+        || (saved?.version === 2 && saved.mode === 'edit') || wantsEdit;
+      if (!policy.formatPath && !policy.pureQuestion && !policy.noExecute && live.workspaceRef && allowed.has('edit_file') && !policy.standaloneGit) {
+        policy.delivery = new Delivery(goal, !!policy.edits, expectsEdit);
         currentPrompt += policy.delivery.hint();
         if (allowed.has('list_files') && allowed.has('read_file'))
           currentPrompt += '\n用户点名的项目文件直接用 read_file 读取。需要目录时使用 list_files。除非用户指定命令，避免为浏览项目调用 ls 或 cat。';
       }
-      // 新请求取代旧任务。普通对话、只读模式和远程任务均不能激活旧的本地写入范围。
-      if (project && !saved && !policy.saveWork) this.store.setWork(sessionId, null);
-      policy.saveWork?.();
-      if (saved && !policy.delivery) live.emit({ type: 'resume', text: '当前模式不允许修改项目，已保留未完成的本地任务。' });
-      if (saved) currentPrompt += '\n仅恢复未完成的本地编辑。上次的检查结果和审批不再生效。若只剩命令验证，请说明需用户明确要求运行。';
-      if (saved && policy.delivery) live.emit({ type: 'resume', text: '已恢复本地任务进度并核对文件。本轮不会自动重跑命令或沿用上次审批。' });
+      if (project && session && !preserve) {
+        const blocked = saved && !policy.delivery && !(saved.version === 2 && saved.mode === 'inspect');
+        if (blocked) {
+          live.emit({ type: 'resume', text: '当前模式不允许修改项目，已保留未完成的本地任务。' });
+        } else if (intent === 'cancel' || policy.pureQuestion || policy.noExecute) {
+          if (!saved) this.store.setWork(sessionId, null);
+        } else if (localProjectTurn(policy) && allowed.has('read_file') && !planMode && !readOnly) {
+          const mode = !policy.delivery ? 'inspect' : policy.delivery.expectsChange ? 'edit' : 'work';
+          if (saved) {
+            related = policy.delivery?.restore(saved, project, live.readHashes) ??
+              '【未完成的只读任务，仅作背景】' + JSON.stringify({ 目标: saved.goal, 步骤: saved.steps });
+            currentPrompt += '\n仅恢复未完成的本地任务。上次的检查结果和审批不再生效，不重复已完成的操作。若只剩命令验证，请说明需用户明确要求运行。';
+            live.emit({ type: 'resume', text: '已恢复本地任务进度。本轮不会自动重跑命令或沿用上次审批。' });
+          }
+          policy.task = new ProjectTask({ root: project.root, agent: session.agentId, goal }, mode, policy.delivery,
+            work => this.store.setWork(sessionId, work), saved?.steps);
+          policy.task.snapshot();
+        } else if (!saved) this.store.setWork(sessionId, null);
+      }
       if (policy.edits) currentPrompt += '\n严格按用户指定的文件范围局部修改，不得删除、移动或通过命令绕过限制。';
-      if (policy.skipMemory && !saved) currentPrompt += '\n用户要求本轮不参考记忆。不要检索记忆或旧对话。';
+      if (policy.skipMemory && !saved && !preserve) currentPrompt += '\n用户要求本轮不参考记忆。不要检索记忆或旧对话。';
       if (policy.standaloneGit && !policy.gitPush && !policy.readOnly && !readOnly && !planMode) {
         currentPrompt += allowed.has('git_commit') ? '\n请用 git_status 检查改动，仅用 git_commit 提交用户指定的文件。'
           : '\n请用户先绑定要提交的项目文件夹。';
@@ -710,10 +705,47 @@ export class Runtime {
       if (policy.denied || guard.stop) return { block: true, reason: guard.stop ?? '用户已拒绝，停止执行。' };
       if (policy.attachmentOnly && name === 'render_html' && policy.officeTools.some(n => policy.allowed.has(n)))
         return guard.reject('请直接调用 ' + policy.officeTools.join('、') + ' 生成附件。');
-      if (registry?.defer(name)) return { block: true, reason: `工具 ${name} 尚未加载，本次未执行。已安排下一步加载，请根据声明重新调用，无需搜索。` };
+      if (registry?.has(name)) {
+        if (registry.activate(name) === 'deferred') {
+          return { block: true, reason: `外部工具 ${name} 尚未加载参数声明，已安排下一步加载，请根据声明重新调用。` };
+        }
+      }
+      if (!available(policy, name)) {
+        const reason = checkCall(policy, name, args)!;
+        return guard.reject(reason, callKey(name, args));
+      }
+      const unscoped = resolveUnscopedTarget(policy, name, args, {
+        servers: this.deps.servers, databases: this.deps.databases, server: session?.server, db: session?.db,
+      });
+      if (unscoped) {
+        if (live.unattended) {
+          return guard.reject('本次定时任务未指定该连接，不能访问。', callKey(name, args));
+        }
+        const label = unscoped.kind === 'server'
+          ? `服务器「${unscoped.item.name}」（${unscoped.item.env === 'prod' ? '生产' : '测试'}）`
+          : `数据库「${unscoped.item.name}」（${unscoped.item.kind}，${unscoped.item.env === 'prod' ? '生产' : '测试'}）`;
+        const ok = await askApproval({
+          kind: 'command',
+          once: 'review',
+          prefix: name,
+          command: `访问${label}`,
+          cwd: '.',
+          reason: '本轮未直接点名该连接，确认允许本次访问',
+          why: `模型请求访问已保存的${label}`,
+        }, signal);
+        if (!ok || signal?.aborted || live.steering || policy !== live.policy || guard.stop || policy.denied) {
+          return { block: true, reason: '未获授权访问该连接。' };
+        }
+        if (unscoped.kind === 'server') {
+          if (!policy.scope.servers.some((s) => s.id === unscoped.item.id)) policy.scope.servers.push(unscoped.item);
+        } else {
+          if (!policy.scope.databases.some((d) => d.id === unscoped.item.id)) policy.scope.databases.push(unscoped.item);
+        }
+        policy.scope.requested = true;
+      }
       const reason = checkCall(policy, name, args);
       if (reason) {
-        return guard.reject(reason);
+        return guard.reject(reason, callKey(name, args));
       }
       if (policy.delivery?.repairing && !repairTool.test(name)) return guard.reject('自动修复只处理本轮实现文件。');
       if (policy.delivery?.skip && (name === 'run_command' || name === 'start_background')) {
@@ -784,6 +816,7 @@ export class Runtime {
         const name = toolCall.name;
         const output = textOf(result.content);
         const failed = toolStepResult(name, result, isError).status !== 'done';
+        if (workspace) policy.task?.writeResult(name, args, !failed, workspace, policy.edits);
         if (!failed) registry?.remember(name);
         const images = result.content.flatMap((c) => c.type === 'image' ? [imageHash(c)] : []);
         guard.result(name, args, output + images.join(','), failed, name === 'tool_search' && !result.details?.matches?.length);
@@ -831,6 +864,7 @@ export class Runtime {
       // 当前模型看不了图：每张图换成能看图的模型写的转述再发过去
       convertToLlm: async (msgs) => {
         const policy = live.policy;
+        let retryHint = '';
         if (policy && registry) {
           const guard = policy.guard;
           if (policy.denied) guard.finish('用户拒绝了操作。');
@@ -839,13 +873,14 @@ export class Runtime {
             system = createInitialSystemMessage('执行已结束。只根据实际结果总结成功、未完成部分和必要的下一步，不再调用工具。' + (policy.denied ? '用户拒绝了操作。' : ''), [])!;
           } else {
             if (policy.delivery?.repairing) registry.restrict(name => policy.allowed.has(name) && repairTool.test(name));
-            const loaded = registry.declarations(search);
-            if (!policy.metrics.requests) policy.metrics.initialTools = loaded.length;
-            const names = loaded.map((t) => t.name).join('\n');
-            if (currentPrompt !== system.content || names !== lastNames) {
-              system = createInitialSystemMessage(currentPrompt, loaded.map(declaration))!;
-              lastNames = names;
+            const { loaded, instruction } = registry.manifest(search);
+            if (live.retryToolCall === policy) {
+              live.retryToolCall = undefined;
+              retryHint = '\n上一条工具请求格式无效，未执行。请依据已有结果继续，不重复已完成的操作。需要工具时只使用结构化工具调用，不在正文中模拟调用或猜测工具名。';
             }
+            if (!policy.metrics.requests) policy.metrics.initialTools = loaded.length;
+            const prompt = currentPrompt + instruction;
+            if (system.content !== prompt) system = createInitialSystemMessage(prompt, loaded.map(declaration))!;
           }
         }
         // 相关记忆只随当前用户消息发送，工具往返复用同一份内容，不写入历史、索引或压缩摘要。
@@ -853,7 +888,7 @@ export class Runtime {
         const base = await Promise.all(msgs.flatMap((m): (Message | Promise<Message>)[] => {
           if (m.role === 'system') {
             if (m !== msgs[0]) return [];
-            return [system];
+            return [retryHint ? { ...system, content: system.content + retryHint } : system];
           }
           // 附件字节只随消息持久化并发给界面。模型已有本轮生成参数和工具回执。
           if (m.role === 'toolResult' && officeTool.test(m.toolName)) return [{ ...m, details: undefined }];
@@ -943,6 +978,7 @@ export class Runtime {
     }
     const turn = new AbortController();
     live.turn = turn;
+    if (!session.parentId) live.boardTurn = { at: Date.now(), prompt: stripTaskPrefix(text).slice(0, 400) };
     const firstTurn = !agent.state.messages.some((m) => m.role === 'user');
     live.emit = emit;
     live.unattended = !!opts.unattended;
@@ -956,9 +992,10 @@ export class Runtime {
     let seenInitialUser = false;
     let started = performance.now();
     let active: TurnContext | undefined;
-    const begin = (request: string) => {
+    const begin = async (request: string) => {
       started = performance.now();
-      live.activate?.(request);
+      await live.activate?.(request, turn.signal);
+      if (turn.signal.aborted) return;
       active = live.policy;
       const activity = active?.delivery?.plan();
       if (activity) emit({ type: 'activity', activity });
@@ -966,7 +1003,7 @@ export class Runtime {
     // 插话和排队消息各自结算。统计失败不应打断对话，也不能写入会话原文。
     const finish = (stopped: boolean) => {
       if (!active) return;
-      active.saveWork?.(stopped ? 'paused' : 'finished');
+      active.task?.finish(stopped || !!active.guard.stop);
       const m = active.metrics;
       m.durationMs = Math.round(performance.now() - started);
       m.resources = active.visited.size;
@@ -977,10 +1014,14 @@ export class Runtime {
       catch { console.warn('未能保存本轮行为统计'); }
     };
     let complete = false;
+    const MAX_STREAM_RETRIES = 2;
+    let streamRetries = 0;
+    let retriedMarkup = false;
+    let retryableMarkup: AssistantMessage | undefined;
     let prose = new ToolMarkupFilter();
     let thought = new ToolMarkupFilter();
 
-    const unsubscribe = agent.subscribe((e: AgentEvent) => {
+    const unsubscribe = agent.subscribe(async (e: AgentEvent) => {
       if (e.type === 'message_start' && e.message.role === 'assistant') {
         prose = new ToolMarkupFilter();
         thought = new ToolMarkupFilter();
@@ -1008,7 +1049,7 @@ export class Runtime {
         const result = toolStepResult(e.toolName, e.result, e.isError);
         if (active) {
           active.delivery?.observe(result.activity);
-          if (result.activity?.kind === 'todo') active.saveWork?.();
+          if (result.activity?.kind === 'todo') active.task?.plan(result.activity.items);
           active.metrics.calls++;
           const miss = e.toolName === 'tool_search' && !e.result?.details?.matches?.length;
           if (result.status !== 'done' || miss) active.metrics.ineffective++;
@@ -1023,8 +1064,12 @@ export class Runtime {
           if (stripTaskPrefix(injected) === injected) live.said.push(injected);
           finish(mode === 'steer');
           if (mode === 'steer') live.steering = false;
+          if (live.boardTurn) live.boardTurn = { at: Date.now(), prompt: injected.slice(0, 400) };
           emit({ type: 'user_injected', text: injected, mode });
-          begin(injected);
+          retriedMarkup = false;
+          retryableMarkup = undefined;
+          streamRetries = 0;
+          await begin(injected);
         }
       } else if (e.type === 'message_end' && e.message.role === 'assistant') {
         const m = e.message as AssistantMessage;
@@ -1032,11 +1077,24 @@ export class Runtime {
         const textTail = prose.end();
         if (thinkingTail) emit({ type: 'thinking', text: thinkingTail });
         if (textTail) emit({ type: 'delta', text: textTail });
-        const clean = cleanToolMarkup(m, live.policy?.guard.stop);
+        const policy = live.policy;
+        const fallback = policy?.guard.stop ?? (policy?.noExecute
+          ? '用户要求本轮不执行操作，模型的工具请求未执行。'
+          : !policy?.allowed.size
+            ? '本轮没有可用工具，模型的工具请求未执行。请重新说明要执行的任务和目标。'
+            : retriedMarkup ? '重试后模型仍未返回有效的工具请求，该请求未执行。请切换到支持工具调用的模型再试。' : undefined);
+        const { message: clean, markupOnly, interrupted } = inspectToolMarkup(m, fallback);
+        // 只有本轮确实提供工具、且整条回复仅为伪调用时才重新生成。绝不从文本还原参数。
+        if (markupOnly && policy?.allowed.size && !policy.guard.stop && !policy.denied && !policy.delivery?.repairing &&
+          !turn.signal.aborted && m.stopReason !== 'aborted' && m.stopReason !== 'error' &&
+          !retriedMarkup && streamRetries < MAX_STREAM_RETRIES)
+          retryableMarkup = m;
+        if ((interrupted && m !== retryableMarkup) || (m.stopReason === 'length' && !markupOnly && textOf(m.content).trim()))
+          policy?.task?.interrupt();
         if (clean !== m) {
           const changed = textOf(m.content) !== textOf(clean.content);
           m.content = clean.content;
-          if (changed && !m.content.some(c => c.type === 'toolCall'))
+          if (changed && m !== retryableMarkup && !m.content.some(c => c.type === 'toolCall'))
             emit({ type: 'correction', text: textOf(m.content) });
         }
         this.gateway.record(m, purpose, 'kaze-main', sessionId);
@@ -1044,23 +1102,22 @@ export class Runtime {
       }
     });
     try {
-      begin(opts.userRequest ?? (opts.unattended ? stripTaskPrefix(text) : text));
-      await this.maybeCompact(sessionId, live, emit, turn.signal);
+      await begin(opts.userRequest ?? (opts.unattended ? stripTaskPrefix(text) : text));
+      if (!turn.signal.aborted) await this.maybeCompact(sessionId, live, emit, turn.signal);
       // 压缩上下文时点了停止：这句话不发给模型了
       if (!turn.signal.aborted) {
         const turnStartIdx = agent.state.messages.length;
         await agent.prompt(this.userMessage(live, text, opts.images, !opts.unattended && !opts.hidden));
 
-        // 自动恢复：若模型仅吐出几个字思考就提前结束（无正文且无工具调用），或流中途遇到网络/代理闪断，
-        // 丢弃该残缺回合后原地 agent.continue() 自动重试（最多 2 次），不重复执行此前已成功的工具调用。
-        const MAX_STREAM_RETRIES = 2;
-        let streamRetries = 0;
+        // 早停、闪断和伪调用共用两次恢复机会，伪调用最多纠正一次。只移除末条失败回复，保留已完成的工具结果。
         let retryReasoning: Live['retryThinking'];
         let exhaustedError: string | null = null;
         while (!turn.signal.aborted && agent.state.messages.length > turnStartIdx) {
           const lastMsg = agent.state.messages.at(-1);
           if (!lastMsg || lastMsg.role !== 'assistant') break;
-          const issue = classifyPrematureStop(lastMsg as AssistantMessage);
+          const issue = lastMsg === retryableMarkup
+            ? { kind: 'tool_markup', reason: '模型未按工具格式返回请求' }
+            : classifyPrematureStop(lastMsg as AssistantMessage);
           if (!issue) break;
           if (streamRetries < MAX_STREAM_RETRIES) {
             streamRetries++;
@@ -1072,16 +1129,22 @@ export class Runtime {
             if (lower !== undefined) retryReasoning = { model, level: lower };
             agent.state.messages = agent.state.messages.slice(0, -1);
             const reason = lower === undefined ? issue.reason : `${issue.reason}。正在${lower === 'off' ? '临时关闭思考' : '降低思考强度'}后重试`;
-            emit({ type: 'retry', attempt: streamRetries, max: MAX_STREAM_RETRIES, reason, resetStep: true });
+            const max = issue.kind === 'tool_markup' ? streamRetries : MAX_STREAM_RETRIES;
+            emit({ type: 'retry', attempt: streamRetries, max, reason, resetStep: true });
             await abortableSleep(650 * streamRetries, turn.signal);
             if (turn.signal.aborted) break;
             const tail = agent.state.messages.at(-1);
             if (!tail || tail.role === 'assistant') break;
             live.retryThinking = retryReasoning;
+            if (issue.kind === 'tool_markup') {
+              retriedMarkup = true;
+              live.retryToolCall = live.policy;
+            }
             try {
               await agent.continue();
             } finally {
               live.retryThinking = undefined;
+              live.retryToolCall = undefined;
             }
             continue;
           }
@@ -1137,11 +1200,13 @@ export class Runtime {
       live.unattended = false;
       live.task = undefined;
       live.turn = undefined;
+      live.boardTurn = undefined;
+      const stopped = turn.signal.aborted || live.policy?.denied;
       live.autoAllowed.clear();
       live.policy?.allowed.clear();
-      if (live.policy?.denied || live.policy?.saveWork || turn.signal.aborted || opts.unattended) live.policy = undefined;
+      if (turn.signal.aborted || opts.unattended) live.policy = undefined;
       const fresh = agent.state.messages.slice(live.persisted);
-      this.store.appendMessages(sessionId, fresh, live.dbSeq);
+      this.store.appendMessages(sessionId, fresh, live.dbSeq, stopped ? 'stopped' : complete ? null : 'failed');
       live.persisted += fresh.length;
       live.dbSeq += fresh.length;
     }
@@ -1217,7 +1282,7 @@ export class Runtime {
       const { checks, note, fallback } = delivery.checks(workspace.workspace);
       if (fallback && live.unattended && checks.length) return finish([], [], '定时任务只自动运行已配置的交付检查');
       if (!checks.length) {
-        if (note || delivery.hasCode || delivery.expectsChange || delivery.needs.length || delivery.pending || delivery.failed.length || delivery.passed.length || delivery.plan()) {
+        if (note || delivery.hasCode || (delivery.expectsChange && !delivery.count) || delivery.needs.length || delivery.pending || delivery.failed.length || delivery.passed.length || delivery.plan()) {
           finish([], [], note);
         }
         return;
@@ -1472,6 +1537,12 @@ export class Runtime {
     if (this.isBusy(sessionId) || !this.store.replaceOfficeMessage(sessionId, before, message)) return null;
     this.live.delete(sessionId);
     return file;
+  }
+
+  boardTurns() {
+    const turns = new Map<string, { at: number; prompt: string }>();
+    for (const [id, live] of this.live) if (live.boardTurn) turns.set(id, live.boardTurn);
+    return turns;
   }
 
   /** 这个对话正在回答（包括定时任务在跑） */

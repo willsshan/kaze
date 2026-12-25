@@ -41,6 +41,7 @@ export type PromptOptions = {
   answerOnly?: boolean;
   resourceLookup?: boolean;
   needsTarget?: boolean;
+  hasSavedResources?: boolean;
 };
 /**
  * 用户点输入框的「+」引用的文件，跟在消息末尾：
@@ -89,11 +90,8 @@ export function buildSystemPrompt(o: PromptOptions = { vaultConnected: false, we
   ].join('\n');
   const intro = '你是用户的私人 Agent，运行在用户自己的电脑上。你的名字和说话方式见「人格」。';
   const base = [intro, boundary, '## 人格\n' + (snap?.persona || DEFAULT_PERSONA)];
-  if (o.answerOnly || o.resourceLookup || o.needsTarget) {
-    const instruction = o.answerOnly ? '本轮只回答问题，不执行、不连接，不声称已检查环境。'
-      : o.resourceLookup ? '查看本机保存的名称和类型时仅用 list_resources 或 find_resource，不连接。'
-      : '没有找到明确可用的目标，请用户点选或说明具体资源。不要猜测、试连或绕过绑定。';
-    return [...base, instruction, o.group].filter(Boolean).join('\n\n');
+  if (o.answerOnly) {
+    return [...base, '本轮只回答问题，不执行、不连接，不声称已检查环境。', o.group].filter(Boolean).join('\n\n');
   }
   const ro = !!o.readOnly || !!o.planMode;
   if (o.restricted) {
@@ -214,6 +212,13 @@ function appendResourceSections(parts: string[], o: PromptOptions, ro: boolean) 
     if (sql.length) parts.push(databaseSection(sql, o.dbBound === 'ok'));
     const services = o.databases.filter((d) => !isSqlDb(d.kind));
     if (services.length) parts.push(serviceSection(services, o.dbBound === 'ok'));
+  }
+  if (o.resourceLookup) {
+    parts.push('## 已保存的资源清单\n查看本机保存的服务器或数据库名称与类型时仅用 list_resources 或 find_resource，不要发起连接。');
+  } else if (o.needsTarget) {
+    parts.push('## 远端资源目标\n未匹配到用户点名的服务器或数据库目标，请先用 list_resources 核对或向用户确认具体名称，不要猜测、试连其他连接，也不要通过本机命令查找密码或凭据。');
+  } else if (o.hasSavedResources && !o.server && !o.servers?.length && !o.databases?.length) {
+    parts.push('## 已保存的服务器与数据库\n用户已在 Kaze 中保存了服务器或数据库连接：可先用 list_resources / find_resource 查看名称和类型，需要访问时直接使用内置的 db_schema / db_query / redis_* / kafka_* / server_* 工具（本轮未点名时会先请用户确认），不要通过本机命令或配置文件查找 .pgpass、密码或连接串。');
   }
   if (o.remoteReadOnly && (o.server || o.servers?.length || o.databases?.length)) parts.push('本轮服务器和数据库仅允许只读操作。');
 }

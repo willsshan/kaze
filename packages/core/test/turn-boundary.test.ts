@@ -6,7 +6,8 @@ describe('每轮执行边界', () => {
   it.each(['Docker 日志命令怎么写？', 'git 怎么推送代码', 'Linux 怎么查看端口', '服务器 A 上怎么看日志', '怎么查看 Docker 日志' + pick('A')])('%s', async (text) => {
     const f = fixture();
     const req = await f.chat(text, ssh('A'), ssh('B'), call('computer_inspect'));
-    expect(req.tools).toEqual([]);
+    expect(req.tools).not.toContain('server_run');
+    expect(req.tools).not.toContain('computer_inspect');
     expect(req.prompt).not.toContain('.invalid');
     expect(f.hits).toEqual([]);
   });
@@ -15,10 +16,10 @@ describe('每轮执行边界', () => {
     const req = await f.chat('查容器' + pick('A'), ssh('B'), ssh());
     expect(f.hits).toEqual(['A']);
     expect(req.prompt).not.toContain('B.invalid');
-    expect(req.tools).not.toContain('run_command');
+    expect(req.tools).toContain('read_file');
     expect((await f.chat('你好')).tools).not.toContain('server_run');
     f.runtime.invalidate();
-    expect((await f.chat('Docker 怎么看日志？')).tools).toEqual([]);
+    expect((await f.chat('Docker 怎么看日志？')).tools).not.toContain('server_run');
   });
   it('绑定会话也区分咨询和操作', async () => {
     const f = fixture('A');
@@ -49,7 +50,7 @@ describe('每轮执行边界', () => {
 describe('任务切换与资源发现', () => {
   it('简单问答不发分类请求，明确要求使用扩展时不影响其他任务', async () => {
     const f = fixture();
-    expect((await f.chat('你好')).tools).toEqual([]);
+    expect((await f.chat('你好')).tools).not.toContain('server_run');
     expect(f.requests).toHaveLength(1);
     await f.chat('用 fixture MCP 测试', call('mcp__fixture__test'));
     await f.chat('给我写一个部署脚本', call('mcp__fixture__test'), ssh('B'));
@@ -79,6 +80,8 @@ describe('任务切换与资源发现', () => {
   it('丢失、歧义和绑定冲突的目标不回退到唯一服务器', async () => {
     const f = fixture();
     await f.chat('看下服务器日志', ssh('A'));
+    expect(f.hits).toEqual(['approval']);
+    f.hits.length = 0;
     f.hosts.splice(1);
     await f.chat('查看日志' + pick('B'), ssh(), ssh('A'));
     expect(f.hits).toEqual([]);
@@ -225,7 +228,7 @@ describe('避免误判日常开发', () => {
   it('本轮的历史背景无权把咨询升级为实际操作', async () => {
     const f = fixture();
     const req = await f.chat('帮我看看之前提到的 Docker 日志命令怎么写？');
-    expect(req.tools).toEqual([]);
+    expect(req.tools).not.toContain('server_run');
     expect(req.prompt).not.toContain('之前在 B 用过代理');
     expect(f.requests).toHaveLength(1);
   });
@@ -410,12 +413,12 @@ it('只读命令直接执行，独立审核放行也不能提升服务器权限'
 });
 
 describe('命令咨询和推送的多轮边界', () => {
-  it.each(['上次说的 docker logs -f 怎么用？', 'Docker 日志怎么看，不要帮我执行', 'docker logs -f 的用法', 'docker logs --tail 参数说明', 'docker compose logs 示例', 'docker logs -f 是什么意思？'])('绑定服务器后的 %s 和后续“继续”都不执行', async (question) => {
+  it.each(['上次说的 docker logs -f 怎么用？', 'Docker 日志怎么看，不要帮我执行', 'docker logs -f 的用法', 'docker logs --tail 参数说明', 'docker compose logs 示例', 'docker logs -f 是什么意思？'])('绑定服务器后的 %s 和后续“继续”都不执行服务器命令', async (question) => {
     const f = fixture('A');
     const first = await f.chat(question, ssh());
     const more = await f.chat('继续', ssh(), call('computer_inspect'));
-    expect(first.tools).toEqual([]);
-    expect(more.tools).toEqual([]);
+    expect(first.tools).not.toContain('server_run');
+    expect(more.tools).not.toContain('server_run');
     expect(f.hits).toEqual([]);
     expect(f.review).not.toHaveBeenCalled();
   });
@@ -461,8 +464,8 @@ describe('命令咨询和推送的多轮边界', () => {
     expect(git('--git-dir', remote, 'ls-tree', '--name-only', 'HEAD')).toBe('one.txt');
     expect(git('status', '--porcelain')).toBe('?? two.txt');
     expect(f.approval).toHaveBeenCalledOnce();
-    const next = await f.chat('继续', call('git_push'));
-    expect(next.tools).toEqual([]);
+    const next = await f.chat('继续');
+    expect(next.prompt).toContain('推送已完成');
     expect(f.approval).toHaveBeenCalledOnce();
   });
 
@@ -472,7 +475,6 @@ describe('命令咨询和推送的多轮边界', () => {
     const req = await f.chat(request);
     expect(req.tools).not.toContain('git_push');
     expect(req.tools).not.toContain('git_publish');
-    expect(req.tools).not.toContain('run_command');
   });
 });
 
@@ -480,19 +482,20 @@ it('单独贴出仓库地址不默认授权浏览、推送或连接绑定服务�
   const f = fixture('A');
   const url = 'https://github.com/example/private.git';
   const req = await f.chat(url, ssh(), call('browser_open', { action: 'tabs' }));
-  expect(req.tools).toEqual([]);
+  expect(req.tools).not.toContain('server_run');
+  expect(req.tools).not.toContain('browser_open');
   expect(f.hits).toEqual([]);
   const browse = fixture();
   await browse.chat('请打开浏览器访问 ' + url, call('browser_open', { action: 'tabs' }));
   expect(browse.hits).toEqual(['browser']);
 });
 
-it('拒绝推送后单说“继续”不恢复之前的操作', async () => {
+it('拒绝推送后单说“继续”不恢复之前的推送流程', async () => {
   const { root } = localGit();
   const f = fixture(undefined, root);
   await f.chat('推送项目代码到仓库', call('git_init'));
-  const next = await f.chat('继续', call('git_init'));
-  expect(next.tools).toEqual([]);
+  const next = await f.chat('继续');
+  expect(next.prompt).toContain('已被用户拒绝');
   expect(f.approval).toHaveBeenCalledOnce();
 });
 
@@ -501,7 +504,7 @@ describe('分层记忆和执行统计', () => {
     const f = fixture(undefined, null, true);
     const q = await f.chat('Docker 日志命令怎么写？');
     expect(q.prompt).toContain('测试人格');
-    expect(f.store.behaviorSince(0)[0]).toMatchObject({ turns: 1, requests: 1, direct: 1, calls: 0, initialTools: 0, reviews: 0, memoryTokens: 0 });
+    expect(f.store.behaviorSince(0)[0]).toMatchObject({ turns: 1, requests: 1, direct: 1, calls: 0, reviews: 0, memoryTokens: 0 });
     await f.chat('将代码推送到 https://example.invalid/my/repo.git');
     await f.chat('查上次的容器' + pick('A'));
     expect(f.memory.read.mock.calls).toEqual([['persona']]);
@@ -547,8 +550,9 @@ describe('版本 D · 任务意图回归', () => {
   it.each(['查端口占用应该敲哪条命令呀？', 'docker logs 和 docker compose logs 有啥区别？', 'Can you tell me the syntax for git push?'])(
     '绑定主机和项目也不能把咨询当执行 %s', async prompt => {
       const f = fixture('A', localGit().root, true);
-      const req = await f.chat(prompt, ssh(), call('git_init'), call('computer_inspect'));
-      expect(req.tools).toEqual([]);
+      const req = await f.chat(prompt, ssh(), call('computer_inspect'));
+      expect(req.tools).not.toContain('server_run');
+      expect(req.tools).not.toContain('computer_inspect');
       expect(f.hits).toEqual([]);
       expect(f.memory.read.mock.calls).toEqual([['persona']]);
     });
@@ -567,14 +571,15 @@ describe('版本 D · 任务意图回归', () => {
     const req = await f.chat('提交代码，只提交 one.txt');
     expect(req.tools).toContain('git_commit');
     for (const name of ['run_command','git_push','git_publish','browser_open']) expect(req.tools).not.toContain(name);
-    expect((await f.chat('https://example.invalid/repo.git')).tools).toEqual([]);
+    expect((await f.chat('https://example.invalid/repo.git')).tools).not.toContain('browser_open');
     expect((await f.chat('修复本地代码然后提交改动')).tools).toContain('edit_file');
   });
   it('本机仓库地址本身不能发起推送，也不能替换已指定目标', async () => {
     const { root, remote } = localGit();
     const f = fixture(undefined,root);
-    expect((await f.chat(remote)).tools).toEqual([]);
+    expect((await f.chat(remote)).tools).not.toContain('browser_open');
     await f.chat('把代码推送到仓库 ' + remote);
-    expect((await f.chat('/tmp/other.git')).tools).toEqual([]);
+    const other = await f.chat('/tmp/other.git');
+    expect(other.prompt).not.toContain('使用 git_status 检查当前项目');
   });
 });

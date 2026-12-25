@@ -17,7 +17,7 @@ const filename = /(?<![\w@.-])(?:[\w@.-]+[\\/])*[\w@-][\w@.-]*\.[a-z][a-z0-9_-]*
 // 只核对明确的结果陈述。逐句保留说明、代码示例和有证据的部分。原始工具输出不拼入回复。
 export function auditAnswer(text: string, turn: TurnContext): string | undefined {
   const d = turn.delivery;
-  if (turn.answerOnly || (!d && !turn.standaloneGit && !turn.gitPush)) return;
+  if (turn.noExecute || (!d && !turn.standaloneGit && !turn.gitPush)) return;
   const missing = new Set<string>();
   const answer = text
     .split(/(\x60{3}[\s\S]*?(?:\x60{3}|$)|~{3}[\s\S]*?(?:~{3}|$))/)

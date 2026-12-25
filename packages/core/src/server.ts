@@ -11,7 +11,8 @@ import type { ModelGateway } from './llm/gateway.ts';
 import type { Runtime } from './agent/runtime.ts';
 import type { Session, Store } from './store.ts';
 import type { Approvals } from './agent/approvals.ts';
-import type { Journal } from './vault/journal.ts';
+import { type Journal, sha256 } from './vault/journal.ts';
+import { boardRequests, boardSessions, pendingRelayCount } from './session-board.ts';
 import type { Notes } from './vault/notes.ts';
 import { detectObsidianVaults, defaultVaultPath } from './vault/detect.ts';
 import { LIMITS, TARGET_NAMES, countChars, countItems, type MemoryService, type Target } from './memory/memory.ts';
@@ -172,6 +173,21 @@ export function createApp(deps: AppDeps) {
 
   /** agent 也可以是群的 id：列出这个群的话题 */
   const ownerOf = (id: string | null | undefined) => (isGroupId(id) && groups.get(id) ? id : agents.resolve(id).id);
+  app.get('/session-board', (c) => {
+    c.header('Cache-Control', 'no-store');
+    // 快速唤起窗口和定时任务不在主窗口的事件流内。
+    const id = c.req.query('turn');
+    if (id) return c.json(runtime.boardTurns().get(id) ?? null);
+    const pending = boardRequests(store, approvals, questions);
+    const topics = groupChat.busyIds();
+    if (c.req.query('count')) return c.json({ count: pending.size + pendingRelayCount(store, new Set([...topics, ...pending.keys()])) });
+    const turns = runtime.boardTurns();
+    // 完整看板只在有写入、运行状态或待处理请求变化时返回。
+    const { n } = store.db.prepare('SELECT total_changes() n').get() as { n: number };
+    const version = sha256(JSON.stringify([n, topics, Array.from(turns, ([id, turn]) => [id, turn.at]),
+      Array.from(pending.values()).flat().map(r => r.event.id)]));
+    return c.json({ version, rows: version === c.req.query('since') ? null : boardSessions(store, turns, new Set(topics), pending) });
+  });
   app.get('/sessions', (c) => c.json(store.listSessions(ownerOf(c.req.query('agent')))));
   // 跨会话搜索：q 搜索词；role=user|assistant 只搜提问或回答；days 只搜最近几天
   app.get('/search', (c) => {

@@ -1,6 +1,7 @@
 import { afterEach, vi } from 'vitest';
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type Message } from '@earendil-works/pi-ai';
 import { Runtime, type RuntimeDeps } from '../src/agent/runtime.ts';
+import { ROUTE_PROMPT, type Intent } from '../src/agent/project-route.ts';
 import { Store } from '../src/store.ts';
 import { Changes } from '../src/workspace/changes.ts';
 import { Databases } from '../src/databases/databases.ts';
@@ -37,8 +38,16 @@ export function fixture(bound?: string, workspace: string | null = null, withMem
   const model = { api: 'openai-completions', provider: 'mock', id: 'mock', input: ['text'], contextWindow: 128000, maxTokens: 4096 };
   const beforeReply = vi.fn();
   const review = vi.fn(async () => ({ stopReason: 'stop', content: [{ type: 'text', text: '{"decision":"allow","why":"本轮需要"}' }] }));
+  const route = vi.fn(async (_request: string): Promise<Intent | undefined> => 'other');
   const gateway = {
-    resolve: () => model, models: { completeSimple: review },
+    resolve: () => model, models: {
+      async completeSimple(...args: [unknown, {systemPrompt: string; messages: {content: string}[]}]) {
+        const context = args[1];
+        if (context.systemPrompt !== ROUTE_PROMPT) return Reflect.apply(review, undefined, args);
+        const intent = await route(JSON.parse(context.messages[0].content).request);
+        return { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ intent }) }] };
+      },
+    },
     apiKey: () => undefined, resolveRef: () => model, clampThinking: () => 'off', record() {},
     streamFn(_model: unknown, { messages }: { messages: Message[] }) {
       requests.push({ tools: getCurrentTools(messages).map((t) => t.name), prompt: JSON.stringify(messages.filter((m) => m.role === 'system')), messages });
@@ -87,5 +96,5 @@ export function fixture(bound?: string, workspace: string | null = null, withMem
     await runtime.chat(session.id, text, (e) => { events.push(e); if (e.type === 'error') throw new Error(e.message); }, { hidden: true });
     return requests[start];
   };
-  return { chat, answers, chunks, events, requests, hits, runtime, memory, notes, session, databases, store, hosts, replies, beforeReply, review, approval };
+  return { chat, answers, chunks, events, requests, hits, runtime, memory, notes, session, databases, store, hosts, replies, beforeReply, review, route, approval };
 }

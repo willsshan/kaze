@@ -48,7 +48,7 @@ export type GroupMessage = { seq: number; speaker: string; kind: GroupMessageKin
 
 export type UsageRecord = {
   sessionId: string | null;
-  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route' | 'vision' | 'subagent' | 'commit-message';
+  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route' | 'project-route' | 'vision' | 'subagent' | 'commit-message';
   logicalModel: string;
   provider: string;
   model: string;
@@ -137,6 +137,10 @@ const MIGRATIONS = [
   `ALTER TABLE databases ADD COLUMN sasl TEXT;`,
   METRICS_MIGRATION,
   "ALTER TABLE sessions ADD COLUMN work_checkpoint TEXT;",
+  // 看板记录最后一轮的异常收尾。中断时可能只留下半条回答，不能从末条消息推断为完成。
+  `ALTER TABLE sessions ADD COLUMN last_outcome TEXT;
+   CREATE INDEX message_index_board ON message_index(session_id, role, seq);
+   CREATE INDEX group_pending_cap ON group_messages(session_id, seq) WHERE kind='cap';`,
 ];
 
 /** 升级跨过第 7 个版本（全局搜索）时，把已有的对话重新索引一遍 */
@@ -391,7 +395,7 @@ export class Store {
       if (comp && comp.upto >= fromSeq) {
         this.db.prepare('UPDATE sessions SET compact_upto = NULL, compact_summary = NULL WHERE id = ?').run(sessionId);
       }
-      this.db.prepare('UPDATE sessions SET work_checkpoint = NULL, reviewed_upto = min(reviewed_upto, ?), updated_at = ? WHERE id = ?').run(fromSeq, Date.now(), sessionId);
+      this.db.prepare('UPDATE sessions SET work_checkpoint = NULL, last_outcome = NULL, reviewed_upto = min(reviewed_upto, ?), updated_at = ? WHERE id = ?').run(fromSeq, Date.now(), sessionId);
     });
     return { turnCreatedAt: target.created_at, restoredText };
   }
@@ -519,7 +523,7 @@ export class Store {
   }
 
   /** 追加从 fromSeq 开始的新消息（Agent 的消息记录只会在末尾增长）。 */
-  appendMessages(sessionId: string, messages: AgentMessage[], fromSeq: number) {
+  appendMessages(sessionId: string, messages: AgentMessage[], fromSeq: number, outcome: 'stopped' | 'failed' | null = null) {
     const now = Date.now();
     // 群聊成员背后的对话不进检索：群聊话题本身已经按发言建了索引
     const hidden = !!this.getSession(sessionId)?.parentId;
@@ -529,7 +533,7 @@ export class Store {
         ins.run(sessionId, fromSeq + i, m.role, JSON.stringify(m), now);
         if (!hidden) this.indexMessage(sessionId, fromSeq + i, m, now);
       });
-      this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(now, sessionId);
+      this.db.prepare('UPDATE sessions SET updated_at = ?, last_outcome = ? WHERE id = ?').run(now, outcome, sessionId);
     });
   }
 

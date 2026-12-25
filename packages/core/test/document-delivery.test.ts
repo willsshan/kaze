@@ -26,7 +26,7 @@ it('第二轮省略 Word 时，公文直接走内置附件，不查技能、安�
   expect(xml).toContain('w:pBdr');
   expect(xml).toContain('加强培训');
   expect(createTurn('生成红头公文 PDF', {}).officeTools).toEqual(['create_pdf']);
-  expect(createTurn('怎么写红头公文？', {}).answerOnly).toBe(true);
+  expect(createTurn('怎么写红头公文？', {}).officeTools).toEqual([]);
   expect(createTurn('写一个生成红头公文的脚本', {}).officeTools).toEqual([]);
   expect(createTurn('生成 Word，主题为公文写作', {}).officialWord).toBe(false);
 });
@@ -61,7 +61,8 @@ it('Windows 引号路径与引用文件识别为单文档排版，保留复合�
   expect(createTurn('重新排版 docs/test.md', {}).formatPath).toBe('docs/test.md');
   expect(createTurn('重新排版 a.md 和 b.md', {}).formatPath).toBeUndefined();
   expect(createTurn('重新排版 a.md 并导出 Word', {}).formatPath).toBeUndefined();
-  expect(createTurn('如何重新排版 a.md？', {}).answerOnly).toBe(true);
+  expect(createTurn('如何重新排版 a.md？', {}).formatPath).toBe('a.md');
+  expect(createTurn('不要执行，如何重新排版 a.md？', {}).noExecute).toBe(true);
 });
 it('排版仅允许读取并修改指定文件，拒绝读写其他文件、运行命令和搜索', async () => {
   const f = setup();

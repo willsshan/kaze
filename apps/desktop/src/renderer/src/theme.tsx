@@ -127,7 +127,7 @@ function ThemePreview({ theme }: { theme: Theme }) {
         <span className="tp-bubble" />
         <span className="tp-line text" style={{ width: '88%' }} />
         <span className="tp-line text" style={{ width: '64%' }} />
-        <span className="tp-composer"><span className="tp-send" /></span>
+        <span className="tp-composer">{theme === 'prism' && <span className="tp-cat" />}<span className="tp-send" /></span>
       </span>
     </span>
   );

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, type NotesInfo } from './api.ts';
 import { ProviderSetup } from './providers.tsx';
-import { KazeMark } from './brand.tsx';
+import { AgentAvatar } from './agents.tsx';
 
 // 首次引导：连接模型 → 记忆放在哪里 → 认识一下。任何一步都能在设置里再改。
 const STEPS = ['连接模型', '记忆放在哪里', '认识一下'];
@@ -16,7 +16,7 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
   return (
     <div className="onb">
       <div className="drag onb-drag" />
-      <div className="onb-brand"><KazeMark size={30} /><span>Kaze <em>風</em></span></div>
+      <div className="onb-brand"><AgentAvatar agent={null} size={30} /><span>Kaze <em>風</em></span></div>
       <ol className="onb-steps">
         {STEPS.map((s, i) => (
           <li key={s} className={i < step ? 'done' : i === step ? 'on' : ''}>
@@ -179,10 +179,10 @@ function IntroStep({ onFinish }: { onFinish: () => void }) {
           <div className="intro-lines">
             {lines.map((l, i) => (
               l.who === 'kaze'
-                ? <div key={i} className="intro-kaze"><KazeMark size={26} /><span>{l.text}</span></div>
+                ? <div key={i} className="intro-kaze"><AgentAvatar agent={null} size={26} /><span>{l.text}</span></div>
                 : <div key={i} className="intro-me"><span>{l.text}</span></div>
             ))}
-            {busy && <div className="intro-kaze"><KazeMark size={26} className="live" /><span className="typing"><i /><i /><i /></span></div>}
+            {busy && <div className="intro-kaze"><AgentAvatar agent={null} size={26} className="live" state="think" /><span className="typing"><i /><i /><i /></span></div>}
             <div ref={endRef} />
           </div>
           {!done && (

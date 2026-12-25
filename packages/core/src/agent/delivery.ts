@@ -13,9 +13,6 @@ const labels = { test: '测试', typecheck: '类型检查', lint: 'Lint', build:
 type Plan = Extract<Activity, { kind: 'todo' }>;
 export type Verdict = { state: 'passed' | 'skipped' | 'failed'; text: string; plan?: Plan };
 
-const change =
-  /只改|仅改|重写|修复|实现|重构|修改|改动|改成|新增|添加|更新|优化|开发|创建|补充|编写|\b(?:fix|implement|refactor|update|add|change)\b/i;
-const code = /代码|项目|模块|功能|接口|组件|程序|脚本|bug|[.](?:[cm]?[jt]sx?|vue|py|java|rs|go|css)\b|\b(?:implement|refactor|fix)\b/i;
 const sourceFile = /\.(?:[cm]?[jt]sx?|vue|svelte|css|scss|py|java|kt|rs|go|cs|c|cc|cpp|h|rb|php|swift)$/i;
 const multi =
   /然后|接着|再|同时|并|多(?:个|处|文件|模块)|跨(?:模块|文件)|分别|重构|迁移|端到端|分步|步骤|[1一][.、）]|\b(?:and then|multi-file|refactor)\b/i;
@@ -134,6 +131,7 @@ export class Delivery {
   constructor(
     request: string,
     readonly localOnly = false,
+    expectsEdit = false,
   ) {
     this.skip = noShell.test(request) || skipChecks.test(request);
     this.mayRepair = !this.skip && !noRepair.test(request);
@@ -143,8 +141,8 @@ export class Delivery {
       '',
     );
     const action = !/只读|只看|只分析|方案|建议|怎么|如何/.test(request);
-    this.expectsChange = action && change.test(positive) && code.test(request);
     this.targets = action ? editTargets(positive) : [];
+    this.expectsChange = expectsEdit || this.targets.length > 0;
     this.complex = this.targets.length > 1 || (this.expectsChange && (multi.test(request) || !!this.needs.length));
   }
 

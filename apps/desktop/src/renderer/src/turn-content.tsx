@@ -2,6 +2,8 @@ import { Fragment, type ComponentProps, type ReactNode } from 'react';
 import type { TurnPart } from '@kaze/core';
 import { documentOutputs, type Turn } from './live.ts';
 import { ActivityList } from './workspace.tsx';
+import { DocumentScope } from './markdown.tsx';
+import type { DocumentIndex } from './document-previews.ts';
 
 type ToolPart = Extract<TurnPart, { kind: 'tool' }>;
 
@@ -24,8 +26,9 @@ function ToolRow({ part, onOpenFile }: { part: ToolPart; onOpenFile?: (path: str
   );
 }
 
-export function AssistantContent({ turn, pendingQuestion, renderText, ...activityProps }: Omit<ComponentProps<typeof ActivityList>, 'items'> & {
+export function AssistantContent({ turn, documents, pendingQuestion, renderText, ...activityProps }: Omit<ComponentProps<typeof ActivityList>, 'items'> & {
   turn: Turn;
+  documents?: DocumentIndex;
   pendingQuestion?: boolean;
   renderText: (text: string) => ReactNode;
 }) {
@@ -67,7 +70,11 @@ export function AssistantContent({ turn, pendingQuestion, renderText, ...activit
         return (
           <Fragment key={i}>
             {i === parts.length - 1 && !!unmatched.length && <ActivityList items={unmatched} {...activityProps} />}
-            <div className={`answer find-scope${i < lastTool ? ' turn-progress' : ''}`}>{renderText(part.text)}</div>
+            <div className={`answer find-scope${i < lastTool ? ' turn-progress' : ''}`}>
+              <DocumentScope.Provider value={{ documents, onPreviewFile: activityProps.onPreviewFile, onPreviewOffice: activityProps.onPreviewOffice }}>
+                {renderText(part.text)}
+              </DocumentScope.Provider>
+            </div>
           </Fragment>
         );
       })}

@@ -36,5 +36,6 @@ export function outsideScope(scope: EditScope, relative: string, absolute: strin
 }
 
 // 精确文件限制下没有可证明只写这些路径的通用命令或外部连接。
-export const scopedTool =
-  /^(?:ask_user|todo_write|list_files|find_files|grep|read_file|edit_file|write_file|apply_patch|lsp_diagnostics|git_status)$/;
+export const fileTools = new Set([
+  'ask_user', 'todo_write', 'list_files', 'find_files', 'grep', 'read_file', 'edit_file', 'write_file', 'apply_patch', 'lsp_diagnostics', 'git_status',
+]);

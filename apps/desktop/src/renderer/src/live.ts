@@ -1,25 +1,10 @@
 import { useSyncExternalStore } from 'react';
-import type { Activity, ChangeSummary, TurnPart } from '@kaze/core';
+import type { Activity, TurnPart } from '@kaze/core';
+export { documentOutputs } from './document-previews.ts';
 import type { ApprovalEvent, ChatEvent, DisplayMessage, QuestionEvent } from './api.ts';
 
 /** looking：当前模型看不了图，正由这个模型替它看图；retrying：流意外中断正在自动重试 */
 export type Turn = DisplayMessage & { streaming?: boolean; compacting?: boolean; looking?: string; retrying?: string; stepStart?: number; turnKey?: string };
-
-// 从成功的本机改动构建最终入口。回复省略路径、同一文件修改多次、重开历史会话都能还原。
-export function documentOutputs(activities: Activity[], changes: ReadonlyMap<number, Pick<ChangeSummary, 'reverted'>>) {
-  const files = new Map<string, string>();
-  function record(path: string, id: number, deleted: boolean) {
-    if (changes.get(id)?.reverted || !/\.(?:mdx?|markdown|txt|docx?|xlsx?|pptx|pdf)$/i.test(path)) return;
-    const key = /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path;
-    if (deleted) files.delete(key);
-    else files.set(key, path);
-  }
-  for (const a of activities) {
-    if (a.kind === 'file' && !a.server) record(a.path, a.changeId, !!a.isDeleted);
-    if (a.kind === 'patch') for (const f of a.files) record(f.path, f.changeId, f.action === 'delete');
-  }
-  return Array.from(files.values());
-}
 
 type ContentEvent = Extract<ChatEvent, { type: 'assistant_step' | 'correction' | 'delta' | 'thinking' | 'retry' | 'tool' | 'output' | 'activity' }>;
 
@@ -144,4 +129,20 @@ export function useLiveStatus(id: string): 'approval' | 'busy' | null {
     const s = states.get(id);
     return s?.approval || s?.question ? 'approval' : s?.busy ? 'busy' : null;
   });
+}
+
+// 只订阅任务边界，避免每个流式 token 都重新请求整张看板。
+export function useBoardSignal() {
+  return useSyncExternalStore(subscribe, () => {
+    const active: string[] = [];
+    for (const [id, s] of states) {
+      if (s.busy || s.approval || s.question) active.push([id, s.approval?.id, s.question?.id].join(':'));
+    }
+    return active.join(',');
+  });
+}
+
+/** 提交期间工具可能发出了下一条请求，只收起本次已处理的那一条。 */
+export function clearRequest(sessionId: string, req: ApprovalEvent | QuestionEvent) {
+  if (getLive(sessionId)[req.type]?.id === req.id) updateLive(sessionId, { [req.type]: null });
 }

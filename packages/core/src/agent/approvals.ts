@@ -129,12 +129,18 @@ export function taskGrant(req: ApprovalRequest, dir: string | null = null): Omit
 }
 
 /** confirm：红线操作要用户输入的服务器名，输对了才算同意 */
-type Pending = { sessionId: string; key: string | null; confirm?: string; resolve: (ok: boolean) => void };
+type Pending = { sessionId: string; at: number; request: ApprovalRequest; key: string | null; confirm?: string; resolve: (ok: boolean) => void };
 
 export class Approvals {
   private readonly pending = new Map<string, Pending>();
   /** 勾选了「本次对话内不再询问」的：会话 → 已放行的路径 */
   private readonly remembered = new Map<string, Set<string>>();
+
+  waiting() {
+    return Array.from(this.pending, ([id, { sessionId, at, request }]) => ({
+      sessionId, at, event: { type: 'approval' as const, id, ...request },
+    }));
+  }
 
   /** 明确拒绝或中断返回 false。 */
   request(sessionId: string, req: ApprovalRequest, emit: (e: { type: 'approval'; id: string } & ApprovalRequest) => void, signal?: AbortSignal): Promise<boolean> {
@@ -151,7 +157,7 @@ export class Approvals {
       const onAbort = () => done(false);
       signal?.addEventListener('abort', onAbort, { once: true });
       const confirm = (req.kind === 'server_command' || req.kind === 'server_file') && req.redline ? req.serverName : req.kind === 'db_sql' && req.redline ? req.databaseName : undefined;
-      this.pending.set(id, { sessionId, key, confirm, resolve: done });
+      this.pending.set(id, { sessionId, at: Date.now(), request: req, key, confirm, resolve: done });
       emit({ type: 'approval', id, ...req });
     });
   }

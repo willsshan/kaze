@@ -107,7 +107,7 @@ export class SessionMemory {
   }
 
   context(turn: TurnContext) {
-    if (turn.skipMemory || turn.answerOnly || turn.gitPush || turn.scope.requested || turn.scope.lookup || !this.memory.available) return '';
+    if (turn.skipMemory || turn.pureQuestion || turn.noExecute || turn.gitPush || turn.scope.requested || turn.scope.lookup || !this.memory.available) return '';
     const request = turn.request;
     const wanted: Layer[] = ['about', 'memory'];
     if (recent.test(request)) wanted.push('recent');

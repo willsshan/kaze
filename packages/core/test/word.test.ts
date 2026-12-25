@@ -83,11 +83,11 @@ describe('Word 附件', () => {
     expect(list.tools).toContain('create_word');
     expect(list.tools).not.toContain('server_run');
     const missing = await f.chat('检查服务器日志并生成 Word 报告');
-    expect(missing.tools).not.toContain('create_word');
-    expect(missing.prompt).toContain('没有找到明确可用的目标');
+    expect(missing.tools).not.toContain('server_run');
+    expect(missing.tools).toContain('create_word');
     await f.chat('检查服务器日志并生成 Word 报告' + pick('A'), ssh('A'), ssh('B'));
     expect(f.hits).toEqual(['A']);
-    expect((await f.chat('如何生成 Word？')).tools).toEqual([]);
+    expect((await f.chat('如何生成 Word？')).tools).not.toContain('create_word');
     f.store.setSessionMode(f.session.id, 'plan');
     expect((await f.chat(equipment)).tools).not.toContain('create_word');
   });
@@ -102,17 +102,16 @@ describe('Word 附件', () => {
 });
 
 describe('跨轮和延迟加载', () => {
-  it('已授权但未声明的工具自动排到下一次推理；成功后仅在新范围允许时复用', async () => {
+  it('已授权但未声明的内置工具直接激活并纳入后续声明；成功后仅在新范围允许时复用', async () => {
     const f = fixture();
     f.replies.push([html], [html]);
     const first = await f.chat('画一个交互图表');
     expect(first.tools).not.toContain('render_html');
     expect(f.requests[1].tools).toContain('render_html');
-    expect(f.events).toContainEqual(expect.objectContaining({ name: 'render_html', status: 'failed', detail: expect.stringContaining('尚未加载') }));
     expect(f.events).toContainEqual(expect.objectContaining({ name: 'render_html', status: 'done' }));
     expect((await f.chat('再画一个图表', html)).tools).toContain('render_html');
     expect((await f.chat(equipment)).tools).not.toContain('render_html');
-    expect((await f.chat('Docker 日志命令怎么写')).tools).toEqual([]);
+    expect((await f.chat('Docker 日志命令怎么写，不要执行')).tools).toEqual([]);
   });
   it('未直接点名格式的任务也可按关键词搜到附件工具', async () => {
     const f = fixture();

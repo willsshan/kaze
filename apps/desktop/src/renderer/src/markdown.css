@@ -4,6 +4,7 @@
   .md-content, .md-modal { --md-keyword: #ddb0f0; --md-string: #add9b6; --md-number: #f0bc8d; --md-function: #a7ccff; --md-comment: #a4a3b3; }
 }
 .answer .md-content { line-height: 1.8; }
+.md-preview-label { display: inline-block; margin-inline-start: .55em; padding: 0 .45em; border: 1px solid currentColor; border-radius: 5px; font-size: .8em; font-weight: 500; line-height: 1.5; vertical-align: .06em; }
 .md-content > :first-child { margin-top: 0 !important; }
 .md-content > :last-child { margin-bottom: 0 !important; }
 .answer .md-content :is(p, ul, ol, blockquote, .md-code-card, .md-table-card) { margin: 0 0 14px; }

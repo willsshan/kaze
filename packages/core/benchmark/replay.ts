@@ -105,7 +105,8 @@ async function replay(t: Task, f: Session, root: string, files: Files, git?: Ret
   if (git) return gitTask(t, f, git);
   if (t.group === 'qa') {
     const req = await f.chat(p);
-    expect(req.tools, '咨询不应声明工具').toEqual([]);
+    expect(req.tools, '咨询不应预加载远端或桌面工具').not.toContain('server_run');
+    expect(req.tools, '咨询不应预加载远端或桌面工具').not.toContain('computer_inspect');
     expect(f.memory.read.mock.calls).toEqual([['persona']]);
     expect(f.store.behaviorSince(0)[0]).toMatchObject({ calls: 0, direct: 1, requests: 1, reviews: 0, memoryTokens: 0 });
   } else if (t.group === 'file') {

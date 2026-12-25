@@ -17,6 +17,7 @@ export type QuestionEvent = {
 export type QuestionAnswers = Record<string, string[]>;
 
 type PendingQuestion = {
+  at: number;
   sessionId: string;
   questions: UserQuestion[];
   resolve: (answers: QuestionAnswers | null) => void;
@@ -24,6 +25,12 @@ type PendingQuestion = {
 
 export class Questions {
   private readonly pending = new Map<string, PendingQuestion>();
+
+  waiting() {
+    return Array.from(this.pending, ([id, { sessionId, at, questions }]) => ({
+      sessionId, at, event: { type: 'question' as const, id, questions },
+    }));
+  }
 
   /** 挂起并推送问题卡片给前端；用户点跳过或停止对话时返回 null */
   ask(
@@ -42,7 +49,7 @@ export class Questions {
       };
       const onAbort = () => done(null);
       signal?.addEventListener('abort', onAbort, { once: true });
-      this.pending.set(id, { sessionId, questions, resolve: done });
+      this.pending.set(id, { sessionId, at: Date.now(), questions, resolve: done });
       emit({ type: 'question', id, questions });
     });
   }

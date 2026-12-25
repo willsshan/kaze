@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { listWorkspaceTree, previewWorkspaceFile } from '../src/workspace/preview.ts';
+import { createWord } from '../src/workspace/word.ts';
 import { Store } from '../src/store.ts';
 import { createApp } from '../src/server.ts';
 
@@ -22,6 +23,32 @@ afterEach(() => {
 });
 
 describe('工作区文件树浏览与直接预览（preview.ts & HTTP 路由）', () => {
+  it('会话可分别预览项目外两份中文名的 Word 文件，路径不存在时返回错误', async () => {
+    const desktop = makeTempDir();
+    const store = new Store(':memory:');
+    try {
+      const session = store.createSession('kaze', '文件在哪', makeTempDir());
+      const app = createApp({ token: 'tok', store } as never);
+      const preview = (path: string) => app.request('/sessions/' + session.id + '/file?path=' + encodeURIComponent(path), {
+        headers: { authorization: 'Bearer tok' },
+      });
+      for (const suffix of ['', '（邮件版）']) {
+        const text = suffix ? '请回复本邮件审批。' : '请在工单中审批。';
+        const file = createWord('doc', '服务器部署审批流程' + suffix, text);
+        const path = join(desktop, file.filename);
+        writeFileSync(path, Buffer.from(file.base64, 'base64'));
+        const result = await preview(path.replaceAll('\\', '/'));
+        expect(result.status).toBe(200);
+        expect(await result.json()).toMatchObject({ kind: 'document', content: expect.stringContaining(text) });
+      }
+      const missing = await preview(join(desktop, '不存在.docx'));
+      expect(missing.status).toBe(400);
+      expect(await missing.json()).toMatchObject({ error: expect.stringContaining('文件不存在') });
+    } finally {
+      store.db.close();
+    }
+  });
+
   it('按目录优先排序返回文件树，自动过滤 .gitignore 与 node_modules', () => {
     const dir = makeTempDir();
     writeFileSync(join(dir, '.gitignore'), 'ignored.log\n');

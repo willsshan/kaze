@@ -96,10 +96,10 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
   };
 
   return (
-    <div className="page">
+    <div className="page settings-page">
       <div className="drag page-drag" />
       <h1>设置</h1>
-      {msg && <p className="muted">{msg}</p>}
+      {msg && <p className="muted settings-msg">{msg}</p>}
 
       <h2>外观</h2>
       <Appearance />
@@ -354,9 +354,9 @@ export function Usage() {
     void api.behavior(14).then(setBehavior, () => setBehavior(null));
   }, []);
   const total = rows.reduce((s, r) => s + r.costUsd, 0);
-  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记', approve: '独立审核与命令审批', route: '群聊挑人', subagent: '子代理调研/审查', 'commit-message': '生成提交消息' };
+  const names: Record<string, string> = { chat: '对话', title: '起标题', review: '后台复盘', rollover: '每日滚动', compact: '长对话压缩', cron: '定时任务', test: '测试连接', onboarding: '首次引导', note: '整理成笔记', approve: '独立审核与命令审批', route: '群聊挑人', 'project-route': '项目任务分派', subagent: '子代理调研/审查', 'commit-message': '生成提交消息' };
   return (
-    <div className="page">
+    <div className="page usage-page">
       <div className="drag page-drag" />
       <h1>用量 · 近 14 天</h1>
       <Balances />

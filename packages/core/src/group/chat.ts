@@ -50,6 +50,10 @@ export class GroupChat {
     return s && !s.parentId ? this.deps.groups.get(s.agentId) : undefined;
   }
 
+  busyIds() {
+    return Array.from(this.running.keys());
+  }
+
   isBusy(topicId: string): boolean {
     return this.running.has(topicId);
   }

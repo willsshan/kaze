@@ -76,7 +76,7 @@ describe('附件工具与保存边界', () => {
     }
     expect(f.hits).toEqual([]);
     expect(f.approval).not.toHaveBeenCalled();
-    expect((await f.chat('如何生成 PDF？')).tools).toEqual([]);
+    expect((await f.chat('如何生成 PDF？')).tools).not.toContain('create_pdf');
     expect((await f.chat('生成 Excel 和 PDF')).tools.sort()).toEqual(['create_excel', 'create_pdf']);
     f.store.setSessionMode(f.session.id, 'plan');
     expect((await f.chat('生成 Excel')).tools).not.toContain('create_excel');

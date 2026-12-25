@@ -110,6 +110,9 @@ async function call<T>(path: string, init: RequestInit = {}, retried = false): P
 const json = async <T,>(path: string, init?: RequestInit) => (await call<T>(path, init)).json() as Promise<T>;
 
 export const api = {
+  board: (since = '') => json<{ version: string; rows: import('@kaze/core').BoardSession[] | null }>(`/session-board?since=${encodeURIComponent(since)}`),
+  boardTurn: (id: string) => json<{ at: number; prompt: string } | null>(`/session-board?turn=${encodeURIComponent(id)}`),
+  boardCount: () => json<{ count: number }>('/session-board?count=1'),
   sessions: (agent: string) => json<Session[]>(`/sessions?agent=${encodeURIComponent(agent)}`),
   createSession: (agent: string, workspace?: string, server?: string, db?: string, opts?: { worktree?: boolean; branch?: string; baseRef?: string }) =>
     json<Session>('/sessions', { method: 'POST', body: JSON.stringify({ agent, ...(workspace ? { workspace } : {}), ...(server ? { server } : {}), ...(db ? { db } : {}), ...(opts?.worktree ? { worktree: true } : {}), ...(opts?.branch ? { branch: opts.branch } : {}), ...(opts?.baseRef ? { baseRef: opts.baseRef } : {}) }) }),

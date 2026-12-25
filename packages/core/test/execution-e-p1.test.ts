@@ -34,13 +34,53 @@ describe('DeepSeek 工具协议与正常输出隔离', () => {
     expect(JSON.stringify(f.store.loadMessages(f.session.id))).not.toContain('DSML｜');
     expect(JSON.stringify(f.requests.at(-1)?.messages)).not.toContain('private-parameter');
   });
-  it('仅有伪调用时明确说明未执行，不解析参数也不重试', async () => {
+  it('明确禁止执行且本轮没有工具时直接说明未执行，不解析参数也不重试', async () => {
     const f = fixture();
     f.answers.push(markup);
-    await f.chat('你好');
+    await f.chat('只给我命令，不要帮我执行');
     expect(f.requests).toHaveLength(1);
     expect(f.hits).toEqual([]);
     expect(f.runtime.displayMessages(f.session.id).at(-1)?.text).toContain('未执行');
+  });
+  it('旧会话没有进度时直接继续仍保留正常会话工具，并纠正伪调用', async () => {
+    const f = dir();
+    f.answers.push(markup, '已继续处理');
+    const request = await f.chat('继续');
+    expect(request.tools).toEqual(expect.arrayContaining(['list_files', 'read_file', 'write_file']));
+    expect(f.requests).toHaveLength(2);
+    expect(f.runtime.displayMessages(f.session.id).at(-1)?.text).toContain('已继续处理');
+  });
+  it('写文档时丢弃伪调用，重新请求结构化调用，保留已完成的步骤与写入审批', async () => {
+    const f = dir();
+    writeFileSync(join(f.root, 'ref.md'), '参考资料');
+    f.replies.push([call('read_file', { path: 'ref.md' })], [], [call('write_file', { path: 'result.md', content: '规范' })]);
+    f.answers.push(markup, '已写入文档');
+    f.chunks.push(...markup);
+    await f.chat('写到一个文档里');
+    expect(f.requests[0].tools).toContain('write_file');
+    expect(f.requests[2].tools).toEqual(f.requests[1].tools);
+    expect(f.requests[2].prompt).toContain('结构化工具调用');
+    expect(f.requests[2].messages.at(-1)?.role).toBe('toolResult');
+    expect(f.requests[3].prompt).toBe(f.requests[1].prompt);
+    expect(f.events.filter(e => e.type === 'retry')).toMatchObject([{ attempt: 1, max: 1, resetStep: true }]);
+    expect(f.events.flatMap(e => e.type === 'tool' && e.state === 'start' ? [e.name] : [])).toEqual(['read_file', 'write_file']);
+    expect(f.approval).toHaveBeenCalledOnce();
+    expect(readFileSync(join(f.root, 'result.md'), 'utf8')).toBe('规范');
+    expect(JSON.stringify([f.events, f.requests, f.store.loadMessages(f.session.id)])).not.toMatch(/private-parameter|无法识别的工具请求/);
+  });
+  it('连续伪调用只纠正一次，重新打开后可继续未完成的文档并保持审批约束', async () => {
+    const f = dir();
+    f.answers.push(markup, markup);
+    await f.chat('写到一个文档里');
+    expect(f.requests).toHaveLength(2);
+    expect(f.approval).not.toHaveBeenCalled();
+    expect(f.runtime.displayMessages(f.session.id).at(-1)?.text).toMatch(/重试后.*未执行/);
+    f.runtime.invalidate();
+    const resumed = await f.chat('继续', call('write_file', { path: 'result.md', content: '规范' }));
+    expect(resumed.tools).toContain('write_file');
+    expect(f.approval).toHaveBeenCalledOnce();
+    expect(readFileSync(join(f.root, 'result.md'), 'utf8')).toBe('规范');
+    expect(f.store.getWork(f.session.id)).toBeNull();
   });
   it('跨块过滤正文及思考，保留真正的结构化工具调用', () => {
     const tool = call('read_file', { path: 'a.ts' });
@@ -63,6 +103,7 @@ describe('DeepSeek 工具协议与正常输出隔离', () => {
     f.answers.push(markup);
     await f.chat('创建 a.txt', call('write_file', { path: 'a.txt', content: 'ok' }));
     expect(f.runtime.displayMessages(f.session.id).at(-1)?.text).toContain('拒绝');
+    expect(f.events.some(e => e.type === 'retry')).toBe(false);
     expect(f.approval).toHaveBeenCalledOnce();
   });
 });

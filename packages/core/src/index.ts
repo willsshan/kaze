@@ -52,3 +52,4 @@ export type { DbInfo, DbKind, DbLogEntry, KafkaSasl } from './databases/database
 export type { SshTarget } from './ssh/ssh.ts';
 
 export type { OfficeFile, OfficeInput, Sheet, Slide } from './workspace/office.ts';
+export type { BoardSession, BoardRequest } from './session-board.ts';

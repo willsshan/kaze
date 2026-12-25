@@ -5,12 +5,19 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import { useDialogFocus } from './interaction.ts';
+import type { OfficeFile } from '@kaze/core';
+import { resolveDocument, type DocumentIndex } from './document-previews.ts';
 import { localMarkdownPath, remarkDocumentLinks, remarkPresentation, safeMarkdownUrl, scopeDiagram, tableTsv } from './markdown-utils.ts';
 import 'katex/dist/katex.min.css';
 import './markdown.css';
 
 type Context = { streaming: boolean; onOpenFile?: (path: string) => void };
 const MarkdownContext = createContext<Context>({ streaming: false });
+export const DocumentScope = createContext<{
+  documents?: DocumentIndex;
+  onPreviewFile?: (path: string) => void;
+  onPreviewOffice?: (file: OfficeFile) => void;
+}>({});
 const plugins = [remarkGfm, remarkMath, remarkPresentation];
 const previewPlugins = [...plugins, remarkDocumentLinks];
 const rehypePlugins: ComponentProps<typeof Markdown>['rehypePlugins'] = [[rehypeKatex, { strict: false, throwOnError: false, trust: false, maxExpand: 1000 }]];
@@ -196,6 +203,20 @@ function MarkdownImage({ src, alt, title }: ComponentProps<'img'>) {
   </span>;
 }
 
+function DocumentName({ name, directory, children }: { name: string; directory?: string; children: ReactNode }) {
+  const { onOpenFile, streaming } = useContext(MarkdownContext);
+  const { documents, onPreviewFile, onPreviewOffice } = useContext(DocumentScope);
+  const target = resolveDocument(documents, name, directory);
+  if (streaming || !target) return children;
+  const openFile = onPreviewFile ?? onOpenFile;
+  const open = typeof target === 'string'
+    ? openFile && (() => openFile(target))
+    : onPreviewOffice && (() => onPreviewOffice(target));
+  if (!open) return children;
+  return <button type="button" className="md-file-link" title={'预览 ' + (typeof target === 'string' ? target : target.filename)}
+    onClick={open}>{children}<span className="md-preview-label">预览</span></button>;
+}
+
 function MarkdownLink({ href, children, title, ...props }: ComponentProps<'a'>) {
   const { onOpenFile } = useContext(MarkdownContext);
   const path = href ? localMarkdownPath(href) : null;
@@ -209,5 +230,11 @@ const components: Components = {
   pre: CodePre,
   table: ({ node: _node, ...props }) => <MarkdownTable {...props} />,
   img: ({ node: _node, ...props }) => <MarkdownImage {...props} />,
-  a: ({ node: _node, ...props }) => <MarkdownLink {...props} />,
+  a: ({ node, ...props }) => {
+    const name = node?.properties['data-document-name'];
+    const dir = node?.properties['data-document-directory'];
+    return typeof name === 'string'
+      ? <DocumentName name={name} directory={typeof dir === 'string' ? dir : undefined}>{props.children}</DocumentName>
+      : <MarkdownLink {...props} />;
+  },
 };

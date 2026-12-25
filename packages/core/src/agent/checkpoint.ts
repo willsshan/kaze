@@ -3,8 +3,8 @@ import type { Workspace } from '../workspace/workspace.ts';
 import type { TodoItem } from '../workspace/tools.ts';
 
 export type Snapshot = { path: string; before: string | null; after: string | null };
-export type Checkpoint = {
-  version: 1;
+export type ProjectMode = 'inspect' | 'edit' | 'work';
+export type Checkpoint = ({ version: 1 } | { version: 2; mode: ProjectMode }) & {
   root: string;
   agent: string;
   goal: string;
@@ -12,8 +12,6 @@ export type Checkpoint = {
   steps: TodoItem[];
   phase: 'active' | 'paused' | 'failed' | 'skipped';
 };
-export const resumeLocal =
-  /^(?:好[，, ]*)?(?:继续(?:上次|之前|刚才|未完成的)?(?:的)?(?:任务|工作|开发|项目)?|resume(?: the task)?|continue)[。.!！]?$/i;
 export const digest = (value: string | null) => (value === null ? null : sha256(value));
 
 export function matchesDisk(ws: Workspace, file: Snapshot) {
@@ -45,13 +43,14 @@ export function decodeWork(raw: string | null | undefined, root: string, agent: 
     const item: Checkpoint = JSON.parse(raw);
     const hash = (x: unknown) => x === null || (typeof x === 'string' && /^[0-9a-f]{64}$/.test(x));
     if (
-      item.version !== 1 ||
+      (item.version !== 1 && (item.version !== 2 || !['inspect', 'edit', 'work'].includes(item.mode))) ||
       item.root !== root ||
       item.agent !== agent ||
       typeof item.goal !== 'string' ||
       !item.goal ||
       !['active', 'paused', 'failed', 'skipped'].includes(item.phase) ||
       !Array.isArray(item.files) ||
+      (item.version === 2 && item.mode === 'inspect' && item.files.length > 0) ||
       !item.files.every(
         (f) =>
           typeof f.path === 'string' &&

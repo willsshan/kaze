@@ -47,6 +47,7 @@ describe('D · 按需计划和交付证据', () => {
   });
   it('复杂请求开始即给出计划，写入、复验后同步到历史，规划本身不调用模型', async () => {
     const f = project();
+    f.route.mockResolvedValueOnce('develop');
     await f.chat('修改项目代码并执行测试', put());
     expect(f.requests).toHaveLength(2);
     expect(f.events[0]).toMatchObject({
@@ -73,6 +74,7 @@ describe('D · 按需计划和交付证据', () => {
   });
   it('修改任务无实际写入时不因模型收尾而显示完成', async () => {
     const f = project();
+    f.route.mockResolvedValueOnce('develop');
     await f.chat('修复项目代码并运行测试');
     expect(f.history().verification).toMatchObject({ state: 'skipped', text: expect.stringContaining('未记录到') });
     expect(f.checks()).toBe(0);
@@ -102,7 +104,6 @@ describe('D · 按需计划和交付证据', () => {
     await f.chat('修改项目代码', put());
     expect(f.history().verification).toBeUndefined();
     expect(f.checks()).toBe(0);
-    expect(f.requests.at(-1)?.tools).toEqual([]);
   });
 });
 
@@ -220,6 +221,7 @@ describe('D · 交付检查边界', () => {
       f.save('package.json', pkg({ test: 'node verify.mjs new' }));
       return true;
     });
+    f.route.mockResolvedValueOnce('develop');
     await f.chat('修改项目代码并执行测试', put());
     expect(f.states()).toEqual(['checking', 'skipped']);
     expect(f.checks()).toBe(0);

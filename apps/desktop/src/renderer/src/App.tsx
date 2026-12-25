@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { parseConfirmation, QuestionHistoryCard } from './question-history.tsx';
 import { ChatMarkdown } from './markdown.tsx';
-import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type ApprovalEvent, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
+import { ComposerResize, composerFiles } from './composer.tsx';
 import { usePopover } from './interaction.ts';
-import { Diff, Journal, Settings, Usage } from './pages.tsx';
+import { Journal, Settings, Usage } from './pages.tsx';
 import { Memory } from './memory.tsx';
 import { Extensions } from './extensions.tsx';
 import { Onboarding } from './onboarding.tsx';
@@ -14,12 +15,13 @@ import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
-import { endTurnStream, getLive, liveSetters, retainLive, updateLive, updateTurnContent, useLive, useLiveStatus, type Turn } from './live.ts';
+import { clearRequest, endTurnStream, getLive, liveSetters, retainLive, updateLive, updateTurnContent, useLive, useLiveStatus, type Turn } from './live.ts';
 import { CopyButton, RefChips, RenameInput, ResourceChips, loadDraft, loadSent, rememberSent, saveDraft, splitAttachments, withAttachments, type ResourceRef } from './bits.tsx';
-import { ApprovalPicker, ChangesDialog, DiffDialog, WorkspaceApproval, folderName } from './workspace.tsx';
+import { ApprovalPicker, ChangesDialog, DiffDialog, folderName } from './workspace.tsx';
 import { AssistantContent } from './turn-content.tsx';
-import { BrowserApproval } from './rich.tsx';
-import { ComputerApproval } from './computer.tsx';
+import { documentHistory } from './document-previews.ts';
+import { SessionApproval } from './session-approval.tsx';
+import { SessionBoard } from './session-board.tsx';
 import { DshImportDialog } from './dsh.tsx';
 import { prCache } from './pr-cache.ts';
 import { GitChip, GitDialog, ModeToggle, NewWorktreeDialog, QuestionCard, ResourcePickerButton, useFileMentions } from './coding.tsx';
@@ -28,12 +30,12 @@ import type { OfficeFile, OfficeInput } from '@kaze/core';
 import { FileDrawer, SessionMenu } from './files.tsx';
 import { WhatsNew, markSeen, releasesToShow, type Release } from './whatsnew.tsx';
 import { ImageStrip, MessageImages, base64Blob, loadPendingImages, prepareImage, savePendingImages, type PendingImage } from './images.tsx';
-import { AddServerDialog, EnvBadge, ServerApproval, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
-import { DB_KIND, DatabaseDialog, DbApproval, DbIcon, DbPermPicker, dbAddress } from './databases.tsx';
+import { AddServerDialog, EnvBadge, ServerIcon, ServerPermPicker, ServersPage, address } from './servers.tsx';
+import { DB_KIND, DatabaseDialog, DbIcon, DbPermPicker, dbAddress } from './databases.tsx';
 import { AgentAvatar, AgentDialog, CardExportDialog, CardImportDialog } from './agents.tsx';
 import { turnFace } from './chibi.tsx';
 import { SoraApprovalFrame, SoraCompanion } from './sora.tsx';
-import { PrismCat, PrismVial } from './prism.tsx';
+import { PrismCat, PrismVial, resolvePrismCatState } from './prism.tsx';
 import { useUi } from './theme.tsx';
 import { Rail, type RailView } from './rail.tsx';
 import { TodosPage } from './todos.tsx';
@@ -45,8 +47,16 @@ function LiveDot({ id }: { id: string }) {
   return status && <span className={`live-dot ${status}`} title={status === 'approval' ? '等你确认一个操作' : '正在回答'} />;
 }
 
+function SidebarCaret({ open }: { open: boolean }) {
+  return <svg className={`project-caret ${open ? 'open' : ''}`} width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>;
+}
+
+function FolderIcon() {
+  return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>;
+}
+
 type View = RailView;
-const VIEW_NAMES: Record<View, string> = { chat: '对话', memory: '记忆', todos: '待办', reminders: '提醒', servers: '连接管理', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
+const VIEW_NAMES: Record<View, string> = { chat: '对话', board: '会话看板', memory: '记忆', todos: '待办', reminders: '提醒', servers: '连接管理', extensions: '技能与工具', journal: '改动记录', usage: '用量', settings: '设置' };
 const SIDEBAR_DEFAULT = 248;
 const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 560;
@@ -61,6 +71,8 @@ const anyKey = () => api.providers().then((r) => r.providers.some((p) => p.hasKe
 export function App() {
   const [view, setView] = useState<View>('chat');
   // 侧栏待办图标上的数字：今天到期和已过期的条数。对话里 Kaze 可能刚加了一条、过了零点会变，所以隔一会儿、回到窗口、换页时都问一次
+  const [boardDue, setBoardDue] = useState(0);
+  const [boardOrigin, setBoardOrigin] = useState<string | null>(null);
   const [todoDue, setTodoDue] = useState(0);
   useEffect(() => {
     const load = () => void api.todoCount().then((r) => setTodoDue(r.due)).catch(() => {});
@@ -73,7 +85,7 @@ export function App() {
   const [memoryProject, setMemoryProject] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
-  /** 正在改名的对话 */
+  /** 同一个对话可以出现在栏目和最近对话两处，只在点中的那一行改名 */
   const [renaming, setRenaming] = useState<string | null>(null);
   // 侧边栏宽度：支持右边缘拖动拉伸与双击复原，持久化到本机
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -222,7 +234,7 @@ export function App() {
     setView('chat');
   };
   /** 打开一个对话（搜索结果、提醒、通知点进来的）：属于别的 Agent 就先切过去 */
-  const openSession = async (id: string) => {
+  const openSession = async (id: string, fromBoard = false) => {
     try {
       const d = await api.session(id);
       if (d.agentId !== agentRef.current) {
@@ -230,9 +242,11 @@ export function App() {
         agentRef.current = d.agentId;
         try { localStorage.setItem('kaze.agent', d.agentId); } catch { /* 同上 */ }
       }
-    } catch {
-      // 对话不在了也照常切过去，界面会显示空
+    } catch (e) {
+      if (fromBoard) throw e;
     }
+    setBoardOrigin(fromBoard ? id : null);
+    if (fromBoard) setFocus(null);
     await refreshSessions();
     setCurrent(id);
     setView('chat');
@@ -308,14 +322,14 @@ export function App() {
   const [focus, setFocus] = useState<SearchTarget | null>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (modDown(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+      if (view !== 'board' && modDown(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearching((v) => !v);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [view]);
   const openHit = (t: SearchTarget) => {
     setFocus(t);
     void openSession(t.sessionId);
@@ -367,7 +381,7 @@ export function App() {
     try { localStorage.setItem('kaze.serversTab', tab); } catch { /* 记不住就算了 */ }
     setView('servers');
   };
-  // 侧边栏：绑定了文件夹的对话和群聊话题按项目分组（独立 Worktree 会话归回主项目文件夹下），其余的放在「最近对话 / 话题」
+  // 侧边栏：绑定了文件夹的对话和群聊话题按项目分组（独立 Worktree 会话归回主项目文件夹下）。「最近对话」直接用 Core 按更新时间倒序返回的完整列表
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const projects = [...sessions.reduce((m, s) => {
     const proj = s.worktreeParent || s.workspace;
@@ -383,7 +397,18 @@ export function App() {
     if (s.db) m.set(s.db, [...(m.get(s.db) ?? []), s]);
     return m;
   }, new Map<string, Session[]>())];
-  const plain = sessions.filter((s) => !s.workspace && !s.server && !s.db);
+  const toggleCollapsed = (key: string) => setCollapsed((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+  const sectionHeader = (key: string, label: string) => (
+    <button className="section-label" aria-expanded={!collapsed.has(key)} onClick={() => toggleCollapsed(key)}>
+      <SidebarCaret open={!collapsed.has(key)} />
+      {label}
+    </button>
+  );
   const deleteSession = async (s: Session) => {
     const sameWtCount = s.worktreeParent && s.workspace
       ? sessions.filter((x) => x.workspace === s.workspace).length
@@ -429,26 +454,32 @@ export function App() {
     await refreshSessions();
   };
 
-  const sessionButton = (s: Session, nested = false, inWorktree = false) => {
+  const sessionButton = (s: Session, location: 'recent' | 'server' | 'db' | 'project' | 'worktree') => {
+    const nested = location !== 'recent';
+    const rowKey = `${location}:${s.id}`;
+    const editing = renaming === rowKey;
     const metaParts = [
+      !nested && s.server ? `服务器：${servers.find((it) => it.id === s.server)?.name ?? '已删除'}` : '',
+      !nested && s.db ? `数据库与中间件：${databases.find((it) => it.id === s.db)?.name ?? '已删除'}` : '',
       s.worktreeBranch ? `独立 Worktree 分支：${s.worktreeBranch}` : '',
-      s.worktreeParent && s.workspace ? `目录：${s.workspace}` : '',
+      (!nested || s.worktreeParent) && s.workspace ? `目录：${s.workspace}` : '',
       s.memoryOff ? '不带记忆的对话' : '',
       '双击改名',
     ].filter(Boolean);
     const fullTip = metaParts.length ? `${s.title}\n${metaParts.join(' · ')}` : s.title;
     return (
-      <div key={s.id} className={`session ${nested ? 'nested' : ''} ${inWorktree ? 'nested-wt' : ''} ${s.id === current && view === 'chat' ? 'active' : ''} ${renaming === s.id ? 'renaming' : ''}`}>
-        {renaming === s.id ? (
+      <div key={rowKey} className={`session ${nested ? 'nested' : ''} ${location === 'worktree' ? 'nested-wt' : ''} ${s.id === current && view === 'chat' ? 'active' : ''} ${editing ? 'renaming' : ''}`}>
+        {editing ? (
           <RenameInput value={s.title} className="session-rename" onDone={(t) => void renameSession(s.id, t)} />
         ) : (
-          <button className="session-title" title={fullTip} onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(s.id)}>
+          <button className="session-title" title={fullTip} onClick={() => { setCurrent(s.id); setView('chat'); }} onDoubleClick={() => setRenaming(rowKey)}>
+            {!nested && (s.server ? <ServerIcon /> : s.db ? <DbIcon /> : s.workspace ? <FolderIcon /> : null)}
             {s.memoryOff && <NoMemoryIcon className="session-nomem" />}
             <span className="session-title-text">{s.title}</span>
           </button>
         )}
         <LiveDot id={s.id} />
-        <button className="session-act" title="改名" aria-label={`给对话「${s.title}」改名`} onClick={() => setRenaming(s.id)}>
+        <button className="session-act" title="改名" aria-label={`给对话「${s.title}」改名`} onClick={() => setRenaming(rowKey)}>
           <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M10.5 2.75 13.25 5.5 5.5 13.25H2.75V10.5Z" /></svg>
         </button>
         <button className="session-act session-del" title="删除对话" aria-label={`删除对话「${s.title}」`} onClick={() => void deleteSession(s)}>
@@ -458,7 +489,8 @@ export function App() {
     );
   };
   /** 侧边栏里一台服务器、一个数据库下面的对话：可以收起，旁边的「+」在它上面开新对话；它被删掉了就用 gone 的名字、没有「+」 */
-  const connGroup = (key: string, list: Session[], icon: ReactNode, it: { name: string; env: Server['env']; title: string; addTitle: string; onAdd: () => void } | undefined, gone: { name: string; title: string }) => {
+  const connGroup = (kind: 'server' | 'db', id: string, list: Session[], it: { name: string; env: Server['env']; title: string; addTitle: string; onAdd: () => void } | undefined, gone: { name: string; title: string }) => {
+    const key = `${kind}:${id}`;
     const shut = collapsed.has(key);
     return (
       <div key={key} className="project">
@@ -466,10 +498,11 @@ export function App() {
           <button
             className="project-name"
             title={it?.title ?? gone.title}
-            onClick={() => setCollapsed((c) => { const n = new Set(c); if (shut) n.delete(key); else n.add(key); return n; })}
+            aria-expanded={!shut}
+            onClick={() => toggleCollapsed(key)}
           >
-            <svg className={`project-caret ${shut ? '' : 'open'}`} width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
-            {icon}
+            <SidebarCaret open={!shut} />
+            {kind === 'server' ? <ServerIcon /> : <DbIcon />}
             <span>{it?.name ?? gone.name}</span>
             {it && <EnvBadge env={it.env} />}
           </button>
@@ -479,7 +512,7 @@ export function App() {
             </button>
           )}
         </div>
-        {!shut && list.map((s) => sessionButton(s, true))}
+        {!shut && list.map((s) => sessionButton(s, kind))}
       </div>
     );
   };
@@ -499,7 +532,7 @@ export function App() {
   }
 
   return (
-    <div className="app">
+    <div className={view === 'board' ? 'app board-open' : 'app'}>
       <Rail
         agents={agents}
         groups={groups}
@@ -508,6 +541,7 @@ export function App() {
         names={VIEW_NAMES}
         settingsTip={coreError ? '后台未连接' : notes?.path ? `后台运行中 · 已索引 ${notes.notes} 篇笔记` : '后台运行中'}
         settingsBad={!!coreError}
+        boardDue={boardDue}
         todoDue={todoDue}
         onSwitch={(id) => { setCompactSidebarOpen(false); void switchAgent(id); }}
         onView={(v) => { setCompactSidebarOpen(false); setMemoryProject(null); setView(v); }}
@@ -581,21 +615,21 @@ export function App() {
           <span>搜索对话</span>
           <kbd>{mod('K')}</kbd>
         </button>
-        <div className="section-label">{serverGroups.length ? '服务器' : dbGroups.length ? '数据库与中间件' : projects.length ? '项目' : group ? '话题' : '最近对话'}</div>
         <div className="sessions">
-          {serverGroups.map(([id, list]) => {
+          {serverGroups.length > 0 && sectionHeader('section:servers', '服务器')}
+          {!collapsed.has('section:servers') && serverGroups.map(([id, list]) => {
             const srv = servers.find((x) => x.id === id);
-            return connGroup(`server:${id}`, list, <ServerIcon />, srv && { name: srv.name, env: srv.env, title: address(srv), addTitle: '在这台服务器上开一个新对话', onAdd: () => void newChat(undefined, id) },
+            return connGroup('server', id, list, srv && { name: srv.name, env: srv.env, title: address(srv), addTitle: '在这台服务器上开一个新对话', onAdd: () => void newChat(undefined, id) },
               { name: '已删除的服务器', title: '这台服务器已经从 Kaze 里删掉了' });
           })}
-          {serverGroups.length > 0 && dbGroups.length > 0 && <div className="section-label inline">数据库与中间件</div>}
-          {dbGroups.map(([id, list]) => {
+          {dbGroups.length > 0 && sectionHeader('section:databases', '数据库与中间件')}
+          {!collapsed.has('section:databases') && dbGroups.map(([id, list]) => {
             const d = databases.find((x) => x.id === id);
-            return connGroup(`db:${id}`, list, <DbIcon />, d && { name: d.name, env: d.env, title: `${DB_KIND[d.kind].label} · ${dbAddress(d)}`, addTitle: '为这个连接开启新对话', onAdd: () => void newChat(undefined, undefined, id) },
+            return connGroup('db', id, list, d && { name: d.name, env: d.env, title: `${DB_KIND[d.kind].label} · ${dbAddress(d)}`, addTitle: '为这个连接开启新对话', onAdd: () => void newChat(undefined, undefined, id) },
               { name: '已删除的连接', title: '这个连接已经从 Kaze 里删掉了' });
           })}
-          {serverGroups.length + dbGroups.length > 0 && projects.length > 0 && <div className="section-label inline">项目</div>}
-          {projects.map(([path, list]) => {
+          {projects.length > 0 && sectionHeader('section:projects', '项目')}
+          {!collapsed.has('section:projects') && projects.map(([path, list]) => {
             const shut = collapsed.has(path);
             const mainSessions = list.filter((s) => !s.worktreeParent);
             const wtGroups = [...list.reduce((m, s) => {
@@ -608,10 +642,11 @@ export function App() {
                   <button
                     className="project-name"
                     title={path}
-                    onClick={() => setCollapsed((c) => { const n = new Set(c); if (shut) n.delete(path); else n.add(path); return n; })}
+                    aria-expanded={!shut}
+                    onClick={() => toggleCollapsed(path)}
                   >
-                    <svg className={`project-caret ${shut ? '' : 'open'}`} width="9" height="9" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden><path d="M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.6h5.95a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" /></svg>
+                    <SidebarCaret open={!shut} />
+                    <FolderIcon />
                     <span>{folderName(path)}</span>
                   </button>
                   {!group && (
@@ -623,7 +658,7 @@ export function App() {
                     <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden><path d="M7 2.5v9M2.5 7h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
                   </button>
                 </div>
-                {!shut && mainSessions.map((s) => sessionButton(s, true))}
+                {!shut && mainSessions.map((s) => sessionButton(s, 'project'))}
                 {!shut && wtGroups.map(([wtPath, wtList]) => {
                   const wtKey = `wt:${wtPath}`;
                   const wtShut = collapsed.has(wtKey);
@@ -634,9 +669,10 @@ export function App() {
                         <button
                           className="wt-name"
                           title={`独立 Git Worktree 分支：${branch}\n目录：${wtPath}\n点右侧「+」可在这个 Worktree 里再开新对话`}
-                          onClick={() => setCollapsed((c) => { const n = new Set(c); if (wtShut) n.delete(wtKey); else n.add(wtKey); return n; })}
+                          aria-expanded={!wtShut}
+                          onClick={() => toggleCollapsed(wtKey)}
                         >
-                          <svg className={`project-caret ${wtShut ? '' : 'open'}`} width="8" height="8" viewBox="0 0 10 10" aria-hidden><path d="M3.5 2 6.5 5 3.5 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                          <SidebarCaret open={!wtShut} />
                           <svg className="wt-branch-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
                             <circle cx="4.5" cy="4" r="1.7" /><circle cx="4.5" cy="12" r="1.7" /><circle cx="11.5" cy="6" r="1.7" />
                             <path d="M4.5 5.7v4.6M11.5 7.7c0 2.1-2 2.4-7 2.4" />
@@ -653,15 +689,15 @@ export function App() {
                           </svg>
                         </button>
                       </div>
-                      {!wtShut && wtList.map((s) => sessionButton(s, true, true))}
+                      {!wtShut && wtList.map((s) => sessionButton(s, 'worktree'))}
                     </div>
                   );
                 })}
               </div>
             );
           })}
-          {projects.length + serverGroups.length + dbGroups.length > 0 && plain.length > 0 && <div className="section-label inline">{group ? '其他话题' : '最近对话'}</div>}
-          {plain.map((s) => sessionButton(s))}
+          <div className="section-label">{group ? '最近话题' : '最近对话'}</div>
+          {sessions.map((s) => sessionButton(s, 'recent'))}
         </div>
         {showUpdateCard && <UpdateCard s={update!} onOpen={() => setUpdateOpen(true)} onDismiss={() => setDismissed(update!.info!.version)} />}
         {/* 正常时后台状态是设置图标上的小绿点；连不上时在这里明说 */}
@@ -693,6 +729,9 @@ export function App() {
             {current ? (
               <Chat
                 key={current}
+                active={view === 'chat'}
+                fromBoard={boardOrigin === current}
+                onBoard={() => { setCompactSidebarOpen(false); setView('board'); }}
                 sessionId={current}
                 agent={group ? undefined : agent}
                 group={group}
@@ -744,6 +783,8 @@ export function App() {
               <Empty agent={agent} onNew={() => void newChat()} onFolder={() => void newFolderChat()} />
             )}
         </div>
+        <SessionBoard active={view === 'board'} agents={agents} groups={groups} servers={servers} databases={databases}
+          onCount={setBoardDue} onOpen={id => openSession(id, true)} />
         {view === 'memory' && (group ? (
           <div className="page">
             <div className="drag page-drag" />
@@ -947,7 +988,8 @@ function Welcome({ onPick, folder, db, agent, memory }: { onPick?: (text: string
   );
 }
 
-function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTick = 0, onPickFolder, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory, onOpenForkedSession }: {
+function Chat({ active, fromBoard, onBoard, sessionId, agent, group, agents = [], skillNames = {}, modelsTick = 0, onPickFolder, title, autoSend, onAutoSent, onTurnDone, focus, onFocusDone, onGroupChanged, onOpenMember, onGroupDeleted, onOpenProjectMemory, onOpenForkedSession }: {
+  active: boolean; fromBoard: boolean; onBoard: () => void;
   /** 侧边栏里的名字（改名、自动起名后会变）；agent：这个对话属于哪个 Agent（头像和名字）；group：这是群聊话题 */
   sessionId: string; agent?: Agent; group?: Group; agents?: Agent[]; skillNames?: Record<string, string>; modelsTick?: number; onPickFolder?: () => void; title?: string; autoSend?: string; onAutoSent?: () => void; onTurnDone: () => void;
   focus?: SearchTarget | null; onFocusDone?: () => void;
@@ -960,6 +1002,26 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   // 消息、是否在回答、出错、待确认的操作放在对话页外面：切走时这一轮在后台接着跑
   const { turns, busy, error, approval, question, nextUp } = useLive(sessionId);
   const prism = useUi().theme === 'prism';
+  const [prismHappy, setPrismHappy] = useState(false);
+  const wasBusyRef = useRef(false);
+  const latestTurn = turns.findLast((t) => t.streaming) ?? turns.findLast((t) => t.role === 'assistant');
+  const lastStopped = latestTurn?.parts?.some((p) => p.kind === 'tool' && p.status === 'stopped');
+  const lastFailed = turnFace(latestTurn) === 'oops';
+  useEffect(() => {
+    if (!prism) {
+      wasBusyRef.current = busy;
+      setPrismHappy(false);
+      return;
+    }
+    if (wasBusyRef.current && !busy && !error && !lastFailed && !lastStopped && latestTurn?.text.trim()) {
+      setPrismHappy(true);
+      const timer = setTimeout(() => setPrismHappy(false), 3200);
+      wasBusyRef.current = busy;
+      return () => clearTimeout(timer);
+    }
+    if (busy) setPrismHappy(false);
+    wasBusyRef.current = busy;
+  }, [prism, busy, error, lastFailed, lastStopped, latestTurn?.text, sessionId]);
   const { setTurns, setBusy, setError, setApproval, setQuestion, setNextUp } = useMemo(() => liveSetters(sessionId), [sessionId]);
   useEffect(() => retainLive(sessionId), [sessionId]);
   // 草稿：从上次没发出去的接着写（Chat 按对话 key，换对话会重新挂载）
@@ -986,6 +1048,20 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     }
     inputRef.current?.focus();
   };
+  const attachFiles = (files: FileList, clipboardText?: string) => {
+    const batch = composerFiles([...files], window.kaze.pathOf, clipboardText);
+    if (!batch) return false;
+    history.current = null;
+    if (batch.images.length) void addImages(batch.images);
+    if (group && (batch.paths.length || batch.missing)) {
+      setError('群聊里只能添加图片');
+    } else if (!group) {
+      if (batch.paths.length) setRefs((prev) => [...new Set([...prev, ...batch.paths])]);
+      if (batch.missing) setError('部分文件找不到本机路径，请用左下角的「+」选择');
+    }
+    inputRef.current?.focus();
+    return true;
+  };
   const [editingTitle, setEditingTitle] = useState(false);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -1004,7 +1080,8 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   const [changes, setChanges] = useState<ChangeSummary[]>([]);
   const [viewing, setViewing] = useState<number | null>(null);
   const [showChanges, setShowChanges] = useState(false);
-  const changeMap = new Map(changes.map((c) => [c.id, c]));
+  const changeMap = useMemo(() => new Map(changes.map((c) => [c.id, c])), [changes]);
+  const documents = useMemo(() => documentHistory(turns, changeMap), [turns, changeMap]);
   const [git, setGit] = useState<GitStatusInfo | null>(null);
   const [prOv, setPrOv] = useState<import('./api.ts').PullRequestOverview | null>(null);
   const [showGit, setShowGit] = useState(false);
@@ -1077,6 +1154,30 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     loadChanges();
     loadGit(d.workspace);
   }, [sessionId, loadChanges, loadGit, setTurns]);
+
+  // 从看板跳到快速唤起或定时任务时，主窗口没有订阅它的输出。展示本轮要求，结束后读取落库回复。
+  const [external, setExternal] = useState<{ at: number; prompt: string } | null>(null);
+  useEffect(() => {
+    if (!fromBoard || !active || busy || group) { setExternal(null); return; }
+    let disposed = false;
+    let watching = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const check = async () => {
+      try {
+        const turn = await api.boardTurn(sessionId);
+        if (disposed) return;
+        setExternal(turn);
+        if (turn) timer = setTimeout(check, 2500);
+        else if (watching) await load();
+        watching = !!turn;
+      } catch {
+        // 本地服务短暂断开后仍需重新确认任务是否结束，避免输入框一直锁定。
+        if (!disposed) timer = setTimeout(check, 5000);
+      }
+    };
+    void check();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [active, busy, fromBoard, group, load, sessionId]);
 
   const refreshModels = useCallback(() => {
     void api.models().then((r) => setModels(r.models)).catch(() => {});
@@ -1198,6 +1299,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     const resize = new ResizeObserver(() => {
       if (stick.current) followLatest(el);
     });
+    resize.observe(el); // 输入框自动增高或手动拉伸也会改变消息区高度
     for (const child of el.children) resize.observe(child);
     return () => resize.disconnect();
   }, [turns.length, loaded, followLatest]);
@@ -1322,7 +1424,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         loadGit();
       }
     }
-    else if (e.type === 'approval') setApproval(e);
+    else if (e.type === 'approval') { setApprovalError(null); setApproval(e); }
     else if (e.type === 'question') setQuestion(e);
     else if (e.type === 'user_injected') {
       setSteerHint(null);
@@ -1412,6 +1514,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
   };
 
   const send = async (preset?: string) => {
+    if (external) return;
     const typed = (preset ?? input).trim();
     const text = preset ? typed : withAttachments(typed, refs, resources);
     const pics = preset ? [] : images;
@@ -1470,9 +1573,9 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     const req = question;
     stick.current = true;
     setAway(false);
-    setQuestion(null);
     try {
       await api.answerQuestion(req.id, answers);
+      clearRequest(sessionId, req);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -1494,10 +1597,9 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     if (!approval) return;
     const req = approval;
     setApprovalError(null);
-    if (confirm === undefined) setApproval(null);
     try {
       await api.answerApproval(req.id, approve, remember, confirm);
-      setApproval(null);
+      clearRequest(sessionId, req);
     } catch (e) {
       if (confirm !== undefined) setApprovalError((e as Error).message);
       else setError(String(e));
@@ -1521,6 +1623,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
     <div className="chat">
       <header className="chat-header drag">
         <div className="header-left">
+          {fromBoard && <button className="chip-btn board-return" onClick={onBoard}>← 返回看板</button>}
           {editingTitle ? (
             <RenameInput
               value={title ?? detail?.title ?? ''}
@@ -1622,7 +1725,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         </div>
       )}
       <div className={`messages ${find ? 'finding' : ''}`} ref={listRef} onScroll={onScroll}>
-        {loaded && !turns.length && (group
+        {loaded && !turns.length && !external && (group
           ? <GroupWelcome group={group} members={members} skillNames={skillNames} folder={detail?.workspace} onFolder={onPickFolder} onPick={(t) => { setInput(t); inputRef.current?.focus(); }} />
           : <Welcome
               agent={agent}
@@ -1678,7 +1781,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
               {t.compacting && <div className="compacting">对话比较长了，正在把前面的内容整理成摘要…</div>}
               {t.looking && <div className="compacting">{models.find((m) => m.ref === detail?.model)?.name ?? '现在的模型'} 看不了图，正在请 {t.looking} 看图、把图里的字抄下来…</div>}
               {t.retrying && <div className="compacting">{t.retrying}</div>}
-              <AssistantContent turn={t} pendingQuestion={!!question} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview} onPreviewOffice={openOfficePreview} showLocalScope={!!detail?.server}
+              <AssistantContent turn={t} documents={documents[i]} pendingQuestion={!!question} changes={changeMap} onView={setViewing} onRevert={(id) => void revertChange(id)} onPreviewFile={openFilePreview} onPreviewOffice={openOfficePreview} showLocalScope={!!detail?.server}
                 onAllowWrite={detail?.server && !detail.server.missing && detail.server.perm === 'read' ? () => void changeServerPerm('ask')
                   : detail?.database && !detail.database.missing && detail.database.perm === 'read' ? () => void changeDbPerm('ask') : undefined}
                 renderText={(text) => {
@@ -1715,6 +1818,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
             </div>
           ),
         )}
+        {external && <div className="banner" role="status">后台正在处理 · {external.prompt || '等待回复'}</div>}
         {question && <QuestionCard key={question.id} req={question} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a) => void answerQuestion(a)} />}
         {error && <div className="error">出错了：{error}</div>}
         {/* 和上面隔开一点留白 */}
@@ -1732,28 +1836,37 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         {group ? mention.popup : fileMention.popup}
         <div
           className={`composer ${dragging ? 'dropping' : ''}`}
+          onPaste={(e) => {
+            if (attachFiles(e.clipboardData.files, e.clipboardData.getData('text/plain'))) e.preventDefault();
+          }}
           onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDragging(true); } }}
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
           onDrop={(e) => {
             setDragging(false);
-            if (!e.dataTransfer.files.length) return;
-            e.preventDefault();
-            const all = [...e.dataTransfer.files];
-            const pics = all.filter((f) => f.type.startsWith('image/'));
-            if (pics.length) void addImages(pics);
-            // 别的文件跟「+」选的一样，当引用的文件（群聊没有「+」，只收图片）
-            const paths = group ? [] : all.filter((f) => !f.type.startsWith('image/')).map((f) => window.kaze.pathOf(f)).filter(Boolean);
-            if (paths.length) {
-              setRefs((r) => [...r, ...paths.filter((p) => !r.includes(p))]);
-              inputRef.current?.focus();
-            } else if (!pics.length) setError(group ? '群聊里只能拖图片进来' : '拖进来的文件找不到位置，用左下角的「+」选');
+            if (attachFiles(e.dataTransfer.files)) e.preventDefault();
           }}
         >
-          {prism && <PrismCat state={error ? 'oops' : approval || question ? 'wait' : busy ? turnFace(turns.at(-1)) : input ? 'typing' : 'idle'} />}
+          {prism && (() => {
+            const cat = resolvePrismCatState({
+              error,
+              approval,
+              question,
+              busy,
+              external: !!external,
+              latestTurn,
+              hasDraft: !!(input.trim() || refs.length || images.length || resources.length),
+              dragging,
+              celebrating: prismHappy,
+            });
+            return <PrismCat state={cat.state} label={cat.label} />;
+          })()}
+          <ComposerResize inputRef={inputRef} />
           {dragging && <div className="drop-hint">{group ? '松手，把图片放进来' : '松手，把文件放进来'}</div>}
-          <ImageStrip images={images} onRemove={(id) => setImages((l) => l.filter((x) => x.id !== id))} />
-          <ResourceChips resources={resources} envOf={resourceEnvOf} onRemove={toggleResource} />
-          <RefChips refs={refs} onOpen={openFilePreview} onRemove={(p) => setRefs((r) => r.filter((x) => x !== p))} />
+          <div className="composer-attachments">
+            <ImageStrip images={images} onRemove={(id) => setImages((l) => l.filter((x) => x.id !== id))} />
+            <ResourceChips resources={resources} envOf={resourceEnvOf} onRemove={toggleResource} />
+            <RefChips refs={refs} onOpen={openFilePreview} onRemove={(p) => setRefs((r) => r.filter((x) => x !== p))} />
+          </div>
           <textarea
             ref={inputRef}
             value={input}
@@ -1786,13 +1899,6 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
               else fileMention.sync();
             }}
             onBlur={() => { mention.close(); fileMention.close(); }}
-            onPaste={(e) => {
-              // 截图粘进来：当图片发。剪贴板里同时有文字（比如从表格复制）就照常粘文字
-              const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
-              if (!files.length || e.clipboardData.getData('text/plain').trim()) return;
-              e.preventDefault();
-              void addImages(files);
-            }}
             onKeyDown={(e) => {
               if (group ? mention.onKeyDown(e) : fileMention.onKeyDown(e)) return;
               if (e.key === 'Tab' && e.shiftKey && !group && detail && !busy) {
@@ -1820,7 +1926,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
                 // 选的是图片就当图片发，别的文件照旧引用
                 const isImage = (p: string) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(p);
                 const files = paths.filter((p) => !isImage(p));
-                if (files.length) setRefs((r) => [...r, ...files.filter((p) => !r.includes(p))]);
+                if (files.length) setRefs((r) => [...new Set([...r, ...files])]);
                 const blobs: Blob[] = [];
                 for (const p of paths.filter(isImage)) {
                   const f = await window.kaze.readImage(p);
@@ -1865,7 +1971,7 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
                 <button className="send stop" title="停止" onClick={() => void api.stop(sessionId).catch(() => getLive(sessionId).abort())}><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden><rect x="2" y="2" width="8" height="8" rx="2" fill="currentColor" /></svg></button>
               </div>
             ) : (
-              <button className="send" title="发送（Enter）" disabled={!input.trim() && !refs.length && !images.length} onClick={() => void send()}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden><path d="M8 13V3.5M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
+              <button className="send" title="发送（Enter）" disabled={!!external || (!input.trim() && !refs.length && !images.length)} onClick={() => void send()}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden><path d="M8 13V3.5M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
             )}
           </div>
         </div>
@@ -1892,18 +1998,10 @@ function Chat({ sessionId, agent, group, agents = [], skillNames = {}, modelsTic
         />
       )}
       </div>
-      {approval && <SoraApprovalFrame key={approval.id} agent={group ? who(speaking) : agent} danger={'redline' in approval && !!approval.redline} onDeny={() => void answer(false, false)}>
-        {approval.kind === 'server_command' || approval.kind === 'server_file'
-        ? <ServerApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
-        : approval.kind === 'db_sql'
-        ? <DbApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError} onAnswer={(a, r, c) => void answer(a, r, c)} />
-        : approval.kind === 'browser_action'
-        ? <BrowserApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />
-        : approval.kind === 'computer_action'
-        ? <ComputerApproval key={approval.id} req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />
-        : approval.kind === 'file_write' || approval.kind === 'command'
-        ? <WorkspaceApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} folder={detail?.workspace ? folderName(detail.worktreeParent || detail.workspace) : null} onAnswer={(a, r) => void answer(a, r)} />
-        : <ApprovalDialog req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} onAnswer={(a, r) => void answer(a, r)} />}
+      {active && approval && <SoraApprovalFrame key={approval.id} agent={group ? who(speaking) : agent} danger={'redline' in approval && !!approval.redline} onDeny={() => void answer(false, false)}>
+        <SessionApproval req={approval} who={(group ? who(speaking) : agent)?.name ?? 'Kaze'} error={approvalError}
+          folder={detail?.workspace ? folderName(detail.worktreeParent || detail.workspace) : null} onAnswer={answer} />
+        <button className="btn-outline board-later" onClick={onBoard}>稍后处理 · 会话看板</button>
       </SoraApprovalFrame>}
       {group && showSettings && (
         <GroupSettings
@@ -1987,105 +2085,6 @@ function UserTurn({ text, images, seenBy, rowRef, className, onOpenRef, envOf, o
               <span>分叉</span>
             </button>
           )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function ApprovalDialog({ req, who = 'Kaze', onAnswer }: { req: Extract<ApprovalEvent, { kind: 'edit_note' | 'mcp_tool' | 'fetch_url' }>; who?: string; onAnswer: (approve: boolean, remember: boolean) => void }) {
-  const [remember, setRemember] = useState(false);
-  if (req.kind === 'fetch_url') {
-    let shown = req.url;
-    try {
-      shown = decodeURI(req.url);
-    } catch {
-      // 解不开就显示原样
-    }
-    return (
-      <div className="overlay">
-        <div className="dialog" role="dialog" aria-modal="true">
-          <div className="dialog-head">
-            <div className="dialog-icon tool">
-              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><circle cx="10" cy="10" r="7" /><path d="M3 10h14M10 3c2 2.2 2.8 4.5 2.8 7s-.8 4.8-2.8 7c-2-2.2-2.8-4.5-2.8-7S8 5.2 10 3Z" /></svg>
-            </div>
-            <div>
-              <div className="dialog-title">{who} 想打开 {req.host} 上的一个网页</div>
-              <div className="muted">{req.why}，地址里的内容会发给这个网站</div>
-            </div>
-          </div>
-          <pre className="args">{shown}</pre>
-          <p className="muted small">如果地址里有你的笔记、对话或其他私人内容，而你没有让 Kaze 这样做，可能是网页里藏了指令在骗它，请点「不要打开」。</p>
-          <label className="check">
-            <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-            本次对话内不再询问 {req.host}
-          </label>
-          <div className="dialog-foot">
-            <span />
-            <div className="dialog-actions">
-              <button className="btn-outline" autoFocus onClick={() => onAnswer(false, false)}>不要打开</button>
-              <button className="btn-primary" onClick={() => onAnswer(true, remember)}>打开</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-  if (req.kind === 'mcp_tool') {
-    return (
-      <div className="overlay">
-        <div className="dialog" role="dialog" aria-modal="true">
-          <div className="dialog-head">
-            <div className="dialog-icon tool">
-              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3.5a1.75 1.75 0 0 1 3.5 0V5H14a1 1 0 0 1 1 1v2.5h-1.25a1.75 1.75 0 0 0 0 3.5H15V15a1 1 0 0 1-1 1h-2.5v-1.25a1.75 1.75 0 0 0-3.5 0V16H5a1 1 0 0 1-1-1v-3h1.25a1.75 1.75 0 0 0 0-3.5H4V6a1 1 0 0 1 1-1h3Z" /></svg>
-            </div>
-            <div>
-              <div className="dialog-title">{who} 想使用「{req.server}」的工具</div>
-              <div className="muted"><code>{req.tool}</code>{req.description && `　${req.description.split('\n')[0].slice(0, 80)}`}</div>
-            </div>
-          </div>
-          <div className="muted small">要传给它的内容：</div>
-          <pre className="args">{req.args === '{}' ? '（没有参数）' : req.args}</pre>
-          <label className="check">
-            <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-            本次对话内不再询问这个工具
-          </label>
-          <div className="dialog-foot">
-            <span className="muted small">可以在「技能与工具」里关掉询问</span>
-            <div className="dialog-actions">
-              <button className="btn-outline" onClick={() => onAnswer(false, false)}>不要用</button>
-              <button className="btn-primary" autoFocus onClick={() => onAnswer(true, remember)}>允许</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className="overlay">
-      <div className="dialog" role="dialog" aria-modal="true">
-        <div className="dialog-head">
-          <div className="dialog-icon">✎</div>
-          <div>
-            <div className="dialog-title">{req.isNew ? `${who} 想在你的笔记里新建一篇` : `${who} 想修改你的笔记`}</div>
-            <div className="muted">{req.path}</div>
-          </div>
-        </div>
-        <p>
-          <strong>{req.summary}</strong>
-          {req.reason && <span className="muted">　原因：{req.reason}</span>}
-        </p>
-        <Diff text={req.diff} />
-        <label className="check">
-          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-          本次对话内不再询问对这篇笔记的修改
-        </label>
-        <div className="dialog-foot">
-          <span className="muted small">允许后也可以在「改动记录」里撤销</span>
-          <div className="dialog-actions">
-            <button className="btn-outline" onClick={() => onAnswer(false, false)}>不要改</button>
-            <button className="btn-primary" autoFocus onClick={() => onAnswer(true, remember)}>允许修改</button>
-          </div>
         </div>
       </div>
     </div>

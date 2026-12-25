@@ -8,7 +8,7 @@ import { mod, modDown } from './platform.ts';
 // 最左边的窄栏：上面是 Agent 和群的头像，下面是各个页面的入口。
 // 头像只放置顶的和最近用过的几个，其余的在「全部」列表里找，Agent 再多也不会把页面入口挤走。
 
-export type RailView = 'chat' | 'memory' | 'todos' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings';
+export type RailView = 'chat' | 'board' | 'memory' | 'todos' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings';
 
 /** 总数不超过这么多就全放在栏里，不分置顶和最近 */
 const SHOW_ALL = 7;
@@ -31,10 +31,10 @@ const pinIcon = <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stro
 const editIcon = <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M10.5 2.75 13.25 5.5 5.5 13.25H2.75V10.5Z" /></svg>;
 const check = <svg className="mp-check" viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>;
 
-export function Rail({ agents, groups, currentId, view, names, settingsTip, settingsBad, todoDue, onSwitch, onView, onNew, onEdit, onImport, onNewGroup }: {
+export function Rail({ agents, groups, currentId, view, names, settingsTip, settingsBad, boardDue, todoDue, onSwitch, onView, onNew, onEdit, onImport, onNewGroup }: {
   agents: Agent[]; groups: Group[];
   /** 待办图标上的数字：今天到期和已过期的条数 */
-  todoDue: number;
+  todoDue: number; boardDue: number;
   /** 当前选中的 Agent 或群的 id */
   currentId: string;
   view: RailView; names: Record<RailView, string>;
@@ -174,6 +174,8 @@ export function Rail({ agents, groups, currentId, view, names, settingsTip, sett
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden><rect x="4" y="4" width="4.5" height="4.5" rx="1.2" /><rect x="11.5" y="4" width="4.5" height="4.5" rx="1.2" /><rect x="4" y="11.5" width="4.5" height="4.5" rx="1.2" /><rect x="11.5" y="11.5" width="4.5" height="4.5" rx="1.2" /></svg>
       </button>
       <hr className="rail-hr" />
+      {navItem('board', boardDue > 0 && <span className="rail-badge">{boardDue > 99 ? '99+' : boardDue}</span>,
+        boardDue ? `会话看板 · ${boardDue} 个待处理` : names.board)}
       {(['chat', 'memory', 'todos', 'reminders', 'servers', 'extensions'] as const).map((v) =>
         v === 'todos' && todoDue > 0
           ? navItem(v, <span className="rail-badge">{todoDue > 99 ? '99+' : todoDue}</span>, `${names.todos} · 今天要做 ${todoDue} 条`)

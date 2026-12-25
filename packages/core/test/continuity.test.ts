@@ -151,7 +151,21 @@ describe('25 · 完成声明核对', () => {
 });
 
 describe('26 · 本地进度恢复', () => {
-  it('压缩并重建运行时后只继续未完成文件，不恢复命令、连接或授权', async () => {
+  it('文档尚未写入时可以接着写，拒绝写入会清理进度，明确禁执行不提供工具', async () => {
+    const f = project();
+    await f.chat('写到一个文档里');
+    f.approval.mockResolvedValue(false);
+    const resumed = await f.chat('继续', put('draft.md'));
+    expect(resumed.tools).toContain('write_file');
+    expect(f.approval).toHaveBeenCalledOnce();
+    expect(f.get('draft.md')).toBeNull();
+    expect(f.work()).toBeNull();
+    const afterDeny = await f.chat('继续');
+    expect(afterDeny.prompt).toContain('已被用户拒绝');
+    await f.chat('怎么写到一个文档里，不要帮我执行');
+    expect((await f.chat('继续')).tools).toEqual([]);
+  });
+  it('压缩并重建运行时后可继续未完成文件，不自动沿用旧连接或旧授权', async () => {
     const f = project();
     await f.chat('修改 a.ts 和 b.ts', put('a.ts', 'private body'));
     expect(f.work()).toContain('a.ts');
@@ -159,15 +173,13 @@ describe('26 · 本地进度恢复', () => {
     f.store.setCompaction(f.session.id, f.store.loadMessages(f.session.id).length, '摘要缺少细节');
     f.runtime.invalidate();
     f.approval.mockClear();
-    const request = await f.chat('继续', ssh('A'), testCommand, put('b.ts'));
+    const request = await f.chat('继续', ssh('A'), put('b.ts'));
     expect(JSON.stringify(request.messages)).toContain('已核对改动');
-    expect(request.tools).not.toContain('run_command');
     expect(f.hits).not.toContain('A');
     expect(f.get('a.ts')).toBe('private body');
     expect(f.get('b.ts')).toBe('ok');
     expect(f.approval).toHaveBeenCalledTimes(1);
     expect(f.work()).toBeNull();
-    expect((await f.chat('继续')).tools).not.toContain('write_file');
   });
   it('中断后显式恢复，文件已被外部改写时必须重读', async () => {
     const f = project();
@@ -287,7 +299,8 @@ it('异常退出后的任务有恢复提示，其他项目或损坏记录不能�
   expect(f.last().role).toBe('notice');
   expect(f.last().text).toContain('中断');
   f.store.setWork(f.session.id, JSON.stringify({ ...prior, root: 'another' }));
-  const r = await f.chat('继续上次任务', put('b.ts'));
-  expect(r.tools).not.toContain('write_file');
+  const r = await f.chat('继续上次任务');
+  expect(JSON.stringify(r.messages)).not.toContain('已核对改动');
+  expect(r.tools).toContain('read_file');
   expect(f.get('b.ts')).toBeNull();
 });

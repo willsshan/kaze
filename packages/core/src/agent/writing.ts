@@ -18,6 +18,7 @@ export function writingIntent(text: string) {
   if (!compose.test(text) || !(officeTools(text).length || material.test(text))) return;
   const instruction = text.replace(/(?:主题|题目|标题)\s*(?:是|为|叫|[:：])\s*[^，,。；;\n]+?(?=的\s*(?:word|docx|excel|xlsx|pptx?|powerpoint|pdf|电子表格|工作簿|演示文稿|幻灯片)|[，,。；;\n]|$)/gi, '指定题目');
   if (!compose.test(instruction) || /(?:不要|不用|无需|禁止|别)\s*(?:生成|创建|导出|写|做|转|用)/.test(instruction)) return;
+  if (/^(?:怎么|如何|怎样)(?:生成|创建|导出|写|制作|做|排版)/.test(instruction.trim()) && !/帮我|给我|请你/.test(instruction)) return;
   // 文档格式也可能只是输入格式或开发对象，不能把写脚本、读文档当成生成附件。
   if (/(?:写|创建|新建).{0,30}(?:代码|脚本|程序)|实现.{0,20}(?:功能|工具)/.test(instruction)) return;
   if (/(?:读取|解析|导入|打开).{0,20}\b(?:word|docx|excel|xlsx|pptx?|pdf)\b/i.test(instruction)

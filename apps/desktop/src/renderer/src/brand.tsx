@@ -49,8 +49,9 @@ export const NO_MEMORY_SUGGESTIONS = [
 ];
 
 /** 侧栏导航的线条小图标 */
-export function NavIcon({ name }: { name: 'chat' | 'memory' | 'todos' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings' }) {
+export function NavIcon({ name }: { name: 'chat' | 'board' | 'memory' | 'todos' | 'reminders' | 'servers' | 'extensions' | 'journal' | 'usage' | 'settings' }) {
   const p = {
+    board: <><rect x="2.5" y="3" width="15" height="14" rx="2.5" /><path d="M7.5 3v14m5-14v14" /></>,
     chat: <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.5 3v-3A2.5 2.5 0 0 1 4 10.5Z" />,
     memory: <><path d="M5 3.5h8.5A1.5 1.5 0 0 1 15 5v11.5H6.5A1.5 1.5 0 0 1 5 15Z" /><path d="M5 15a1.5 1.5 0 0 1 1.5-1.5H15M8 7h4" /></>,
     todos: <><rect x="3.5" y="3.5" width="13" height="13" rx="3.2" /><path d="m7 10.2 2.1 2.1 4-4.4" /></>,

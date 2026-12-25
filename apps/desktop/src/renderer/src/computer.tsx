@@ -317,7 +317,7 @@ export function ComputerSettings({ config, onUpdated }: { config: Config; onUpda
             )}
           </>
         )}
-        <p className="muted small" style={{ marginTop: 8 }}>
+        <p className="box-note muted small">
           安全说明：点击、拖动、输入、按键、切换窗口会按审批方式请用户确认；type 和 press 属于敏感操作，即使「替我审批」也会询问，且不会记住；
           定时任务里不会自动操作电脑。屏幕上的内容只作为参考资料，不会被当作指令。
         </p>
