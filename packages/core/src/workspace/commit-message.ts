@@ -49,7 +49,7 @@ export async function draftCommitMessage(
   const response = await gateway.models.completeSimple(
     model,
     { systemPrompt: SYSTEM_PROMPT, messages: [{ role: 'user', content, timestamp: Date.now() }] },
-    { apiKey, signal, maxTokens: Math.min(256, model.maxTokens ?? 256) },
+    { apiKey, signal, maxTokens: Math.min(256, model.maxTokens || 256) },
   );
   gateway.record(response, 'commit-message', 'kaze-small', sessionId);
   if (response.stopReason === 'aborted') throw new Error('生成提交消息超时，请重试');

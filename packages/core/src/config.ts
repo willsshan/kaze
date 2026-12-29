@@ -28,6 +28,9 @@ export type McpServerConfig = {
   disabledTools?: string[];
 };
 
+export type ModelLimits = { contextWindow?: number; maxTokens?: number };
+export type ModelLimitsMap = Record<string, ModelLimits>;
+
 /** 用户自己加的接口：任意 OpenAI / Anthropic 兼容地址（包括本机的 magpie）。Key 在钥匙串里，按 id 存 */
 export type CustomProvider = {
   id: string;
@@ -36,6 +39,9 @@ export type CustomProvider = {
   baseUrl: string;
   /** 要用的模型名 */
   models: string[];
+  /** 按完整模型 ID 分开存放服务商返回值和手填值，刷新时只更新前者。 */
+  limits?: ModelLimitsMap;
+  manualLimits?: ModelLimitsMap;
   /** 不需要保密的固定 Key（比如 magpie 的就是 "magpie"）；真正的 Key 放钥匙串 */
   key?: string;
 };

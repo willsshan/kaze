@@ -36,7 +36,7 @@ export type { Skill, SkillPresetView } from './skills/skills.ts';
 export { SKILL_PRESETS, type SkillCategory, type SkillPreset } from './skills/presets.ts';
 export type { McpStatus } from './mcp/mcp.ts';
 export type { ProviderInfo } from './llm/gateway.ts';
-export type { CustomProvider } from './config.ts';
+export type { CustomProvider, ModelLimits, ModelLimitsMap } from './config.ts';
 export { NOTE_KINDS, type NoteDraft, type NoteKind } from './notes/session-note.ts';
 export type { ApprovalMode, TaskGrant } from './agent/approvals.ts';
 export type { Todo, TodoGroupView, TodoInput, TodoPatch, TodoRef, TodoRepeat, TodoView } from './todos/todos.ts';

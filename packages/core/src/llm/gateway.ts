@@ -1,13 +1,14 @@
 // Model Gateway：Kaze 只认 kaze-main / kaze-small 两个逻辑模型名，这里把它们解析成具体模型，
 // 并且是唯一和 Pi 的模型层打交道的地方。以后要换掉 Pi，只改这个文件和 agent/runtime.ts。
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels, type AssistantMessage, type Model } from '@earendil-works/pi-ai';
-import { apiKeyFor, THINKING_LEVELS, type ConfigStore, type LogicalModel, type ThinkingLevel } from '../config.ts';
+import { apiKeyFor, THINKING_LEVELS, type ConfigStore, type ModelLimitsMap, type LogicalModel, type ThinkingLevel } from '../config.ts';
 import type { Store, UsageRecord } from '../store.ts';
-import { compatProvider, customProvider, PRESETS } from './providers.ts';
+import { catalogLimits, compatProvider, customProvider, PRESETS } from './providers.ts';
 
 export type ProviderInfo = {
   id: string; name: string; hint: string; kind: 'builtin' | 'compat' | 'custom';
   keyUrl?: string; keyPlaceholder?: string; region?: 'cn' | 'global';
+  limits?: ModelLimitsMap; manualLimits?: ModelLimitsMap; catalogLimits?: ModelLimitsMap;
   hasKey: boolean; isDefault: boolean; baseUrl?: string; api?: 'openai' | 'anthropic'; models: string[];
 };
 
@@ -76,12 +77,12 @@ export class ModelGateway {
 
   /** 输入框里可选的模型：每家推荐的几个；没填 Key 的标成不可用（自定义接口允许无 Key） */
   listModels() {
-    const out: { ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; levels: ThinkingLevel[]; contextWindow: number; cost: Model<any>['cost']; available: boolean }[] = [];
+    const out: { ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean; levels: ThinkingLevel[]; contextWindow: number; maxTokens: number; cost: Model<any>['cost']; available: boolean }[] = [];
     const push = (provider: string, providerName: string, ids: string[], forceAvailable = false) => {
       const available = forceAvailable || !!this.apiKey(provider);
       for (const id of ids) {
         const m = this.models.getModel(provider, id);
-        if (m) out.push({ ref: `${provider}/${m.id}`, provider, providerName, id: m.id, name: m.name, reasoning: !!m.reasoning, levels: this.thinkingLevels(m), contextWindow: m.contextWindow, cost: m.cost, available });
+        if (m) out.push({ ref: `${provider}/${m.id}`, provider, providerName, id: m.id, name: m.name, reasoning: !!m.reasoning, levels: this.thinkingLevels(m), contextWindow: m.contextWindow, maxTokens: m.maxTokens, cost: m.cost, available });
       }
     };
     for (const p of PRESETS) if (this.apiKey(p.id)) push(p.id, p.name, p.models);
@@ -101,6 +102,7 @@ export class ModelGateway {
       })),
       ...(this.config.get().providers ?? []).map((c) => ({
         id: c.id, name: c.name, hint: c.api === 'anthropic' ? 'Anthropic 兼容接口' : 'OpenAI 兼容接口', kind: 'custom' as const,
+        limits: c.limits, manualLimits: c.manualLimits, catalogLimits: catalogLimits(c.models),
         hasKey: true, isDefault: main === c.id, baseUrl: c.baseUrl, api: c.api, models: c.models,
       })),
     ];

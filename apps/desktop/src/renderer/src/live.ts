@@ -83,6 +83,9 @@ export type LiveState = {
 const EMPTY: LiveState = { turns: [], busy: false, error: null, approval: null, question: null, nextUp: null, abort: () => {}, mounted: 0 };
 const states = new Map<string, LiveState>();
 const listeners = new Set<() => void>();
+const savedSuggestions = new Map<string, string[]>();
+const EMPTY_SUGGESTIONS: string[] = [];
+const MAX_SAVED_SUGGESTIONS = 60;
 
 const subscribe = (f: () => void) => {
   listeners.add(f);
@@ -145,4 +148,31 @@ export function useBoardSignal() {
 /** 提交期间工具可能发出了下一条请求，只收起本次已处理的那一条。 */
 export function clearRequest(sessionId: string, req: ApprovalEvent | QuestionEvent) {
   if (getLive(sessionId)[req.type]?.id === req.id) updateLive(sessionId, { [req.type]: null });
+}
+
+/** 切会话后保留已生成的「下一步建议」，避免重复调用小模型。 */
+export function getSuggestions(sessionId: string): string[] {
+  return savedSuggestions.get(sessionId) ?? EMPTY_SUGGESTIONS;
+}
+
+export function setSuggestions(sessionId: string, items: string[]) {
+  if (!items.length) {
+    if (!savedSuggestions.delete(sessionId)) return;
+  } else {
+    savedSuggestions.delete(sessionId);
+    savedSuggestions.set(sessionId, items);
+    if (savedSuggestions.size > MAX_SAVED_SUGGESTIONS) {
+      const oldest = savedSuggestions.keys().next().value;
+      if (oldest !== undefined) savedSuggestions.delete(oldest);
+    }
+  }
+  for (const f of listeners) f();
+}
+
+export function clearSuggestions(sessionId: string) {
+  setSuggestions(sessionId, EMPTY_SUGGESTIONS);
+}
+
+export function useSuggestions(sessionId: string): string[] {
+  return useSyncExternalStore(subscribe, () => getSuggestions(sessionId));
 }

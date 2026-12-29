@@ -25,7 +25,8 @@ import { explainModelError, introAnswer, testModel, type IntroKind } from './onb
 import { VaultError } from './vault/vault.ts';
 import { repeatText, whenText, type Repeat, type Scheduler, type Schedule } from './schedule/schedule.ts';
 import { parseSchedule } from './schedule/parse.ts';
-import { fetchModelIds, MAGPIE } from './llm/providers.ts';
+import { catalogLimits, MAGPIE } from './llm/providers.ts';
+import { discoverLimits, fetchModelList, validateModelLimits } from './llm/model-limits.ts';
 import type { CustomProvider } from './config.ts';
 import { APPROVAL_MODES, type ApprovalMode } from './agent/approvals.ts';
 import { Workspace, WorkspaceError, sensitivePaths } from './workspace/workspace.ts';
@@ -34,6 +35,7 @@ import { fastFind } from './workspace/search.ts';
 import { listWorkspaceTree, previewWorkspaceFile } from './workspace/preview.ts';
 import { createSessionWorktree, gitCommit, gitDiff, gitPull, gitStatus, inspectManagedWorktree, listGitBranches, removeSessionWorktree } from './workspace/git.ts';
 import { draftCommitMessage } from './workspace/commit-message.ts';
+import { NextStepSuggester } from './agent/next-steps.ts';
 import { gitPushBranch, prCiLogs, prCreate, prMerge, prReply, prStatus, type PrMergeMethod } from './workspace/forge.ts';
 import type { Questions, QuestionAnswers } from './agent/questions.ts';
 import type { Changes } from './workspace/changes.ts';
@@ -671,10 +673,60 @@ export function createApp(deps: AppDeps) {
     const synced = runtime.setModel(id, model, thinking);
     return c.json({ ok: true, ...synced });
   });
-  app.get('/models', (c) => c.json({ models: gateway.listModels(), defaultModel: (() => { const m = gateway.resolve('kaze-main'); return `${m.provider}/${m.id}`; })(), defaultThinking: gateway.clampThinking(gateway.resolve('kaze-main'), config.get().thinking) }));
+  // 旧配置只有模型 ID。首次加载时补齐一次，多个窗口共享请求；不能覆盖探测期间用户刚保存的设置。
+  let migration: Promise<void> | undefined;
+  const loadModelLimits = () => migration ??= (async () => {
+    const old = config.get().providers.filter(p => !p.limits);
+    if (!old.length) return;
+    const signature = (p: CustomProvider) => JSON.stringify([p.id, p.api, p.baseUrl, p.models]);
+    const updates = new Map(await Promise.all(old.map(async p =>
+      [signature(p), await discoverLimits(p, gateway.apiKey(p.id) ?? '', { signal: AbortSignal.timeout(3000) })] as const)));
+    const providers = config.get().providers;
+    let changed = false;
+    for (const p of providers) {
+      const limits = updates.get(signature(p));
+      if (p.limits || !limits || !Object.values(limits).some(l => l.contextWindow || l.maxTokens)) continue;
+      p.limits = limits;
+      changed = true;
+    }
+    if (!changed) return;
+    config.update({ providers });
+    gateway.refreshCustom();
+    runtime.invalidate();
+  })();
+  app.get('/models', async (c) => {
+    await loadModelLimits();
+    const m = gateway.resolve('kaze-main');
+    return c.json({ models: gateway.listModels(), defaultModel: `${m.provider}/${m.id}`, defaultThinking: gateway.clampThinking(m, config.get().thinking) });
+  });
+  const nextSteps = new NextStepSuggester({
+    gateway,
+    store,
+    isBusy: (id) => runtime.isBusy(id) || groupChat.isBusy(id),
+    groupInfo: (id) => {
+      const g = groupChat.groupOf(id);
+      if (!g) return undefined;
+      return { name: g.name, members: g.members.flatMap((mid) => agents.get(mid)?.name ? [agents.get(mid)!.name] : []) };
+    },
+    serverName: (sid) => servers.get(sid)?.name,
+    dbName: (did) => databases.get(did)?.name,
+    changedFiles: (id) => {
+      const list = groupChat.groupOf(id)
+        ? store.childSessions(id).flatMap((k) => changes.list(k.id))
+        : changes.list(id);
+      return [...new Set(list.filter((c) => !c.reverted).map((c) => c.path))];
+    },
+  });
+
   app.get('/sessions/:id/messages', (c) => {
     const id = c.req.param('id');
     return c.json(groupChat.groupOf(id) ? groupChat.display(id) : runtime.displayMessages(id));
+  });
+  app.get('/sessions/:id/suggestions', async (c) => {
+    const id = c.req.param('id');
+    if (!store.getSession(id)) return c.json({ error: 'not found' }, 404);
+    const suggestions = await nextSteps.suggest(id, c.req.raw.signal);
+    return c.json({ suggestions });
   });
 
   app.put('/sessions/:id/attachments/:revision', async c => {
@@ -1211,12 +1263,15 @@ export function createApp(deps: AppDeps) {
   /** 本机有没有在跑 magpie */
   const detectMagpie = async () => {
     try {
-      return (await fetchModelIds(MAGPIE.baseUrl, 'openai', MAGPIE.key, AbortSignal.timeout(800))).length > 0;
+      return (await fetchModelList({ ...MAGPIE, api: 'openai' }, MAGPIE.key, [], AbortSignal.timeout(800))).models.length > 0;
     } catch {
       return false;
     }
   };
-  app.get('/providers', async (c) => c.json({ providers: gateway.providers(), magpie: await detectMagpie() }));
+  app.get('/providers', async (c) => {
+    const [magpie] = await Promise.all([detectMagpie(), loadModelLimits()]);
+    return c.json({ providers: gateway.providers(), magpie });
+  });
   app.post('/providers/:id/default', (c) => {
     try {
       gateway.setDefault(c.req.param('id'));
@@ -1226,29 +1281,47 @@ export function createApp(deps: AppDeps) {
       return c.json({ error: (e as Error).message }, 400);
     }
   });
+  // 探测新地址时不能把原地址保存在钥匙串里的 Key 带过去。
+  const sameEndpoint = (id: string | undefined, baseUrl: string, api: CustomProvider['api']) =>
+    config.get().providers.find(p => p.id === id && p.api === api && p.baseUrl === baseUrl.trim().replace(/\/+$/, ''));
   app.post('/providers/fetch-models', async (c) => {
-    const b = await c.req.json<{ baseUrl: string; api: 'openai' | 'anthropic'; key?: string; provider?: string }>();
-    const key = b.key || (b.provider ? gateway.apiKey(b.provider) : undefined) || '';
+    const b = await c.req.json<{ baseUrl: string; api: 'openai' | 'anthropic'; key?: string; provider?: string; selected?: string[] }>();
+    const old = sameEndpoint(b.provider, b.baseUrl, b.api);
+    const key = b.key?.trim() || (old && gateway.apiKey(old.id)) || '';
     try {
-      return c.json({ models: await fetchModelIds(b.baseUrl, b.api, key) });
+      const list = await fetchModelList(b, key, b.selected);
+      return c.json({ ...list, catalogLimits: catalogLimits([...list.models, ...(b.selected ?? [])]) });
     } catch (e) {
       return c.json({ error: e instanceof Error && /fetch failed|ECONNREFUSED|ENOTFOUND/.test(String(e.cause ?? e.message)) ? '连不上这个地址，请检查网址' : (e as Error).message }, 400);
     }
   });
   /** 添加或修改自定义接口；magpie 一键接入时 id 传 magpie、不传别的，自动取它的模型列表 */
   app.post('/providers/custom', async (c) => {
-    const b = await c.req.json<Partial<CustomProvider>>();
+    const b = await c.req.json<Partial<CustomProvider> & { probeKey?: string }>();
     let p: CustomProvider;
     try {
       if (b.id === MAGPIE.id && !b.baseUrl) {
-        const models = await fetchModelIds(MAGPIE.baseUrl, 'openai', MAGPIE.key);
+        const { models, limits } = await fetchModelList({ ...MAGPIE, api: 'openai' }, MAGPIE.key);
         if (!models.length) throw new Error('magpie 里还没有可用的模型');
         p = { id: MAGPIE.id, name: 'magpie', api: 'openai', baseUrl: MAGPIE.baseUrl, models: models.slice(0, 12), key: MAGPIE.key };
+        p.limits = await discoverLimits(p, MAGPIE.key, { listed: limits });
       } else {
         if (!b.name?.trim() || !b.baseUrl?.trim() || !b.models?.length) throw new Error('需要名字、地址和至少一个模型');
         new URL(b.baseUrl);
         const id = b.id || `custom-${b.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || Math.random().toString(36).slice(2, 7)}`;
-        p = { id, name: b.name.trim(), api: b.api === 'anthropic' ? 'anthropic' : 'openai', baseUrl: b.baseUrl.trim().replace(/\/+$/, ''), models: b.models.map((m) => m.trim()).filter(Boolean) };
+        p = { id, name: b.name.trim(), api: b.api === 'anthropic' ? 'anthropic' : 'openai', baseUrl: b.baseUrl.trim().replace(/\/+$/, ''), models: [...new Set(b.models.map((m) => m.trim()).filter(Boolean))] };
+        if (!p.models.length) throw new Error('请填写模型名');
+        const old = sameEndpoint(b.id, p.baseUrl, p.api);
+        if (old?.key) p.key = old.key;
+        p.manualLimits = validateModelLimits(p.models, b.manualLimits ?? old?.manualLimits);
+        const key = b.probeKey?.trim() || (old && gateway.apiKey(old.id)) || '';
+        // 保存时重新探测。短暂断网时沿用表单刚刚获取的值，不能把新填的手动值盖回去。
+        const previous = validateModelLimits(p.models, b.limits ?? old?.limits);
+        p.limits = await discoverLimits({ ...p, limits: previous }, key);
+        for (const model of p.models) {
+          const { contextWindow, maxTokens } = { ...p.manualLimits[model], ...p.limits[model] };
+          if (contextWindow && maxTokens && maxTokens > contextWindow) throw new Error(`${model} 的最大输出不能超过上下文窗口`);
+        }
       }
     } catch (e) {
       return c.json({ error: e instanceof TypeError ? '地址格式不对，应该像 https://example.com/v1' : (e as Error).message }, 400);
@@ -1257,7 +1330,7 @@ export function createApp(deps: AppDeps) {
     config.update({ providers: [...list, p] });
     gateway.refreshCustom();
     runtime.invalidate();
-    return c.json(p);
+    return c.json({ ...p, key: undefined, catalogLimits: catalogLimits(p.models) });
   });
   app.delete('/providers/custom/:id', (c) => {
     const id = c.req.param('id');

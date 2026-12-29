@@ -26,6 +26,11 @@ export const PLAN_MODE_TOOLS = new Set([
 const workspaceReads = new Set(['list_files', 'find_files', 'grep', 'read_file']);
 const remoteReadTools = new Set(['server_run', 'server_read_file', 'db_schema', 'db_query', 'redis_read', 'kafka_read']);
 
+/** 只读要求生效后，工具声明、工具搜索和执行检查共用同一份服务器工具范围。 */
+export function serverToolAllowed(turn: TurnContext, name: string) {
+  return !name.startsWith('server_') || !turn.serverReadOnly || remoteReadTools.has(name);
+}
+
 /** 确定性工具边界：仅按会话模式与用户显式限制收窄，绝不因自然语言猜测剥夺正常会话工具。 */
 export function available(turn: TurnContext, name: string): boolean {
   if (turn.denied || turn.guard.stop || turn.noExecute) return false;
@@ -59,7 +64,8 @@ export function turnTools(
   return tools.filter(({ name }) => {
     if (!available(turn, name)) return false;
     if (turn.standaloneGit && !project && name !== 'ask_user' && !workspaceReads.has(name)) return false;
-    return !turn.readOnly || PLAN_MODE_TOOLS.has(name) || computerReadOnly.has(name) || name === 'server_run' || name === 'db_query';
+    if (name.startsWith('server_')) return serverToolAllowed(turn, name);
+    return !turn.readOnly || PLAN_MODE_TOOLS.has(name) || computerReadOnly.has(name) || name === 'db_query';
   });
 }
 
@@ -85,7 +91,7 @@ export function resolveUnscopedTarget(
   if (name.startsWith('server_')) {
     if (target(turn.scope.servers, args.server)) return undefined;
     if (turn.scope.explicitServerFilter || source.db || !serverIntent.test(turn.request)) return undefined;
-    if (turn.readOnly && name !== 'server_read_file' && name !== 'server_run') return undefined;
+    if (!serverToolAllowed(turn, name)) return undefined;
     const pool = (source.servers?.list() ?? []).filter((s) => !source.server || s.id === source.server);
     const candidate = target(pool, args.server);
     if (!candidate || turn.scope.excludedServers.includes(candidate.id)) return undefined;
@@ -128,7 +134,7 @@ export function checkCall(turn: TurnContext, name: string, input: unknown): stri
     if (turn.gitPushed && (name === 'git_push' || name === 'git_publish')) return '本轮已完成推送，请勿重复推送。';
     return '当前操作超出本轮明确限制，已停止执行。';
   }
-  if (turn.readOnly && name !== 'tool_search' && !PLAN_MODE_TOOLS.has(name) && !remoteReadTools.has(name) && name !== 'computer_inspect' && !name.startsWith('mcp__')) {
+  if (turn.readOnly && !name.startsWith('server_') && name !== 'tool_search' && !PLAN_MODE_TOOLS.has(name) && !remoteReadTools.has(name) && name !== 'computer_inspect' && !name.startsWith('mcp__')) {
     return '当前为只读分析，不能修改文件或执行写操作。';
   }
   const args = input as Record<string, string | undefined>;
@@ -156,10 +162,8 @@ export function checkCall(turn: TurnContext, name: string, input: unknown): stri
       if (turn.scope.lookup) return '当前仅查看已保存的资源清单，未连接服务器。如要操作请指定服务器名。';
       return '请只使用本轮指定的服务器，多台时必须指定名称。';
     }
-    if ((turn.readOnly || turn.remoteReadOnly) && name !== 'server_read_file') {
-      if (name !== 'server_run' || classifyServerCommand(args.command ?? '').kind !== 'read') {
-        return '本轮只查看服务器，请使用只读命令。';
-      }
+    if (!serverToolAllowed(turn, name) || (turn.serverReadOnly && name === 'server_run' && classifyServerCommand(args.command ?? '').kind !== 'read')) {
+      return '本轮只查看服务器，请使用只读命令。';
     }
     turn.visited.add(server.id);
   }
@@ -174,11 +178,11 @@ export function checkCall(turn: TurnContext, name: string, input: unknown): stri
       const reason = turn.schedule.checkProbe(db.id, args.sql ?? '');
       if (reason) return reason;
     }
-    if ((turn.readOnly || turn.remoteReadOnly) && !remoteReadTools.has(name)) {
-      return '本轮只查询数据库，请使用只读操作。';
-    }
-    if (name === 'db_query' && (turn.readOnly || turn.remoteReadOnly) && classifySql(args.sql ?? '', db.kind).kind !== 'read') {
-      return '本轮只查询数据库，请使用只读 SQL。';
+    if (turn.readOnly || turn.databaseReadOnly) {
+      if (!remoteReadTools.has(name)) return '本轮只查询数据库，请使用只读操作。';
+      if (name === 'db_query' && classifySql(args.sql ?? '', db.kind).kind !== 'read') {
+        return '本轮只查询数据库，请使用只读 SQL。';
+      }
     }
     turn.visited.add(db.id);
   }
@@ -197,10 +201,8 @@ export function needsActionReview(turn: TurnContext, name: string, input: unknow
     const db = target(dbTargets(turn.scope, name), args.database as string | undefined);
     return db && classifySql(String(args.sql), db.kind).kind === 'write';
   }
-  // 用户明确要求向唯一目标上传时，server_file 已强制逐次展示本地路径、目标和文件大小。
-  // 覆盖、多目标或由其他任务推断出的上传仍需独立判断。
-  if (name === 'server_upload') return !!args.overwrite || turn.scope.servers.length !== 1 || !/上传|\bupload\b/i.test(turn.request);
-  if (/^(server_(download|edit_file|write_file)|redis_write|kafka_write)$/.test(name)) return true;
+  if (name.startsWith('server_')) return name !== 'server_read_file';
+  if (name === 'redis_write' || name === 'kafka_write') return true;
   if (/^(pr_|ci_)/.test(name)) return !/\b(PR|MR|CI)\b|合并请求|流水线/i.test(turn.request) || /^pr_(create|merge|comment)$/.test(name);
   if (name === 'web_search') return !/联网|上网|搜索|搜一下|查资料|最新|\b(?:search|web|research)\b/i.test(turn.request);
   if (name === 'browser_open' || name === 'fetch_url') {

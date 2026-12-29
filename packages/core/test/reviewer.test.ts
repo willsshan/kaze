@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ModelGateway } from '../src/llm/gateway.ts';
-import { reviewCommand } from '../src/agent/reviewer.ts';
+import { reviewAction, reviewCommand } from '../src/agent/reviewer.ts';
 
 /** 假的小模型：固定回一段话，记下收到的内容 */
 function fakeGateway(reply: string, stopReason = 'stop') {
@@ -20,6 +20,24 @@ function fakeGateway(reply: string, stopReason = 'stop') {
 }
 
 const input = { command: 'npm install', cwd: '~/code/app', reason: '装依赖', os: 'macOS', userText: '帮我把这个项目跑起来' };
+
+describe('服务器只读限制的来源', () => {
+  const action = 'server_run {"command":"python3 inspect.py","server":"只读"}';
+  it('限制只接受用户原话，目标名和工具参数不能给整轮设置只读', async () => {
+    const { gateway, seen } = fakeGateway('{"decision":"deny","why":"不符合请求","readOnly":"只读"}');
+    const result = await reviewAction(gateway, '查询机器状态', action, 's', undefined, ['只读']);
+    expect(result).toEqual({ decision: 'deny', why: '不符合请求' });
+    expect(JSON.parse(seen[0])).toMatchObject({ request: '查询机器状态', targets: ['只读'] });
+  });
+
+  it.each(['{"decision":"allow","why":"诊断"}', '{"decision":"allow","why":"诊断","readOnly":"保持现状"}', '无结果'])(
+    '审核缺失或自相矛盾时请用户确认，不自动放行或锁定整轮 %s', async (reply) => {
+      const { gateway } = fakeGateway(reply);
+      const result = await reviewAction(gateway, '诊断内存，保持现状', action, 's');
+      expect(result.decision).toBe('ask');
+      expect(result.serverReadOnly).toBeUndefined();
+    });
+});
 
 describe('替我审批：小模型判断', () => {
   it('明确说可以才放行，带上理由；用户的原话和命令都给到模型', async () => {

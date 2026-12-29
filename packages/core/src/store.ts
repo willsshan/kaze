@@ -48,7 +48,7 @@ export type GroupMessage = { seq: number; speaker: string; kind: GroupMessageKin
 
 export type UsageRecord = {
   sessionId: string | null;
-  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route' | 'project-route' | 'vision' | 'subagent' | 'commit-message';
+  purpose: 'chat' | 'title' | 'review' | 'rollover' | 'compact' | 'cron' | 'test' | 'onboarding' | 'note' | 'approve' | 'route' | 'project-route' | 'vision' | 'subagent' | 'commit-message' | 'suggest';
   logicalModel: string;
   provider: string;
   model: string;

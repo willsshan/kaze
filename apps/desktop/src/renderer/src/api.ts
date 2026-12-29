@@ -64,7 +64,7 @@ export type Thinking = ThinkingLevel;
 export type ModelInfo = {
   ref: string; provider: string; providerName: string; id: string; name: string; reasoning: boolean;
   /** 这个模型真正支持的思考强度，按服务商官方的档位（DeepSeek：关 / 低 / 高 / 最高；Claude 5.5 / GPT-6：低 / 中 / 高 / 极高 / 最高） */
-  levels: Thinking[]; contextWindow: number; available: boolean;
+  levels: Thinking[]; contextWindow: number; maxTokens?: number; available: boolean;
   cost: { input: number; output: number; cacheRead: number };
 };
 /** 名单里的一个 Agent：带上它有几个对话、几个定时任务 */
@@ -207,6 +207,7 @@ export const api = {
   saveAttachment: (id: string, revision: string, draft: import('@kaze/core').OfficeInput) =>
     json<import('@kaze/core').OfficeFile>(`/sessions/${encodeURIComponent(id)}/attachments/${encodeURIComponent(revision)}`, { method: 'PUT', body: JSON.stringify(draft) }),
   messages: (id: string) => json<DisplayMessage[]>(`/sessions/${id}/messages`),
+  suggestions: (id: string, signal?: AbortSignal) => json<{ suggestions: string[] }>(`/sessions/${id}/suggestions`, signal ? { signal } : undefined),
   search: (q: string, opts: { role?: 'user' | 'assistant'; days?: number } = {}, signal?: AbortSignal) =>
     json<ChatSearchResult>(`/search?${new URLSearchParams({ q, ...(opts.role ? { role: opts.role } : {}), ...(opts.days ? { days: String(opts.days) } : {}) })}`, { signal }),
   settings: () => json<Config>('/settings'),
@@ -253,9 +254,9 @@ export const api = {
   testModel: (provider?: string) => json<{ ok: true; model: string } | { ok: false; error: string }>('/onboarding/test', { method: 'POST', body: JSON.stringify({ provider }) }),
   providers: () => json<{ providers: ProviderInfo[]; magpie: boolean }>('/providers'),
   setDefaultProvider: (id: string) => json<{ ok: boolean }>(`/providers/${id}/default`, { method: 'POST' }),
-  fetchModels: (b: { baseUrl: string; api: 'openai' | 'anthropic'; key?: string; provider?: string }) =>
-    json<{ models: string[] }>('/providers/fetch-models', { method: 'POST', body: JSON.stringify(b) }),
-  saveCustomProvider: (b: Partial<CustomProvider>) => json<CustomProvider>('/providers/custom', { method: 'POST', body: JSON.stringify(b) }),
+  fetchModels: (b: { baseUrl: string; api: 'openai' | 'anthropic'; key?: string; provider?: string; selected?: string[] }) =>
+    json<Pick<ProviderInfo, 'models' | 'limits' | 'catalogLimits'> & { error?: string }>('/providers/fetch-models', { method: 'POST', body: JSON.stringify(b) }),
+  saveCustomProvider: (b: Partial<CustomProvider> & { probeKey?: string }) => json<CustomProvider & Pick<ProviderInfo, 'catalogLimits'>>('/providers/custom', { method: 'POST', body: JSON.stringify(b) }),
   deleteCustomProvider: (id: string) => json<{ ok: boolean }>(`/providers/custom/${id}`, { method: 'DELETE' }),
   intro: (kind: 'name' | 'doing' | 'style', text: string) =>
     json<{ line: string; name?: string; about: string }>('/onboarding/intro', { method: 'POST', body: JSON.stringify({ kind, text }) }),

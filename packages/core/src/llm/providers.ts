@@ -20,7 +20,7 @@ import { QWEN_TOKEN_PLAN_CN_MODELS } from '@earendil-works/pi-ai/providers/qwen-
 import { XAI_MODELS } from '@earendil-works/pi-ai/providers/xai.models';
 import { ZAI_CODING_CN_MODELS } from '@earendil-works/pi-ai/providers/zai-coding-cn.models';
 import { ZAI_MODELS } from '@earendil-works/pi-ai/providers/zai.models';
-import type { CustomProvider } from '../config.ts';
+import type { CustomProvider, ModelLimits, ModelLimitsMap } from '../config.ts';
 
 export type Preset = {
   id: string;
@@ -255,8 +255,15 @@ function buildCompatForEndpoint(api: 'openai' | 'anthropic', baseUrl: string, sp
   };
 }
 
+export function catalogLimits(ids: string[]): ModelLimitsMap {
+  return Object.fromEntries(ids.map(id => {
+    const { spec } = lookupCatalogModel(id);
+    return [id, spec ? { contextWindow: spec.contextWindow, maxTokens: spec.maxTokens } : {}];
+  }));
+}
+
 /** OpenAI / Anthropic 兼容接口的一个模型。自动对齐已知模型的思考档位、上下文窗口和参考价格；价格未知时为 0 */
-function compatModel(provider: string, baseUrl: string, api: 'openai' | 'anthropic', id: string, name?: string, priceRef?: string): Model<any> {
+function compatModel(provider: string, baseUrl: string, api: 'openai' | 'anthropic', id: string, limits?: ModelLimits, priceRef?: string): Model<any> {
   const { spec, price } = lookupCatalogModel(id, priceRef);
   const inferredReasoning = !spec && REASONING_NAME_RE.test(id);
   const reasoning = spec ? !!spec.reasoning : inferredReasoning;
@@ -268,16 +275,40 @@ function compatModel(provider: string, baseUrl: string, api: 'openai' | 'anthrop
   );
   const finalMap = thinkingLevelMap ?? (inferredReasoning && !compat?.thinkingFormat?.toString().match(/^qwen$/) ? { ...DEFAULT_CUSTOM_THINKING_MAP } : undefined);
   return {
-    id, name: name ?? id, provider, baseUrl,
+    id, name: id, provider, baseUrl,
     api: api === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
     reasoning,
     ...(finalMap ? { thinkingLevelMap: finalMap } : {}),
     ...(compat ? { compat } : {}),
     input: ['text'],
     cost: price?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: spec?.contextWindow ?? price?.contextWindow ?? 128_000,
-    maxTokens: Math.min(spec?.maxTokens ?? price?.maxTokens ?? 16_384, 32_768),
+    // Pi 的类型要求数字，0 表示未知。未知窗口不触发压缩，未知输出由下面的适配层处理。
+    contextWindow: limits?.contextWindow ?? spec?.contextWindow ?? price?.contextWindow ?? 0,
+    maxTokens: limits?.maxTokens ?? spec?.maxTokens ?? price?.maxTokens ?? 0,
   } as Model<any>;
+}
+
+/** Pi 在没有上限时会把 0 调整为 1。OpenAI 兼容接口可省略输出参数，Anthropic 则必须显式设置。 */
+function compatApi(api: CustomProvider['api']) {
+  const impl = api === 'anthropic' ? anthropicMessagesApi() : openAICompletionsApi();
+  const streamSimple: typeof impl.streamSimple = (model, context, options) => {
+    if (model.maxTokens > 0) {
+      const maxTokens = Math.min(options?.maxTokens ?? model.maxTokens, model.maxTokens);
+      return impl.streamSimple(model, context, { ...options, maxTokens });
+    }
+    if (options?.maxTokens) return impl.streamSimple({ ...model, maxTokens: options.maxTokens }, context, options);
+    if (api === 'anthropic') throw new Error(`${model.id} 未提供最大输出长度，请在「设置 → 模型服务」中手动填写`);
+    return impl.streamSimple(model, context, {
+      ...options,
+      onPayload(payload, m) {
+        const params = payload as Record<string, unknown>;
+        delete params.max_tokens;
+        delete params.max_completion_tokens;
+        return options?.onPayload?.(params, m);
+      },
+    });
+  };
+  return { ...impl, streamSimple };
 }
 
 export function compatProvider(p: Extract<Preset, { kind: 'compat' }>) {
@@ -285,7 +316,7 @@ export function compatProvider(p: Extract<Preset, { kind: 'compat' }>) {
     id: p.id, name: p.name, baseUrl: p.baseUrl,
     auth: envKeyAuth(`${p.name} API key`, p.id),
     models: p.models.map((id) => compatModel(p.id, p.baseUrl, 'openai', id, undefined, p.prices[id])),
-    api: openAICompletionsApi(),
+    api: compatApi('openai'),
   });
 }
 
@@ -293,17 +324,9 @@ export function customProvider(c: CustomProvider) {
   return createProvider({
     id: c.id, name: c.name, baseUrl: c.baseUrl,
     auth: envKeyAuth(`${c.name} API key`, c.id),
-    models: c.models.map((id) => compatModel(c.id, c.baseUrl, c.api, id)),
-    api: c.api === 'anthropic' ? anthropicMessagesApi() : openAICompletionsApi(),
+    models: c.models.map((id) => compatModel(c.id, c.baseUrl, c.api, id, {
+      ...c.manualLimits?.[id], ...c.limits?.[id],
+    })),
+    api: compatApi(c.api),
   });
-}
-
-/** 向 OpenAI / Anthropic 兼容接口要模型列表 */
-export async function fetchModelIds(baseUrl: string, api: 'openai' | 'anthropic', key: string, signal?: AbortSignal): Promise<string[]> {
-  const url = `${baseUrl.replace(/\/+$/, '')}/models`;
-  const headers: Record<string, string> = api === 'anthropic' ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' } : { authorization: `Bearer ${key}` };
-  const res = await fetch(url, { headers, signal: signal ?? AbortSignal.timeout(10_000) });
-  if (!res.ok) throw new Error(`获取模型列表失败（HTTP ${res.status}）`);
-  const body = (await res.json()) as { data?: { id: string }[] };
-  return (body.data ?? []).map((m) => m.id).filter(Boolean).sort();
 }

@@ -23,7 +23,7 @@ export type PromptOptions = {
   /** 群聊成员背后的对话：「群聊」一节（成员名单和规矩），见 group/groups.ts */
   group?: string;
   /** 这个对话连着的服务器；missing 表示服务器已经从 Kaze 里删掉了 */
-  server?: { name: string; address: string; env: 'prod' | 'test'; missing?: boolean };
+  server?: { name: string; address: string; env: 'prod' | 'test'; perm?: 'read' | 'ask' | 'auto'; missing?: boolean };
   /** 用户加进 Kaze 的服务器（普通/项目对话里可按名字指定操作） */
   servers?: { name: string; address: string; env: 'prod' | 'test'; perm: 'read' | 'ask' | 'auto' }[];
   /** 用户加进 Kaze 的数据库（每个对话都能用名字指定） */
@@ -37,7 +37,8 @@ export type PromptOptions = {
   /** 单聊「规划模式（Plan Mode）」：只读调研 + ask_user 澄清歧义 + 输出可执行方案，等用户切换执行后再动手 */
   planMode?: boolean;
   restricted?: boolean;
-  remoteReadOnly?: boolean;
+  serverReadOnly?: boolean;
+  databaseReadOnly?: boolean;
   answerOnly?: boolean;
   resourceLookup?: boolean;
   needsTarget?: boolean;
@@ -134,7 +135,7 @@ export function buildSystemPrompt(o: PromptOptions = { vaultConnected: false, we
       ? '- 可以只读查看用户的电脑：找文件、看文件，不能修改文件或执行命令（见「用户的电脑」）。'
       : '- 可以直接用用户的电脑：找文件、看文件、改文件、执行命令（见「用户的电脑」）。');
   }
-  if (o.server && !o.server.missing) can.push(`- 这个对话连着服务器「${o.server.name}」，可以在上面查问题、执行命令、改文件（见「服务器」）。`);
+  if (o.server && !o.server.missing) can.push(`- 这个对话连着服务器「${o.server.name}」，按「服务器」一节的权限操作。`);
   else if (o.servers?.length) can.push(`- 可以操作用户加进 Kaze 的服务器：${o.servers.map((s) => `「${s.name}」`).join('、')}（见「服务器」）。`);
   if (o.dbBound === 'ok' && o.databases?.length) can.push(`- 这个对话绑定了 ${DB_LABEL[o.databases[0].kind]} 连接「${o.databases[0].name}」。`);
   else if (o.databases?.length) can.push(`- 可以操作用户保存的连接：${o.databases.map((d) => `「${d.name}」（${DB_LABEL[d.kind]}）`).join('、')}。`);
@@ -220,7 +221,11 @@ function appendResourceSections(parts: string[], o: PromptOptions, ro: boolean) 
   } else if (o.hasSavedResources && !o.server && !o.servers?.length && !o.databases?.length) {
     parts.push('## 已保存的服务器与数据库\n用户已在 Kaze 中保存了服务器或数据库连接：可先用 list_resources / find_resource 查看名称和类型，需要访问时直接使用内置的 db_schema / db_query / redis_* / kafka_* / server_* 工具（本轮未点名时会先请用户确认），不要通过本机命令或配置文件查找 .pgpass、密码或连接串。');
   }
-  if (o.remoteReadOnly && (o.server || o.servers?.length || o.databases?.length)) parts.push('本轮服务器和数据库仅允许只读操作。');
+  if (o.server || o.servers?.length) {
+    parts.push((o.serverReadOnly ?? ro) ? '本轮服务器仅允许只读操作。'
+      : '遵守用户明确提出的服务器操作限制。查询任务按所选服务器权限使用必要的诊断命令，不擅自改变服务器状态。');
+  }
+  if ((ro || o.databaseReadOnly) && o.databases?.length) parts.push('本轮数据库仅允许只读操作。');
 }
 
 function computerSection(c: NonNullable<PromptOptions['computer']>, readOnly = false): string {
@@ -245,7 +250,7 @@ function computerSection(c: NonNullable<PromptOptions['computer']>, readOnly = f
   );
 }
 
-const DB_PERM = { read: '只看', ask: '每步问我', auto: '替我审批' } as const;
+const PERM = { read: '只看', ask: '每步问我', auto: '替我审批' } as const;
 
 function serviceSection(list: NonNullable<PromptOptions['databases']>, bound: boolean): string {
   const lines = list.map((d) => `- 「${d.name}」 · ${DB_LABEL[d.kind]} · ${d.env === 'prod' ? '生产' : '测试'} · ${d.perm === 'read' ? '只看' : '写入需确认'}`);
@@ -260,7 +265,7 @@ function serviceSection(list: NonNullable<PromptOptions['databases']>, bound: bo
 }
 
 function databaseSection(list: NonNullable<PromptOptions['databases']>, bound: boolean): string {
-  const line = (d: (typeof list)[number]) => `${d.kind === 'mysql' ? 'MySQL' : 'PostgreSQL'}${d.version ? ` ${d.version}` : ''}，${d.env === 'prod' ? '生产（线上在用）' : '测试'}，${DB_PERM[d.perm]}${d.database ? `，默认库 ${d.database}` : d.kind === 'mysql' ? '，没有默认库（表名前写库名）' : ''}`;
+  const line = (d: (typeof list)[number]) => `${d.kind === 'mysql' ? 'MySQL' : 'PostgreSQL'}${d.version ? ` ${d.version}` : ''}，${d.env === 'prod' ? '生产（线上在用）' : '测试'}，${PERM[d.perm]}${d.database ? `，默认库 ${d.database}` : d.kind === 'mysql' ? '，没有默认库（表名前写库名）' : ''}`;
   return (
     (bound
       ? `## 数据库\n这个对话连着数据库「${list[0].name}」（${line(list[0])}）。用户说的库、表、数据，指的都是这个；用 db_schema、db_query 时 database 可以不填。用户的电脑上的文件和命令在这个对话里用不了。`
@@ -310,7 +315,7 @@ function computerUseSection(readOnly = false): string {
 function serverSection(s: NonNullable<PromptOptions['server']>, localTools: boolean): string {
   if (s.missing) return `## 服务器\n这个对话原本连着服务器「${s.name}」，但它已经从 Kaze 里删掉了，现在不能操作。用户要操作服务器时，请用户在「服务器」里重新添加，再开一个新对话。`;
   return (
-    `## 服务器\n这个对话连着服务器「${s.name}」（${s.address}，${s.env === 'prod' ? '生产服务器，线上在用，出错会影响真实用户' : '测试服务器'}）。\n` +
+    `## 服务器\n这个对话连着服务器「${s.name}」（${s.address}，${s.env === 'prod' ? '生产服务器，线上在用，出错会影响真实用户' : '测试服务器'}${s.perm ? '，当前权限为「' + PERM[s.perm] + '」' : ''}）。\n` +
     '- 服务器上的命令用 server_run，读文件用 server_read_file，改文件用 server_edit_file 或 server_write_file。\n' +
     (localTools
       ? '- 本机命令用 run_command，本机文件用 list_files / find_files / read_file / edit_file / write_file。用户需要在本机准备文件，再放到服务器时，先用本机工具生成并核对文件路径，再用 server_upload 上传，需要在服务器处理时接着用 server_run。汇报和审批理由里写明是本机还是服务器上的操作。\n'
@@ -328,7 +333,7 @@ function serverSection(s: NonNullable<PromptOptions['server']>, localTools: bool
 }
 
 function multiServerSection(list: NonNullable<PromptOptions['servers']>): string {
-  const line = (s: (typeof list)[number]) => `${s.address}，${s.env === 'prod' ? '生产（线上在用）' : '测试'}，${DB_PERM[s.perm]}`;
+  const line = (s: (typeof list)[number]) => `${s.address}，${s.env === 'prod' ? '生产（线上在用）' : '测试'}，${PERM[s.perm]}`;
   return (
     '## 服务器\n用户在 Kaze 里加了这些服务器，调用 server_run / server_read_file / server_edit_file / server_write_file / server_upload / server_download 时用 server 参数填对应服务器的名字：\n' +
     list.map((s) => `- 「${s.name}」${line(s)}`).join('\n') +

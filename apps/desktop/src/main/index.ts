@@ -48,7 +48,7 @@ const THEMES = {
   celadon: { light: ['#eef2ee', '#2c3833'], dark: ['#161c1a', '#e0e8e3'] },
   indigo: { light: ['#eff1f6', '#282d3c'], dark: ['#15182a', '#e1e4f0'] },
   ink: { light: ['#f4f4f2', '#242424'], dark: ['#141414', '#e8e8e5'] },
-  sora: { light: ['#a6d8ff', '#2a2c55'], dark: ['#0b0c29', '#eceeff'] },
+  sora: { light: ['#f0f6fc', '#1c2c42'], dark: ['#0c1322', '#eaf2ff'] },
   prism: { light: ['#f4f7fb', '#1d2536'], dark: ['#0e0e11', '#edeef5'] },
 } as const;
 const uiFile = join(kazeDir, 'ui.json');

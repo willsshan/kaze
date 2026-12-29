@@ -434,6 +434,19 @@
 
   /* 输入框与底部控件 */
   & .composer-wrap { padding-top: 40px; }
+  & .composer-wrap:has(.next-steps) { padding-top: 10px; }
+  & .next-steps { padding-right: 92px; margin-bottom: 10px; }
+  & .next-step-item {
+    background: var(--prism-pane);
+    border-color: var(--border);
+    box-shadow: inset 0 1px var(--prism-edge), 0 2px 8px color-mix(in srgb, var(--shade) 5%, transparent);
+    transition: transform .26s var(--prism-spring), border-color .18s, background-color .18s, box-shadow .18s;
+  }
+  & .next-step-item:hover, & .next-step-item:focus-within {
+    border-color: color-mix(in srgb, var(--mark-b) 55%, var(--border-strong));
+    background: linear-gradient(120deg, var(--accent-soft), transparent 72%), var(--prism-pane);
+    box-shadow: inset 0 1px var(--prism-edge), 0 4px 14px -4px var(--prism-glow);
+  }
   & .composer {
     border-radius: 21px;
     box-shadow: inset 0 1px var(--prism-edge), var(--shadow), 0 5px 22px -5px var(--prism-glow);
@@ -1228,7 +1241,7 @@
 
 :root[data-theme="prism"]:not([data-motion="high"]) .mp-fill::after { animation: none; }
 :root[data-theme="prism"][data-motion="low"] {
-  & :is(.suggestion, .welcome-title, .welcome-sub, .memory-toggle, .mp-pop, .mp-pop *, .mp-pill *, .agent-row, .user-row, .quick, .prism-liquid, .rail-nav, .new-chat, .new-folder, .send, .composer, .btn-primary, .btn-outline, .theme-card, .prov-card, .sb-card) {
+  & :is(.suggestion, .next-step-item, .welcome-title, .welcome-sub, .memory-toggle, .mp-pop, .mp-pop *, .mp-pill *, .agent-row, .user-row, .quick, .prism-liquid, .rail-nav, .new-chat, .new-folder, .send, .composer, .btn-primary, .btn-outline, .theme-card, .prov-card, .sb-card) {
     animation: none; transition: none;
   }
   & .prism-cat, & .prism-cat * { animation: none !important; transition: none !important; }

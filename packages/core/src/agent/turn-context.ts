@@ -24,8 +24,12 @@ export type TurnContext = {
   /** 用户明确说「不要执行任何命令」时禁止 shell，仍保留文件读写。 */
   noShell: boolean;
   skipMemory: boolean;
+  /** 本机工具和数据库的只读限制。 */
   readOnly: boolean;
-  remoteReadOnly: boolean;
+  /** 服务器的额外限制只来自只读任务或独立审核核实的用户指令，不从查询措辞推断。 */
+  serverReadOnly: boolean;
+  /** 仅用于 SQL、Redis 和 Kafka 连接的查询保护，不参与服务器审批。 */
+  databaseReadOnly: boolean;
   browser: boolean;
   computer: boolean;
   gitPush: boolean;
@@ -135,7 +139,7 @@ export function createTurn(request: string, source: ResourceSource, previous?: T
     ? emptyScope() : resourceScope({ ...input, text: instruction }, source, follow?.scope);
   const edits = follow?.edits ?? editScope(instruction);
   const readOnly = !!follow?.readOnly || wantsReadOnly(git.remaining, edits);
-  const remoteWrite = /修改|更改|改动|改一下|改成|写入|设为|更新|删除|清理|重启|启动|停止|关闭|部署|发布|上传|下载|安装|迁移|执行|运行|修复|解决|恢复|创建|新建|建表|插入|新增|同步|备份|\b(?:restart|deploy|upload|download|update|delete|insert|write|run|fix|alter|create|drop)\b/i;
+  const databaseWrite = /修改|更改|改动|改一下|改成|写入|设为|更新|删除|清理|重启|启动|停止|关闭|部署|发布|上传|下载|安装|迁移|执行|运行|修复|解决|恢复|创建|新建|建表|插入|新增|同步|备份|\b(?:restart|deploy|upload|download|update|delete|insert|write|run|fix|alter|create|drop)\b/i;
   const uiFollow = !input.servers.length && !input.databases.length && /^(?:再|然后|继续)?(?:点击|点一下|滚动|切换标签|切换窗口|往下翻|输入|双击|选择|按下)/.test(text);
   const goal = addressReply ? previous!.request + '\n' + text : follow?.request ?? text;
   return {
@@ -164,7 +168,8 @@ export function createTurn(request: string, source: ResourceSource, previous?: T
     reviewed: new Map(),
     browser: !noExecute && !standaloneGit && !addressOnly && (follow?.browser ?? (wantsBrowser(instruction, gitPush) || uiFollow && !!previous?.browser)),
     computer: !noExecute && !standaloneGit && (follow?.computer ?? (wantsDesktop(instruction) || uiFollow && !!previous?.computer)),
-    remoteReadOnly: readOnly || (follow?.remoteReadOnly ?? !remoteWrite.test(instruction)),
+    serverReadOnly: !!follow?.serverReadOnly,
+    databaseReadOnly: follow?.databaseReadOnly ?? !databaseWrite.test(instruction),
     allowed: new Set(),
     visited: new Set(),
     metrics: newMetrics(),

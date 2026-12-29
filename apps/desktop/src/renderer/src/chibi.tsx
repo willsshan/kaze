@@ -6,11 +6,11 @@ export type ChibiState = 'idle' | 'think' | 'work' | 'talk' | 'happy' | 'oops';
 export type ChibiAgent = Pick<Agent, 'name' | 'avatar' | 'color'>;
 
 const palettes = [
-  ['#9ccbff', '#a796ff', '#4f7bff', '#9ad8ff', '#ff6fa8'],
-  ['#ffc0d3', '#ff7fae', '#b45cff', '#ffa3d1', '#ffbf3c'],
-  ['#5a5f92', '#2d3060', '#22c79c', '#9bffe9', '#4ea5ff'],
-  ['#ffd27a', '#ff9a5a', '#ff6a5a', '#ffc08a', '#22c79c'],
-  ['#b8e9d9', '#70bfba', '#6575db', '#b7ccff', '#bc8bfa'],
+  ['#84caff', '#6f94ff', '#2c7de8', '#8fd8ff', '#f285a8'],
+  ['#ffc6d8', '#f28bb0', '#8f68f5', '#b8d4ff', '#f5b84c'],
+  ['#6176a8', '#334470', '#1fb896', '#98f5e1', '#54a9ff'],
+  ['#ffd485', '#f29a63', '#e56c64', '#ffc594', '#22b89a'],
+  ['#a9e3d5', '#64b8b5', '#4f7be0', '#b2d2ff', '#a88cf2'],
 ];
 
 export function turnFace(turn?: Turn): ChibiState {

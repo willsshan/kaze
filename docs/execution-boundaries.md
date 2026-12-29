@@ -7,6 +7,12 @@
 3. 远端资源（服务器与数据库）按「显式授权 / 显式隔离 / 确认访问」三层控制：本轮点名或续做历史用户消息中明确用过的目标直接进入范围；显式绑定、点名其他目标、明确排除或纯清单查询时拦截越界目标；若用户问及数据库/服务器但未点名具体连接，工具仍可发现，调用前弹出一次确认卡片，避免死锁或迫使模型改用本机命令查凭据。
 4. 明确越界直接拦截。MCP、跨站访问、界面操作、远端写入等需要额外判断的调用交给独立的 kaze-small 审核。审核只接收当前目标（续做时自动补全最近一条用户原话目标）、必要目标和经裁剪脱敏的动作摘要。审核失败或结论不明确时请求人工确认。人工确认只用于本次操作，原工具权限、红线和审批仍然生效。无人值守任务不调用审核模型，使用任务授权单和工具原有的无人值守限制。
 
+### 服务器权限
+
+绑定服务器的对话优先使用对话里的服务器权限，未单独设置时沿用该服务器的权限。生产服务器、规划模式、只读子任务和红线操作仍受原有约束。数据库、Redis 和 Kafka 的查询限制不影响服务器。
+
+服务器权限不根据用户是否说了“执行”“修改”等词切换。可确认只读的命令直接运行。Python 诊断脚本等无法静态确认只读的操作进入独立审核。审核会结合用户原话和实际操作判断，只有明确禁止本次任务改动且审核引用了用户指令原文时，才给本次服务器任务加上只读限制。“继续”会保留该限制，重建会话后会用原始要求重新审核。审核不确定时由用户确认，上传使用原有的文件确认卡。要始终禁止服务器写入，可直接将服务器或当前对话设为「只看」。
+
 ### 项目单聊的进度恢复与分派
 
 无未完成本地进度快照时，不额外发起项目分类请求，直接沿用当前会话模式允许的工具，并从历史用户消息衔接最近的目标与显式指定过的资源。仅在存在未完成本地进度快照且用户输入非快捷“继续”时，才调用一次当前会话模型判断是 `resume`（恢复进度背景与原文件范围）、`cancel`（清空旧进度）还是新任务。分类超时、失败或不确定时保留原进度且不锁死会话工具。
@@ -74,6 +80,7 @@
 
 ~~~sh
 npm test -- packages/core/test/turn-boundary.test.ts packages/core/test/execution-guard.test.ts packages/core/test/git-tools.test.ts packages/core/test/forge-pr-ci.test.ts apps/desktop/test/pr-cache.test.ts
+npm test -- packages/core/test/server-permissions.test.ts packages/core/test/reviewer.test.ts packages/core/test/ssh-tools.test.ts packages/core/test/ssh-policy.test.ts
 npm test -- packages/core/test/memory.test.ts packages/core/test/store.test.ts apps/desktop/test/behavior.test.tsx
 npm run typecheck
 npm run typecheck -w @kaze/desktop

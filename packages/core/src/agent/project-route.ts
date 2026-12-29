@@ -113,7 +113,10 @@ export async function dispatchTurn(
   }
 
   if (intent === 'resume') {
-    if (pending.version === 2 && pending.mode === 'inspect') policy.readOnly = true;
+    if (pending.version === 2 && pending.mode === 'inspect') {
+      policy.readOnly = true;
+      policy.serverReadOnly = true;
+    }
     policy.edits ??= editScope(pending.goal);
     policy.skipMemory = true;
     return { policy, intent, saved: pending, clarification };

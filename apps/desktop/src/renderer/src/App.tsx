@@ -15,7 +15,8 @@ import { SearchPanel, paintHighlights, type SearchTarget } from './search.tsx';
 import { NoteDialog } from './note.tsx';
 import { isMac, mod, modDown } from './platform.ts';
 import { UpdateCard, UpdateDialog, useUpdate } from './update.tsx';
-import { clearRequest, endTurnStream, getLive, liveSetters, retainLive, updateLive, updateTurnContent, useLive, useLiveStatus, type Turn } from './live.ts';
+import { clearRequest, clearSuggestions, endTurnStream, getLive, liveSetters, retainLive, setSuggestions, updateLive, updateTurnContent, useLive, useLiveStatus, useSuggestions, type Turn } from './live.ts';
+import { NextSteps } from './next-steps.tsx';
 import { CopyButton, RefChips, RenameInput, ResourceChips, loadDraft, loadSent, rememberSent, saveDraft, splitAttachments, withAttachments, type ResourceRef } from './bits.tsx';
 import { ApprovalPicker, ChangesDialog, DiffDialog, folderName } from './workspace.tsx';
 import { AssistantContent } from './turn-content.tsx';
@@ -1024,6 +1025,23 @@ function Chat({ active, fromBoard, onBoard, sessionId, agent, group, agents = []
   }, [prism, busy, error, lastFailed, lastStopped, latestTurn?.text, sessionId]);
   const { setTurns, setBusy, setError, setApproval, setQuestion, setNextUp } = useMemo(() => liveSetters(sessionId), [sessionId]);
   useEffect(() => retainLive(sessionId), [sessionId]);
+  const nextSuggestions = useSuggestions(sessionId);
+  const suggestAbort = useRef<AbortController | null>(null);
+  const fetchSuggestions = useCallback(() => {
+    suggestAbort.current?.abort();
+    const ctrl = new AbortController();
+    suggestAbort.current = ctrl;
+    void api.suggestions(sessionId, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted && !getLive(sessionId).busy) setSuggestions(sessionId, res.suggestions);
+      })
+      .catch(() => {});
+  }, [sessionId]);
+  const cancelSuggestions = useCallback(() => {
+    suggestAbort.current?.abort();
+    suggestAbort.current = null;
+    clearSuggestions(sessionId);
+  }, [sessionId]);
   // 草稿：从上次没发出去的接着写（Chat 按对话 key，换对话会重新挂载）
   const [input, setInput] = useState(() => loadDraft(sessionId).text);
   /** 输入框「+」引用的文件 */
@@ -1168,7 +1186,7 @@ function Chat({ active, fromBoard, onBoard, sessionId, agent, group, agents = []
         if (disposed) return;
         setExternal(turn);
         if (turn) timer = setTimeout(check, 2500);
-        else if (watching) await load();
+        else if (watching) { await load(); fetchSuggestions(); }
         watching = !!turn;
       } catch {
         // 本地服务短暂断开后仍需重新确认任务是否结束，避免输入框一直锁定。
@@ -1227,6 +1245,7 @@ function Chat({ active, fromBoard, onBoard, sessionId, agent, group, agents = []
   };
   const rewindTo = async (seq: number) => {
     if (!confirm('回退到这一步提问之前？\n\n这一步及之后的对话消息会移除，Kaze 在这期间修改/新建/删除的文件会自动逆序恢复，你的原话会填回输入框。')) return;
+    cancelSuggestions();
     try {
       const r = await api.rewindSession(sessionId, seq);
       const restored = splitAttachments(r.restoredText);
@@ -1454,14 +1473,17 @@ function Chat({ active, fromBoard, onBoard, sessionId, agent, group, agents = []
   /** 每次开始说话加一，晚到的重新加载不会盖掉新的一轮 */
   const runRef = useRef(0);
   const stream = async (start: () => { done: Promise<void>; abort: () => void }) => {
-    runRef.current++;
+    const run = ++runRef.current;
+    cancelSuggestions();
     setError(null);
     setBusy(true);
+    let streamFailed = false;
     const { done, abort } = start();
     updateLive(sessionId, { abort });
     try {
       await done;
     } catch (e) {
+      streamFailed = true;
       if ((e as Error).name !== 'AbortError') setError(String(e));
     } finally {
       setBusy(false);
@@ -1476,8 +1498,13 @@ function Chat({ active, fromBoard, onBoard, sessionId, agent, group, agents = []
       if (group) {
         loadChanges();
         // 群聊被停止时，后台随后会记一行「已停止…」，这边已经断开收不到：稍等一下按后台记下的重新显示
-        const run = ++runRef.current;
-        setTimeout(() => { if (runRef.current === run) void api.messages(sessionId).then(setTurns).catch(() => {}); }, 800);
+        const reloadRun = ++runRef.current;
+        setTimeout(() => { if (runRef.current === reloadRun) void api.messages(sessionId).then(setTurns).catch(() => {}); }, 800);
+      }
+      if (!streamFailed && !getLive(sessionId).error && (group || runRef.current === run)) {
+        const last = getLive(sessionId).turns.at(-1);
+        const waitingRelay = last?.kind === 'cap' && !last.done;
+        if (!waitingRelay) fetchSuggestions();
       }
       onTurnDone();
     }
@@ -1552,6 +1579,7 @@ function Chat({ active, fromBoard, onBoard, sessionId, agent, group, agents = []
         await send(text);
         return;
       }
+      cancelSuggestions();
       if (text) rememberSent(text);
       if (clearComposer) {
         setInput('');
@@ -1833,6 +1861,21 @@ function Chat({ active, fromBoard, onBoard, sessionId, agent, group, agents = []
         )}
         {group && <div className="to-hint">{mentionHint(input, group, members)}</div>}
         {!group && steerHint && <div className="to-hint steer-hint">{steerHint}</div>}
+        {!busy && !external && !approval && !question && turns.length > 0 && nextSuggestions.length > 0 && (
+          <NextSteps
+            items={nextSuggestions}
+            onSend={(text) => { cancelSuggestions(); void send(text); }}
+            onFill={(text) => {
+              history.current = null;
+              setInput(text);
+              requestAnimationFrame(() => {
+                const ta = inputRef.current;
+                if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+              });
+            }}
+            onDismiss={cancelSuggestions}
+          />
+        )}
         {group ? mention.popup : fileMention.popup}
         <div
           className={`composer ${dragging ? 'dropping' : ''}`}

@@ -59,7 +59,7 @@ import { createTurn, isContinuation, type TurnContext } from './turn-context.ts'
 import { gitTools } from '../workspace/git-tools.ts';
 import { ToolRegistry, toolSearch } from './tool-registry.ts';
 import { callKey, LoopGuard } from './loop-guard.ts';
-import { available, checkCall, needsActionReview, PLAN_MODE_TOOLS, READ_ONLY_TOOLS, resolveUnscopedTarget, turnTools } from './tool-policy.ts';
+import { available, checkCall, needsActionReview, PLAN_MODE_TOOLS, READ_ONLY_TOOLS, resolveUnscopedTarget, serverToolAllowed, turnTools } from './tool-policy.ts';
 import { dbTargets, resourceTools, target } from './resource-scope.ts';
 import { pruneOldComputerScreenshots } from '../computer/prune.ts';
 import { canSeeImages, imageHash, imagesOf, type Vision } from '../vision/vision.ts';
@@ -289,7 +289,12 @@ export class Runtime {
     const session = this.store.getSession(sessionId);
     const planMode = !readOnly && !session?.parentId && session?.interactionMode === 'plan';
     const existing = this.live.get(sessionId);
-    if (existing && existing.readOnly === readOnly && existing.planMode === planMode) return existing;
+    if (existing && existing.readOnly === readOnly && existing.planMode === planMode) {
+      // 保存模型参数时正在输出的会话会跳过 invalidate，下一轮再取同一模型的新配置。
+      const state = existing.agent.state;
+      if (!existing.turn && !state.isStreaming) state.model = this.gateway.resolveRef(`${state.model.provider}/${state.model.id}`);
+      return existing;
+    }
     const stored = this.store.loadMessages(sessionId);
     // 库里第一条系统消息是旧版本的提示词和工具清单，每次加载都换成当前的，
     // 这样能力变化后老对话也能用上；同一版本下内容不变，不影响缓存命中。
@@ -609,6 +614,7 @@ export class Runtime {
         live.unattended || session?.parentId ? [] : live.agent.state.messages,
       );
       if (signal.aborted) return;
+      policy.serverReadOnly ||= readOnly || planMode;
       live.policy = policy;
       live.autoAllowed.clear();
       const visible = turnTools(activeTools, policy, !!workspace && !workspace.computer, computerReadOnly);
@@ -622,7 +628,8 @@ export class Runtime {
       const prompt = buildSystemPrompt({
         ...options,
         restricted: !!policy.edits || policy.attachmentOnly || !!policy.formatPath || policy.standaloneGit,
-        remoteReadOnly: policy.remoteReadOnly,
+        serverReadOnly: policy.serverReadOnly,
+        databaseReadOnly: policy.databaseReadOnly,
         answerOnly: policy.noExecute,
         resourceLookup: lookup,
         needsTarget: requested && !lookup && !servers.length && !databases.length && (explicitServerFilter || explicitDbFilter),
@@ -775,21 +782,25 @@ export class Runtime {
       }
       const targets = name.startsWith('server_') ? policy.scope.servers
         : /^(db|redis|kafka)_/.test(name) ? dbTargets(policy.scope, name) : [];
-      const request = policy.request + (targets.length ? '\n本轮指定目标：' + targets.map((t) => t.name).join('、') : '');
       const reviewStart = performance.now();
-      const v = await reviewAction(this.gateway, request, action, sessionId, signal);
+      const v = await reviewAction(this.gateway, policy.request, action, sessionId, signal, targets.length ? targets.map(t => t.name) : undefined);
       policy.metrics.reviews++;
       policy.metrics.reviewMs += Math.round(performance.now() - reviewStart);
       if (v.decision === 'ask') policy.metrics.asked++;
       if (v.decision === 'deny') policy.metrics.denied++;
       if (signal?.aborted || live.steering || policy !== live.policy || guard.stop || policy.denied)
         return { block: true, reason: '本轮操作已取消。' };
+      if (v.serverReadOnly) {
+        policy.serverReadOnly = true;
+        registry?.restrict(tool => serverToolAllowed(policy, tool));
+      }
       if (v.decision === 'deny') {
-        const denial = '独立审核拒绝：' + v.why;
+        const denial = v.serverReadOnly ? v.why : '独立审核拒绝：' + v.why;
         policy.reviewed.set(key, denial);
         return guard.reject(denial);
       }
-      if (v.decision === 'ask' && !await askApproval({
+      // 上传工具在传输前必定单次展示本机文件、大小、目标和覆盖情况，直接使用该确认卡。
+      if (v.decision === 'ask' && name !== 'server_upload' && !await askApproval({
         kind: 'command', once: 'review', prefix: name, command: action, cwd: '.', reason: '确认本次工具调用符合你的要求', why: v.why,
       }, signal)) return { block: true, reason: '未获授权。' };
       // 人工确认仅限本次。界面操作的目标可能变化，不复用审核结果。
@@ -1382,16 +1393,15 @@ export class Runtime {
   private async summarize(sessionId: string, live: Live, prefix: AgentMessage[], signal?: AbortSignal): Promise<string> {
     const { agent } = live;
     const model = agent.state.model;
-    const window = model.contextWindow || 128_000;
+    const window = model.contextWindow || Infinity;
     const ask = (content: string): AgentMessage => ({ role: 'user', content, timestamp: Date.now() });
-    const fits = estimateTokens(agent.state.systemPrompt) + estimateMessages(prefix) + 40_000 < window * 0.9;
+    const fits = estimateTokens(agent.state.systemPrompt) + estimateMessages(prefix) < window * 0.8;
     const messages = fits ? [...prefix, ask(SUMMARY_REQUEST)] : [ask(`${renderForSummary(prefix.slice(1), Math.round(window * 0.8))}\n\n${SUMMARY_REQUEST}`)];
     const context = { messages: await agent.convertToLlm(messages) };
     const opts = {
       apiKey: this.gateway.apiKey(model.provider), signal, sessionId,
       // 思考强度和对话一样：DeepSeek 关掉思考时不带以前的推理，前缀就对不上了
       reasoning: agent.state.thinkingLevel === 'off' ? undefined : agent.state.thinkingLevel,
-      maxTokens: Math.min(model.maxTokens || 32_000, 32_000),
     };
     const said = (m: AssistantMessage) => m.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('').trim();
     let res = await this.gateway.models.completeSimple(model, context, opts);

@@ -25,7 +25,7 @@ export function fixture(bound?: string, workspace: string | null = null, withMem
   const servers = {
     directory: () => hosts.map(({ id, name }) => ({ id, name })),
     list: () => hosts, get: (id: string) => hosts.find((s) => s.id === id), find: (name: string) => hosts.find((s) => s.name === name),
-    log() {}, touch() {}, release() {},
+    log() {}, touch() {}, lock: () => null, release() {},
   };
   const databases = new Databases(store.db);
   for (const name of ['订单库', '用户库', '缓存一', '缓存二', '队列一', '队列二']) {
@@ -37,7 +37,7 @@ export function fixture(bound?: string, workspace: string | null = null, withMem
   const replies: ReturnType<typeof call>[][] = [];
   const model = { api: 'openai-completions', provider: 'mock', id: 'mock', input: ['text'], contextWindow: 128000, maxTokens: 4096 };
   const beforeReply = vi.fn();
-  const review = vi.fn(async () => ({ stopReason: 'stop', content: [{ type: 'text', text: '{"decision":"allow","why":"本轮需要"}' }] }));
+  const review = vi.fn(async () => ({ stopReason: 'stop', content: [{ type: 'text', text: '{"decision":"allow","why":"本轮需要","readOnly":null}' }] }));
   const route = vi.fn(async (_request: string): Promise<Intent | undefined> => 'other');
   const gateway = {
     resolve: () => model, models: {
@@ -80,7 +80,7 @@ export function fixture(bound?: string, workspace: string | null = null, withMem
       agentTools: () => [{ name: 'mcp__fixture__test', description: '查询当前项目关联的工单', parameters: Type.Object({}),
         execute: async () => { hits.push('mcp'); return { content: [], details: null }; } }] },
     notes: withMemory ? { vault: { root: '/fixture' } } : {}, journal: {}, memory,
-    approvals: { request: approval },
+    approvals: { request: approval, isRemembered: () => false },
     ssh: { exec: async ({ name }: { name: string }) => { hits.push(name); return { exitCode: 0, status: 'done', durationMs: 1, output: 'mock' }; } },
     dbClients: { use: async ({ name }: { name: string }, run: (client: unknown) => unknown) => {
       hits.push(name);

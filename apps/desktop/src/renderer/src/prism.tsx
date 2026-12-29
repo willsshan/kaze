@@ -243,18 +243,19 @@ export function PrismCat({ state, label }: { state: CatState; label?: string }) 
   );
 }
 
-export function PrismVial({ model, used }: { model?: Pick<ModelInfo, 'contextWindow' | 'name'>; used?: number }) {
+export function PrismVial({ model, used }: { model?: Pick<ModelInfo, 'contextWindow' | 'maxTokens' | 'name'>; used?: number }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const panelId = useId();
   usePopover(open, ref, '.prism-details', () => setOpen(false));
-  if (!model || !(model.contextWindow > 0)) return null;
-  const ratio = used ? used / model.contextWindow : 0;
-  const label = !used ? '—' : ratio < .01 ? '<1%' : `${Math.round(ratio * 100)}%`;
+  if (!model) return null;
+  const known = model.contextWindow > 0;
+  const ratio = known && used ? used / model.contextWindow : 0;
+  const label = !known || !used ? '—' : ratio < .01 ? '<1%' : `${Math.round(ratio * 100)}%`;
   return (
     <div ref={ref} className="prism-meter">
       <button type="button" className="prism-trigger" aria-expanded={open} aria-controls={open ? panelId : undefined}
-        aria-label={`上下文占用，${used ? label : '暂无数据'}，查看详情`} onClick={() => setOpen(!open)}>
+        aria-label={`上下文占用，${!known ? '窗口未知' : used ? label : '暂无数据'}，查看详情`} onClick={() => setOpen(!open)}>
         <span className="prism-vial" aria-hidden="true">
           <span className="prism-liquid" data-full={ratio >= .85} style={{ width: `${Math.min(1, ratio) * 100}%` }} />
         </span>
@@ -263,8 +264,10 @@ export function PrismVial({ model, used }: { model?: Pick<ModelInfo, 'contextWin
       {open && <section className="prism-details" id={panelId} aria-label="上下文占用">
         <strong>上下文占用</strong>
         <div>最近一次调用<b>{used ? used.toLocaleString() : '暂无数据'}</b></div>
-        <div>当前模型窗口<b>{model.contextWindow.toLocaleString()}</b></div>
-        <small>按最近一次调用的输入、缓存和输出 token 合计，除以当前模型 {model.name} 的窗口大小。</small>
+        <div>当前模型窗口<b>{known ? model.contextWindow.toLocaleString() : '未获取'}</b></div>
+        <div>最大输出<b>{model.maxTokens ? model.maxTokens.toLocaleString() : '未获取'}</b></div>
+        {known && <small>按最近一次调用的输入、缓存和输出 token 合计，除以当前模型 {model.name} 的窗口大小。</small>}
+        {(!known || !model.maxTokens) && <small>可在「设置 → 模型服务」中为 {model.name} 补填缺少的参数。</small>}
       </section>}
     </div>
   );

@@ -22,9 +22,14 @@ export const COMPACT = {
  * 压完保留最近约四分之一的原文。DeepSeek（100 万）是 60 万压、留 15 万；128K 的模型约 7.7 万压。
  */
 export function compactLimits(model: { contextWindow: number; maxTokens: number }): { trigger: number; keep: number } {
-  const window = model.contextWindow || 128_000;
-  const room = Math.min(model.maxTokens || 32_000, 64_000) + 16_000;
-  const trigger = COMPACT.triggerTokens || Math.max(8_000, Math.round(Math.min(window * 0.6, window - room)));
+  // 未知窗口不猜容量。
+  const window = model.contextWindow;
+  if (!(window > 0) && !COMPACT.triggerTokens) return { trigger: Infinity, keep: Infinity };
+  // 有的目录把最大输出标为整个窗口。沿用压缩策略给回复和工具预留的空间，
+  // 仅用于决定何时压缩，不传给模型。实际输出由模型上限及当次剩余窗口决定。
+  const room = Math.min(model.maxTokens || 0, 64_000) + Math.min(window / 4, 16_000);
+  const threshold = Math.max(window / 4, Math.min(window * 0.6, window - room));
+  const trigger = COMPACT.triggerTokens || Math.max(1, Math.round(threshold));
   return { trigger, keep: COMPACT.keepTokens || Math.round(trigger / 4) };
 }
 
