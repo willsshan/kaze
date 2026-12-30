@@ -4,6 +4,7 @@ import { Quick } from './quick.tsx';
 import { initTheme } from './theme.tsx';
 import { SoraBackdrop } from './sora.tsx';
 import './styles.css';
+import './todos.css';
 import './sora.css';
 import './prism.css';
 

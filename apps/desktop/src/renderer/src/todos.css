@@ -1,0 +1,195 @@
+/* 待办与会话看板一样独占工作区，分组和清单单独滚动。 */
+.app.todos-open > .sidebar, .app.todos-open .sora-compact-toolbar { display: none; }
+.todos-page {
+  --todo-copy: color-mix(in srgb, var(--text) 32%, var(--muted));
+  --todo-tint: color-mix(in srgb, var(--card) 68%, transparent);
+  display: grid; grid-template-columns: clamp(195px, 19vw, 250px) minmax(0, 1fr);
+  flex: 1; min-height: 0; font-variant-numeric: tabular-nums;
+}
+.todos-page button:focus-visible, .todo-search:focus-within, .todo-opt:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.todos-page button:disabled { cursor: default; }
+.todos-page kbd { font: 11px system-ui; border: 1px solid var(--border-strong); border-radius: 5px; padding: 1px 5px; color: var(--muted); white-space: nowrap; }
+.todo-side {
+  min-height: 0; padding: 0 15px 14px; display: flex; flex-direction: column;
+  background: color-mix(in srgb, var(--surface) 60%, transparent); border-right: 1px solid var(--border);
+}
+.todo-side-head { padding: 37px 9px 19px; }
+.todo-side h1 { margin: 0; font: 700 23px/1.4 var(--serif); letter-spacing: .04em; }
+.todo-search, .todo-side-new {
+  margin: 0 1px 17px; padding: 7px 9px; display: flex; align-items: center; gap: 7px;
+  border-radius: 10px; border: 1px solid var(--border); background: var(--todo-tint); color: var(--muted);
+}
+.todo-side-new, .todo-search input { min-width: 0; font: inherit; font-size: 13px; color: var(--text); }
+.todo-search input { flex: 1; background: none; border: 0; outline: none; padding: 0; }
+.todo-search button { padding: 0; font-size: 18px; line-height: 17px; }
+.todo-nav { min-height: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
+.todo-side-item, .todo-journal {
+  flex: none; display: flex; gap: 11px; align-items: center; padding: 9px 11px; border-radius: 10px;
+  font-size: 14px; transition: background .15s, color .15s;
+}
+.todo-side-item:hover, .todo-journal:hover { background: var(--todo-tint); }
+.todo-side-item.on { color: var(--accent); font-weight: 600; background: var(--accent-soft); }
+.todo-side-item .tab-count { background: none; font-size: 12px; margin: 0; padding: 0 3px; }
+.todo-side-item.on .tab-count { color: inherit; }
+.todo-side-item.add, .todo-journal { font-size: 13px; color: var(--todo-copy); }
+.todo-side-item.add:hover, .todo-journal:hover { color: var(--accent); }
+.todo-side-name { flex: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.todo-side-icon { flex: none; }
+.todo-nav .todo-side-icon { color: var(--todo-copy); }
+.todo-side-item.on svg, .todo-nav [data-view=today] svg { color: var(--accent); }
+.todo-nav [data-view=important] svg { color: var(--warn); }
+.todo-nav [data-view=done] svg { color: var(--sage); }
+.todo-side-dot { width: 8px; height: 8px; margin: 0 4.5px; border-radius: 50%; flex: none; }
+.todo-side-label { margin: 15px 10px 4px; padding-top: 18px; border-top: 1px solid var(--border); color: var(--todo-copy); font-size: 12px; }
+.todo-side-new { margin: 2px 0; }
+.todo-journal { margin-top: 10px; }
+
+/* 标题、日期和进度 */
+.todo-main { overflow: auto; position: relative; }
+.todo-drag { height: 35px; }
+.todo-sheet { max-width: 1040px; margin: 0 auto; padding: 0 clamp(24px, 4vw, 64px) 40px; }
+.todo-heading, .todo-title, .todo-summary, .todo-progress { display: flex; align-items: center; gap: 12px; }
+.todo-heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 22px; }
+.todo-title { align-items: baseline; flex-wrap: wrap; gap: 4px 14px; overflow-wrap: anywhere; }
+.todo-title h2 { margin: 0; font: 700 29px/1.35 var(--serif); letter-spacing: .025em; }
+.todo-title span, .todo-summary { font-size: 13px; color: var(--todo-copy); }
+.todo-summary { margin-top: 6px; }
+.todo-summary span { color: var(--danger); }
+.todo-progress { gap: 9px; color: var(--todo-copy); font-size: 12px; border-radius: 10px; padding: 5px 8px; }
+.todo-progress:hover { background: var(--surface); }
+.todo-progress b { display: block; margin-top: 2px; font-size: 16px; color: var(--text); }
+.todo-calendar { margin: 0 0 18px; padding: 11px 14px 13px; border: 1px solid var(--border); border-radius: 16px; background: var(--todo-tint); }
+.todo-calendar-head, .todo-calendar-switch { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--todo-copy); }
+.todo-calendar-head strong { color: var(--text); min-width: 114px; font-size: 13px; text-align: center; font-weight: 600; }
+.todo-calendar-head button { display: flex; justify-content: center; align-items: center; height: 26px; padding: 0 8px; border-radius: 7px; }
+.todo-calendar-head button:hover, .todo-day:hover { color: var(--accent); background: var(--accent-soft); }
+.todo-next svg { transform: rotate(180deg); }
+.todo-calendar-switch { margin-left: auto; padding: 2px; background: color-mix(in srgb, var(--text) 5%, transparent); border-radius: 9px; }
+.todo-calendar-switch button { height: 24px; width: 37px; }
+.todo-calendar-switch [aria-pressed=true] { background: var(--card); color: var(--accent); box-shadow: 0 1px 3px var(--border); font-weight: 600; }
+.todo-days { margin-top: 9px; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; text-align: center; }
+.todo-days > span, .todo-day { font-size: 12px; color: var(--todo-copy); }
+.todo-day { align-items: center; display: flex; flex-direction: column; gap: 3px; padding: 7px 0; border-radius: 11px; }
+.todo-day > * { pointer-events: none; }
+.todo-day b { font: 600 18px/1.35 system-ui; color: var(--text); }
+.todo-day[aria-current=date] b { color: var(--accent); }
+.todo-day.other { opacity: .48; }
+.todo-day[aria-pressed=true] { color: var(--on-accent); background: var(--accent); }
+.todo-day[aria-pressed=true] b { color: inherit; }
+.todo-day.drop-into { color: var(--accent); outline: 2px dashed var(--accent); background: var(--accent-soft); }
+.todo-dots { height: 5px; display: flex; gap: 3px; color: var(--accent); }
+.todo-dots.late { color: var(--danger); }
+.todo-day[aria-pressed=true] .todo-dots { color: inherit; }
+.todo-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; }
+.todo-calendar.month .todo-day { padding: 4px 0; gap: 2px; }
+.todo-calendar.month .todo-day b { font-size: 14px; }
+
+.todo-group-menu { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.todo-group-menu input { font: inherit; font-size: 13px; padding: 4px 8px; border-radius: 7px; border: 1px solid var(--border-strong); background: var(--card); color: var(--text); }
+.todo-group-menu .muted.small { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.danger-link { color: var(--danger); }
+
+/* 新建和编辑 */
+.todo-composer { border-radius: 12px; border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); background: var(--card); box-shadow: var(--shadow); padding: 14px 16px; }
+.todo-editor { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.todo-editor-text { font: inherit; font-size: 14.5px; color: var(--text); background: transparent; border: none; outline: none; padding: 4px 2px; }
+.todo-editor-opts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.todo-editor-opts .chip-btn { padding: 3px 10px; font-size: 12px; }
+.todo-editor-opts .chip-btn svg { color: currentColor; }
+.todo-editor-opts .chip-btn:not(.on) svg { fill: none; }
+.todo-opt { font: inherit; font-size: 12px; color: var(--muted); background: var(--card); border: 1px solid var(--border-strong); border-radius: 999px; padding: 2px 8px; height: 29px; max-width: 100%; display: inline-flex; align-items: center; }
+.todo-opt input { font: inherit; color: inherit; background: transparent; border: none; outline: none; padding: 0; }
+.todo-opt.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: var(--accent-soft); }
+
+
+.todo-composer-closed { width: 100%; display: flex; align-items: center; padding: 13px 17px; gap: 10px; color: var(--todo-copy); border: 1px solid var(--border-strong); border-radius: 13px; background: var(--card); }
+.todo-composer-closed svg { color: var(--accent); }
+.todo-composer-closed kbd { margin-left: auto; }
+.todo-composer-closed:hover { color: var(--accent); border-color: var(--accent); }
+.todo-editor-bottom, .todo-weekdays, .todo-monthly, .todo-reschedule > div { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--todo-copy); }
+.todo-editor-bottom { margin-top: 4px; }
+.todo-editor-bottom span { margin-right: auto; }
+.todo-editor-bottom .btn-primary { padding: 6px 17px; }
+.todo-weekdays button, .todo-reschedule button { padding: 5px 10px; border-radius: 7px; background: var(--surface); }
+.todo-weekdays button[aria-pressed=true], .todo-weekdays button:hover, .todo-reschedule button:hover:not(:disabled) { color: var(--accent); background: var(--accent-soft); }
+.todo-reschedule { display: grid; gap: 7px; margin-top: 5px; }
+.todo-reschedule input { font: inherit; color: var(--text); padding: 4px 7px; background: transparent; border: 1px solid var(--border-strong); border-radius: 7px; }
+.todo-reschedule button:disabled { opacity: .5; }
+
+/* 分段和清单 */
+.todo-section, .todo-section button, .todo-due, .todo-group, .todo-subcount { display: flex; align-items: center; gap: 7px; padding: 0; }
+.todo-section { justify-content: space-between; margin: 21px 2px 9px; font-size: 14px; font-weight: 600; }
+.todo-section.warn { color: var(--danger); }
+.todo-section button[aria-expanded=false] svg { transform: rotate(-90deg); }
+.todo-section span { color: var(--muted); font-size: 12px; font-weight: 500; }
+.todo-section select { font-family: inherit; font-size: 12px; font-weight: 400; cursor: pointer; color: var(--todo-copy); background: transparent; border: none; }
+.todo-due, .todo-group, .todo-subcount { gap: 5px; }
+.todo-due svg { width: 13px; height: 13px; }
+.todo-due:hover, .todo-subcount:hover, .todo-sub-text:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.todo-group { overflow-wrap: anywhere; }
+.todo-group .todo-side-dot { width: 6px; height: 6px; margin: 0; }
+.todo-subcount > span { width: 34px; height: 4px; background: var(--border); border-radius: 8px; overflow: hidden; }
+.todo-subcount i { display: block; height: 100%; background: var(--sage); }
+.todo-sub .todo-sub-add { flex: 1; min-width: 0; padding-left: 6px; }
+.todo-row:hover:not(.editing) { background: color-mix(in srgb, var(--accent) 3%, transparent); }
+.todo-actions .todo-icon-btn[aria-expanded=true] { opacity: 1; color: var(--accent); }
+.todo-empty { display: flex; align-items: center; text-align: center; flex-direction: column; gap: 9px; padding: 36px 10px; font-size: 13px; color: var(--todo-copy, var(--muted)); }
+.todo-empty strong { font-size: 15px; color: var(--text); font-weight: 500; }
+.todo-empty p { margin: 0 0 16px; line-height: 1.8; }
+.todo-notice { position: sticky; bottom: 18px; width: fit-content; max-width: 90%; margin: -40px auto 0; padding: 10px 18px; color: var(--bg); background: var(--text); font-size: 13px; box-shadow: var(--shadow); border-radius: 10px; pointer-events: none; z-index: 2; }
+.todo-error { display: flex; justify-content: space-between; gap: 16px; align-items: center; position: sticky; top: 8px; z-index: 2; padding: 10px 15px; border: 1px solid var(--danger); background: var(--card); border-radius: 12px; margin-top: 12px; }
+
+.todos-page .todo-list { gap: 0; margin-top: 0; border-radius: 14px; }
+.todo-row { display: flex; align-items: flex-start; gap: 12px; padding: 15px 14px 15px 21px; border-top: 1px solid var(--border); }
+.todo-row:first-child { border-top: none; }
+.todo-row.editing { display: block; background: color-mix(in srgb, var(--accent-soft) 50%, var(--card)); }
+.todo-check { flex-shrink: 0; width: 19px; height: 19px; margin-top: 2px; border-radius: 50%; border: 1.6px solid color-mix(in srgb, var(--muted) 65%, transparent); color: var(--on-accent); padding: 1px; transition: border-color .15s, background .15s; }
+.todo-check:hover { border-color: var(--accent); }
+.todo-check.on { background: var(--sage); border-color: var(--sage); }
+.todo-check.small { width: 15px; height: 15px; margin-top: 1px; }
+.todo-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.todos-page .todo-text { padding: 0; font-size: 15px; }
+.todo-row.done .todo-text { color: var(--muted); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--muted) 60%, transparent); }
+.todo-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; color: var(--muted); }
+.todo-meta:empty { display: none; }
+.todo-due.today { color: var(--accent); font-weight: 600; }
+.todo-due.overdue { color: var(--danger); font-weight: 600; }
+.todo-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.todo-icon-btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: var(--muted); opacity: 0; transition: opacity .15s, background .15s, color .15s; }
+/* 指到哪条才露出哪条的按钮：指着待办不连带它的子任务 */
+.todo-row:hover > .todo-actions .todo-icon-btn, .todo-sub:hover .todo-icon-btn, .todo-icon-btn:focus-visible { opacity: 1; }
+.todo-icon-btn:hover { background: var(--surface); color: var(--text); }
+.todo-star { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: color-mix(in srgb, var(--muted) 45%, transparent); transition: color .15s, transform .1s; }
+.todo-star svg { fill: none; }
+.todo-star:hover { color: var(--warn); }
+.todo-star.on { color: var(--warn); }
+.todo-star.on svg { fill: currentColor; }
+.todo-star:active { transform: scale(.9); }
+.todo-subs { display: flex; flex-direction: column; gap: 2px; margin: 6px 0 2px; padding-left: 2px; }
+.todo-sub { display: flex; align-items: center; gap: 9px; font-size: 13px; min-height: 26px; }
+.todo-sub-text { flex: 1; min-width: 0; word-break: break-word; }
+.todo-sub.done .todo-sub-text { color: var(--muted); text-decoration: line-through; }
+.todo-sub-add { font: inherit; font-size: 13px; color: var(--text); background: transparent; border: none; border-bottom: 1px dashed var(--border-strong); outline: none; padding: 4px 0 4px 24px; }
+.todo-sub-add:focus { border-bottom-color: var(--accent); }
+
+/* 待办拖动：手柄指到才露出来；放下的位置画一条线 */
+.todo-row, .todo-sub { position: relative; }
+.todo-grip { position: absolute; left: 3px; top: 18px; width: 16px; height: 18px; display: grid; place-items: center; color: var(--muted); cursor: grab; opacity: 0; border-radius: 4px; transition: opacity .15s, background .15s; }
+.todo-sub .todo-grip { left: -15px; top: 4px; }
+.todo-row:hover > .todo-grip, .todo-sub:hover > .todo-grip { opacity: .7; }
+.todo-grip:hover { opacity: 1 !important; background: var(--surface); }
+.todo-grip:active { cursor: grabbing; }
+.todo-row.dragging, .todo-sub.dragging { opacity: .4; }
+.todo-row.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+.todo-row.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
+.todo-sub.drop-before { box-shadow: 0 -2px 0 var(--accent); }
+.todo-sub.drop-after { box-shadow: 0 2px 0 var(--accent); }
+.todo-side-item.droppable { outline: 1px dashed color-mix(in srgb, var(--accent) 35%, transparent); outline-offset: -1px; }
+.todo-side-item.drop-into { background: var(--accent-soft); color: var(--accent); outline-style: solid; }
+
+@media (max-width: 1000px) {
+  .todo-side { padding-inline: 10px; }
+  .todo-sheet { padding-inline: 20px; }
+  .todo-calendar-head button { padding-inline: 5px; }
+  .todo-group-menu .muted.small { display: none; }
+}

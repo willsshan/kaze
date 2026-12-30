@@ -76,11 +76,14 @@ export function App() {
   const [boardOrigin, setBoardOrigin] = useState<string | null>(null);
   const [todoDue, setTodoDue] = useState(0);
   useEffect(() => {
-    const load = () => void api.todoCount().then((r) => setTodoDue(r.due)).catch(() => {});
+    // 待办页直接用清单更新角标，避免重复读笔记和上个页面的旧请求覆盖改动。
+    if (view === 'todos') return;
+    let active = true;
+    const load = () => void api.todoCount().then((r) => { if (active) setTodoDue(r.due); }).catch(() => {});
     load();
     const t = setInterval(load, 30_000);
     window.addEventListener('focus', load);
-    return () => { clearInterval(t); window.removeEventListener('focus', load); };
+    return () => { active = false; clearInterval(t); window.removeEventListener('focus', load); };
   }, [view]);
   /** 从对话标题栏的「项目记忆」点进记忆页时，直接打开这个文件夹的那篇 */
   const [memoryProject, setMemoryProject] = useState<string | null>(null);
@@ -323,7 +326,7 @@ export function App() {
   const [focus, setFocus] = useState<SearchTarget | null>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (view !== 'board' && modDown(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+      if (view !== 'board' && view !== 'todos' && modDown(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearching((v) => !v);
       }
@@ -533,7 +536,7 @@ export function App() {
   }
 
   return (
-    <div className={view === 'board' ? 'app board-open' : 'app'}>
+    <div className={view === 'board' ? 'app board-open' : view === 'todos' ? 'app todos-open' : 'app'}>
       <Rail
         agents={agents}
         groups={groups}
@@ -798,7 +801,7 @@ export function App() {
             </section>
           </div>
         ) : <Memory key={agentId} agent={agent} project={memoryProject} onOpenJournal={() => setView('journal')} onGoSettings={() => setView('settings')} />)}
-        {view === 'todos' && <TodosPage onGoSettings={() => setView('settings')} onDueCount={setTodoDue} />}
+        {view === 'todos' && <TodosPage onJournal={() => setView('journal')} onGoSettings={() => setView('settings')} onDueCount={setTodoDue} />}
         {view === 'reminders' && <Reminders agents={agents} agentId={agentId} onOpenSession={(id) => void openSession(id)} />}
         {view === 'servers' && <ServersPage onNewChat={(id) => void newChat(undefined, id)} onNewDbChat={(id) => void newChat(undefined, undefined, id)} onOpenSession={(id) => void openSession(id)} onChanged={refreshServers} onDbChanged={refreshDatabases} />}
         {view === 'extensions' && <Extensions />}
