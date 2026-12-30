@@ -195,7 +195,9 @@ describe('群聊', () => {
     const g = env.chat.createGroup({ name: '产品小组', roles: ['pm', 'designer', 'engineer'] }).group;
     const topic = env.store.createSession(g.id, '新话题').id;
     env.runtime.onSpeak = () => env.chat.abort(topic);
-    await env.chat.send(topic, '@所有人 说说看', () => {});
+    const events: ChatEvent[] = [];
+    await env.chat.send(topic, '@所有人 说说看', e => events.push(e));
+    expect(events.at(-1)).toEqual({ type: 'done', stopped: true });
     expect(env.runtime.prompts).toHaveLength(1);
     expect(env.store.loadGroupMessages(topic).at(-1)!.text).toMatch(/已停止，小设、小工 不再发言/);
   });
@@ -489,7 +491,9 @@ describe('群聊第二版：组长拆任务编排（只读规划 → 隔离执�
     env.runtime.onSpeak = (_agent, title) => {
       if (title.startsWith('[task:')) env.chat.abort(topic);
     };
-    await env.chat.send(topic, '做一个大改造', () => {});
+    const stopped: ChatEvent[] = [];
+    await env.chat.send(topic, '做一个大改造', e => stopped.push(e));
+    expect(stopped.at(-1)).toEqual({ type: 'done', stopped: true });
     const plan = env.chat.display(topic).find((m) => m.kind === 'plan')!.plan!;
     expect(plan.status).toBe('stopped');
     expect(plan.steps.every((s) => s.status === 'stopped')).toBe(true);

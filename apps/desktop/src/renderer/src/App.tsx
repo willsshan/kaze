@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { parseConfirmation, QuestionHistoryCard } from './question-history.tsx';
 import { ChatMarkdown } from './markdown.tsx';
-import { api, formatCost, formatTokens, setCurrency, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
+import { api, formatCost, formatTokens, setCurrency, setViewedSession, type Database, type Server, type ServerPerm, type Agent, type AgentTemplate, type CardPreview, type ChatEvent, type GitStatusInfo, type Group, type GroupTemplate, type ApprovalMode, type ChangeSummary, type ModelInfo, type NotesInfo, type QuestionAnswers, type Session, type SessionDetail, type Thinking } from './api.ts';
 import { ModelPicker } from './picker.tsx';
 import { ComposerResize, composerFiles } from './composer.tsx';
 import { usePopover } from './interaction.ts';
@@ -86,6 +86,10 @@ export function App() {
   const [memoryProject, setMemoryProject] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    setViewedSession(view === 'chat' ? current : null);
+    return () => setViewedSession(null);
+  }, [view, current]);
   /** 同一个对话可以出现在栏目和最近对话两处，只在点中的那一行改名 */
   const [renaming, setRenaming] = useState<string | null>(null);
   // 侧边栏宽度：支持右边缘拖动拉伸与双击复原，持久化到本机
@@ -245,6 +249,9 @@ export function App() {
       }
     } catch (e) {
       if (fromBoard) throw e;
+      // 旧通知指向的会话可能已删除，保留当前页面。
+      alert('无法打开会话，请检查连接或确认会话是否已删除。');
+      return;
     }
     setBoardOrigin(fromBoard ? id : null);
     if (fromBoard) setFocus(null);
@@ -300,15 +307,18 @@ export function App() {
     void refreshSettings();
   }, [refreshSessions, refreshNotes, refreshSettings, refreshAgents]);
 
-  // 快速唤起里点了「在主窗口继续」
+  // 快速唤起里点了「在主窗口继续」，或点击系统通知回到会话。
   const [autoSend, setAutoSend] = useState<{ id: string; text: string } | null>(null);
   useEffect(() => window.kaze.onOpenSession((id, text) => {
+    setSearching(false);
+    setFocus(null);
+    setCompactSidebarOpen(false);
     if (text) setAutoSend({ id, text });
     void openSession(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), []);
 
-  // 点了提醒的系统通知
+  // 点了提醒、待办或快速唤起中待处理请求的系统通知
   useEffect(() => window.kaze.onOpenView((v) => { if (v in VIEW_NAMES) setView(v as View); }), []);
 
   // 检查更新：有新版本时侧边栏底部出现提示；点「以后再说」这个版本就不再提示，直到下次打开

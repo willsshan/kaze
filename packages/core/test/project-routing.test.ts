@@ -164,6 +164,7 @@ describe('项目工具分派和进度', () => {
     const pending = f.work();
     f.route.mockImplementationOnce(async () => { f.runtime.abort(f.session.id); return 'cancel'; });
     await f.chat('半路停止');
+    expect(f.events.at(-1)).toEqual({ type: 'done', stopped: true });
     expect(f.requests).toHaveLength(1);
     expect(f.work()).toEqual(pending);
   });

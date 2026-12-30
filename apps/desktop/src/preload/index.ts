@@ -1,10 +1,11 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { UpdateState } from '../main/updater.ts';
+import type { ChatNotice } from '../main/chat-notifications.ts';
 
 export type CoreConnection = { port: number; token: string };
 export type Theme = 'paper' | 'celadon' | 'indigo' | 'ink' | 'sora' | 'prism';
 export type Motion = 'high' | 'mid' | 'low';
-export type Ui = { theme: Theme; mode: 'system' | 'light' | 'dark'; motion: Motion };
+export type Ui = { theme: Theme; mode: 'system' | 'light' | 'dark'; motion: Motion; chatNotifications: boolean };
 
 const api = {
   core: (): Promise<CoreConnection> => ipcRenderer.invoke('core:connection'),
@@ -28,6 +29,7 @@ const api = {
   openFolder: (path: string): Promise<string> => ipcRenderer.invoke('shell:openFolder', path),
   loginItem: (on?: boolean): Promise<boolean> => ipcRenderer.invoke('app:loginItem', on),
   testNotify: (): Promise<void> => ipcRenderer.invoke('app:testNotify'),
+  notifyChat: (id: string, kind: ChatNotice, viewing: boolean): Promise<void> => ipcRenderer.invoke('app:notifyChat', id, kind, viewing),
   /** 系统平台（快捷键显示 ⌘ 还是 Ctrl）、实际生效的快速唤起快捷键 */
   platform: process.platform,
   appInfo: (): Promise<{ platform: string; quickKey: string | null; version: string }> => ipcRenderer.invoke('app:info'),
@@ -61,8 +63,8 @@ const api = {
       return () => void ipcRenderer.off('open-update', h);
     },
   },
-  onOpenView: (cb: (view: string) => void) => {
-    const h = (_e: unknown, view: string) => cb(view);
+  onOpenView: (cb: (view: string, sessionId?: string) => void) => {
+    const h = (_e: unknown, view: string, sessionId?: string) => cb(view, sessionId);
     ipcRenderer.on('open-view', h);
     return () => void ipcRenderer.off('open-view', h);
   },

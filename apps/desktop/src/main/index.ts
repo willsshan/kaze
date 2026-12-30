@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Updater } from './updater.ts';
+import { chatNotification, type ChatNotice } from './chat-notifications.ts';
 import type { Ui } from '../preload/index.ts';
 
 type Connection = { port: number; token: string };
@@ -59,9 +60,10 @@ function readUi(): Ui {
       theme: raw.theme && Object.hasOwn(THEMES, raw.theme) ? raw.theme : 'paper',
       mode: raw.mode === 'light' || raw.mode === 'dark' ? raw.mode : 'system',
       motion: raw.motion === 'mid' || raw.motion === 'low' ? raw.motion : 'high',
+      chatNotifications: raw.chatNotifications !== false,
     };
   } catch {
-    return { theme: 'paper', mode: 'system', motion: 'high' };
+    return { theme: 'paper', mode: 'system', motion: 'high', chatNotifications: true };
   }
 }
 let ui = readUi();
@@ -149,13 +151,16 @@ function startCore(): Promise<Connection> {
 
 // ---------- 系统通知 ----------
 
-/** 弹通知；点一下打开主窗口：定时任务跳到它的对话，待办跳到「待办」页，提醒跳到「提醒」页 */
+/** 点击通知回到对应的对话、看板详情、待办或提醒页。 */
 function notify(title: string, body: string, sessionId?: string, view = 'reminders') {
   if (!Notification.isSupported()) return;
   const n = new Notification({ title, body, silent: false });
   n.on('click', () => {
     showWindow();
-    const send = () => (sessionId ? win?.webContents.send('open-session', sessionId) : win?.webContents.send('open-view', view));
+    const send = () => {
+      if (sessionId && view !== 'board') win?.webContents.send('open-session', sessionId);
+      else win?.webContents.send('open-view', view, sessionId);
+    };
     if (win?.webContents.isLoading()) win.webContents.once('did-finish-load', send);
     else send();
   });
@@ -319,6 +324,7 @@ function toggleQuick() {
 function showWindow() {
   if (!win || win.isDestroyed()) createWindow();
   else {
+    if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
   }
@@ -491,12 +497,14 @@ if (!app.requestSingleInstanceLock()) {
   // 页面一打开就要知道主题（同步取，免得先闪一下默认配色）
   ipcMain.on('ui:get', (e) => { e.returnValue = isAppUrl(e.senderFrame?.url ?? '') ? ui : null; });
   handle('ui:set', (_e, patch: Partial<Ui>) => {
-    ui = {
+    const next: Ui = {
       theme: patch.theme && Object.hasOwn(THEMES, patch.theme) ? patch.theme : ui.theme,
       mode: patch.mode === 'system' || patch.mode === 'light' || patch.mode === 'dark' ? patch.mode : ui.mode,
       motion: patch.motion === 'high' || patch.motion === 'mid' || patch.motion === 'low' ? patch.motion : ui.motion,
+      chatNotifications: typeof patch.chatNotifications === 'boolean' ? patch.chatNotifications : ui.chatNotifications,
     };
-    writeFileSync(uiFile, JSON.stringify(ui, null, 2));
+    writeFileSync(uiFile, JSON.stringify(next, null, 2));
+    ui = next;
     nativeTheme.themeSource = ui.mode;
     applyUi();
     return ui;
@@ -510,6 +518,13 @@ if (!app.requestSingleInstanceLock()) {
   handle('update:auto', (_e, on: boolean) => updater?.setAuto(on));
   handle('update:page', () => updater?.openPage());
   handle('app:testNotify', () => notify('Kaze 提醒你', '这是一条测试通知。到点的提醒就会这样弹出来。'));
+  handle('app:notifyChat', (e, id: string, kind: ChatNotice, viewing: boolean) => {
+    if (quitting || !ui.chatNotifications) return;
+    const source = BrowserWindow.fromWebContents(e.sender);
+    if (!source || (source !== win && source !== quick)) return;
+    const n = chatNotification(source, source === quick, viewing, id, kind);
+    if (n) notify(n.title, n.body, n.sessionId, n.view);
+  });
   handle('quick:hide', () => quick?.hide());
   handle('quick:resize', (_e, height: number) => {
     if (!quick || quick.isDestroyed()) return;

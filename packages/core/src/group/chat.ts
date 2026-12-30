@@ -439,7 +439,7 @@ export class GroupChat {
       }
     } finally {
       this.running.delete(topicId);
-      emit({ type: 'done' });
+      emit({ type: 'done', stopped: state.stop });
       this.deps.onRoundEnd?.(topicId);
     }
   }
@@ -545,7 +545,7 @@ export class GroupChat {
       }
     } finally {
       this.running.delete(topicId);
-      emit({ type: 'done' });
+      emit({ type: 'done', stopped: state.stop });
       this.deps.onRoundEnd?.(topicId);
     }
   }

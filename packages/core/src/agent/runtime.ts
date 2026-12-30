@@ -135,7 +135,7 @@ export type ChatEvent = { turnKey?: string } & (
   /** 群聊：一行提示（已停止、没人被 @ 等） */
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string }
-  | { type: 'done' });
+  | { type: 'done'; stopped?: boolean });
 
 export type DisplayMessage = {
   /** notice：界面上的分隔提示，比如「以上内容已整理成摘要」 */
@@ -1025,6 +1025,7 @@ export class Runtime {
       catch { console.warn('未能保存本轮行为统计'); }
     };
     let complete = false;
+    let stopped = false;
     const MAX_STREAM_RETRIES = 2;
     let streamRetries = 0;
     let retriedMarkup = false;
@@ -1212,7 +1213,7 @@ export class Runtime {
       live.task = undefined;
       live.turn = undefined;
       live.boardTurn = undefined;
-      const stopped = turn.signal.aborted || live.policy?.denied;
+      stopped = turn.signal.aborted || !!live.policy?.denied;
       live.autoAllowed.clear();
       live.policy?.allowed.clear();
       if (turn.signal.aborted || opts.unattended) live.policy = undefined;
@@ -1221,7 +1222,7 @@ export class Runtime {
       live.persisted += fresh.length;
       live.dbSeq += fresh.length;
     }
-    emit({ type: 'done' });
+    emit({ type: 'done', stopped });
     if (opts.unattended || opts.hidden || !agent.state.messages.some((m) => m.role === 'user')) return;
     if (firstTurn) void this.title(sessionId, splitResources(splitRefs(text).text).text || text);
     this.deps.onTurnEnd?.(sessionId);

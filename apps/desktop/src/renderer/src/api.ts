@@ -1,4 +1,5 @@
 // 和 Kaze Core 通信。端口和令牌由主进程经预加载脚本提供，Core 重启后会变。
+import type { ChatNotice } from '../../main/chat-notifications.ts';
 import type { BehaviorDay, BrowserConfig, BrowserStatus, ComputerConfig, ComputerStatus, ComputerTestResult, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, DbInfo, DbKind, DbLogEntry, FilePreviewResult, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, SandboxConfig, SandboxInfo, ServerInfo, ServerEnv, ServerPerm, ServerLogEntry, ServerLogin, SshTarget, ThinkingLevel, TreeEntry, UserQuestion, AgentInfo, Balance, CardPreview, GroupInfo, GroupMode, OrchestrateStage, StepStatus, TaskPlan, TaskStep, Activity, ApprovalMode, ChangeSummary, NoteDraft, NoteKind, ChatEvent, ChatSearchResult, ChatSearchSession, ChatHit, Segment, Config, CustomProvider, DisplayMessage, JournalEntry, McpServerConfig, McpStatus, MemoryTarget, NotesStatus, ProviderInfo, Repeat, Schedule, Session, Skill, SkillCategory, SkillPresetView, TodoGroupView, TodoInput, TodoPatch, TodoRef } from '@kaze/core';
 export type { Activity, ApprovalMode, BrowserConfig, BrowserStatus, ComputerConfig, ComputerStatus, ComputerTestResult, DetectedBrowser, DshImportResult, DshScanResult, DshSessionSummary, FilePreviewResult, ForgeInfo, ForgeProvider, GitFileStatus, GitStatusInfo, PrCheckItem, PrCreateInput, PrCreateResult, PrMergeMethod, PrReviewComment, PullRequestInfo, PullRequestOverview, QuestionAnswers, QuestionEvent, TreeEntry, UserQuestion, SandboxConfig, SandboxInfo, ChangeSummary, NoteDraft, NoteKind, ProviderInfo, ChatSearchResult, ChatSearchSession, ChatHit, Segment };
 
@@ -280,7 +281,7 @@ export const api = {
 
   /** 流式对话：逐条回调事件，直到 done。返回的 abort 用来中途停止。 */
   chat(id: string, text: string, onEvent: (e: ChatEvent) => void, images: { data: string; mimeType: string }[] = []): { done: Promise<void>; abort: () => void } {
-    return sse(`/sessions/${id}/chat`, { text, ...(images.length ? { images } : {}) }, onEvent);
+    return chatStream(id, 'chat', { text, ...(images.length ? { images } : {}) }, onEvent);
   },
   /** 运行中插话纠偏（steer）或消息排队（queue） */
   steer: (id: string, text: string, mode: 'steer' | 'queue' = 'steer', images: { data: string; mimeType: string }[] = []) =>
@@ -289,7 +290,7 @@ export const api = {
   stop: (id: string) => json<{ ok: boolean }>(`/sessions/${id}/stop`, { method: 'POST' }),
   /** 群聊接力到上限后继续 */
   continueRelay(id: string, seq: number, onEvent: (e: ChatEvent) => void): { done: Promise<void>; abort: () => void } {
-    return sse(`/sessions/${id}/relay/${seq}/continue`, {}, onEvent);
+    return chatStream(id, `relay/${seq}/continue`, {}, onEvent);
   },
 
   // 富交互 HTML 沙箱预览：拿到 Core 上带独立严格 CSP 的本机地址
@@ -326,6 +327,44 @@ export const api = {
   saveNote: (id: string, path: string, content: string) =>
     json<{ path: string; abs: string; updated: boolean }>(`/sessions/${id}/note`, { method: 'POST', body: JSON.stringify({ path, content }) }),
 };
+
+// 对话流可能在页面卸载后继续，通知时再取正在看的会话。
+let viewedSession: string | null = null;
+export function setViewedSession(id: string | null) { viewedSession = id; }
+
+/** 只跟踪用户发起的对话流。定时任务由 Core 单独通知，群聊等整轮结束再发结果。 */
+function chatStream(id: string, path: string, body: unknown, onEvent: (e: ChatEvent) => void) {
+  const notify = (kind: ChatNotice) => {
+    void window.kaze.notifyChat(id, kind, viewedSession === id).catch(() => {});
+  };
+  let failed = false;
+  let relay = false;
+  let finished = false;
+  let stopped = false;
+  const requests = new Set<string>();
+  const stream = sse<ChatEvent>(`/sessions/${id}/${path}`, body, (event) => {
+    onEvent(event);
+    if (event.type === 'approval' || event.type === 'question') {
+      if (!requests.has(event.id)) notify(event.type);
+      requests.add(event.id);
+    } else if (event.type === 'error' || (event.type === 'verification' && event.state === 'failed') ||
+               (event.type === 'plan' && event.plan.status === 'partial')) failed = true;
+    else if (event.type === 'cap') relay = true;
+    else if (event.type === 'done') {
+      finished = true;
+      stopped ||= !!event.stopped;
+    }
+  });
+  // 群聊可能在 finally 发出 done 后由外层补发 error，等流关闭再通知一次。
+  const done = stream.done.then(() => {
+    if (!finished) throw new Error('对话连接已中断，请重新打开会话查看。');
+    if (!stopped) notify(relay ? 'relay' : failed ? 'error' : 'done');
+  }).catch((err) => {
+    if (!stopped && err?.name !== 'AbortError') notify('error');
+    throw err;
+  });
+  return { done, abort: stream.abort };
+}
 
 /** POST 一个请求，按 SSE 逐条解析返回的事件 */
 function sse<E>(path: string, body: unknown, onEvent: (e: E) => void): { done: Promise<void>; abort: () => void } {

@@ -244,6 +244,13 @@ export function SessionBoard(props: Props) {
   const [, setNow] = useState(Date.now);
   const ready = rows !== null;
 
+  // 快速唤起窗口隐藏时，点击通知可直接在看板里审批或回复。
+  useEffect(() => window.kaze.onOpenView((view, id) => {
+    if (view !== 'board' || !id) return;
+    setOpened(id);
+    refresh(n => n + 1);
+  }), []);
+
   useEffect(() => {
     let stopped = false;
     let version = '';

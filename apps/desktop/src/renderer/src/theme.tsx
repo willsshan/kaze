@@ -19,7 +19,7 @@ const MODES: { id: Ui['mode']; name: string }[] = [
   { id: 'dark', name: '深色' },
 ];
 
-const DEFAULT_UI: Ui = { theme: 'paper', mode: 'system', motion: 'high' };
+const DEFAULT_UI: Ui = { theme: 'paper', mode: 'system', motion: 'high', chatNotifications: true };
 const MOTIONS: { id: Motion; name: string; sora: string; prism: string }[] = [
   { id: 'high', name: '满格', sora: '花瓣、云朵和角色动效', prism: '晶体浮动、流光和像素猫动效' },
   { id: 'mid', name: '适中', sora: '少量花瓣，保留交互反馈', prism: '保留交互反馈和像素猫的工作动效' },
@@ -35,7 +35,8 @@ export const useMotion = () => useSyncExternalStore(subscribe, () => motion);
 function apply(u: Ui) {
   const next = { ...DEFAULT_UI, ...u };
   const nextMotion = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'low' : next.motion;
-  const changed = next.theme !== current.theme || next.mode !== current.mode || next.motion !== current.motion;
+  const changed = next.theme !== current.theme || next.mode !== current.mode || next.motion !== current.motion ||
+    next.chatNotifications !== current.chatNotifications;
   if (changed) current = next;
   document.documentElement.dataset.theme = current.theme;
   document.documentElement.dataset.motion = nextMotion;

@@ -4,7 +4,8 @@ import { clampTo, levelsOf, levelsSummary } from './picker.tsx';
 import { ProviderSetup } from './providers.tsx';
 import { APPROVAL } from './workspace.tsx';
 import { AboutUpdate } from './update.tsx';
-import { Appearance } from './theme.tsx';
+import { Appearance, setUi, useUi } from './theme.tsx';
+import { Toggle } from './extensions.tsx';
 import { BrowserSettings } from './rich.tsx';
 import { ComputerSettings } from './computer.tsx';
 import { BehaviorPanel } from './behavior.tsx';
@@ -33,6 +34,8 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
   const [sandbox, setSandbox] = useState<(SandboxInfo & { enabled: boolean }) | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [rate, setRate] = useState('');
+  const { chatNotifications } = useUi();
+  const [notifyError, setNotifyError] = useState('');
 
   const reloadConfigAndModels = useCallback(async () => {
     const [c, m] = await Promise.all([api.settings(), api.models().catch(() => ({ models: [] as ModelInfo[] }))]);
@@ -103,6 +106,21 @@ export function Settings({ notes, onNotesChanged, onSettingsChanged, onKeySaved,
 
       <h2>外观</h2>
       <Appearance />
+
+      <h2>系统通知</h2>
+      <section className="box">
+        <div className="row">
+          <div>
+            后台对话提醒
+            <div className="muted small">离开当前对话后，有新回复、出错或需要你确认时通知你。通知不显示对话内容。</div>
+          </div>
+          <Toggle label="后台对话提醒" on={chatNotifications} onChange={(on) => {
+            setNotifyError('');
+            void setUi({ chatNotifications: on }).catch(() => setNotifyError('未能保存通知设置，请重试。'));
+          }} />
+        </div>
+        {notifyError && <p className="error" role="alert">{notifyError}</p>}
+      </section>
 
       <h2>笔记文件夹</h2>
       <p className="muted small">Kaze 记住的事都写成普通的 Markdown 文件放在这里。Kaze 只在里面的 Kaze/ 目录自由写入，改你自己的笔记前会先问你。</p>
